@@ -125,7 +125,15 @@ jobs:
         run: |
           notes=$(awk -v v="$VERSION" '
             $0 ~ "^## " { if (found) exit; split($0, w, " "); if (w[2] == v) { found = 1; next } }
-            found { print }' CHANGELOG.md)
+            found { print }' CHANGELOG.md | awk '
+            # one line per paragraph and list item: GitHub shows each line break of a release'"'"'s notes; blank lines,
+            # headings, list items, quotes and tables start a new line, and a code fence'"'"'s lines stay as they are
+            /^[ \t]*```/ { if (buf != "") print buf; buf = ""; print; fence = !fence; next }
+            fence { print; next }
+            /^[ \t]*$/ { if (buf != "") print buf; buf = ""; print; next }
+            /^(#|>|\||[ \t]*([-*+]|[0-9]+\.)[ \t])/ { if (buf != "") print buf; buf = $0; next }
+            { line = $0; sub(/^[ \t]+/, "", line); buf = (buf == "") ? $0 : buf " " line }
+            END { if (buf != "") print buf }')
           if [[ -z "${notes//[$'\n\t ']/}" ]]; then
             echo "::error::CHANGELOG.md has no section ## $VERSION"; exit 1
           fi
