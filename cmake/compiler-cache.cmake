@@ -1,0 +1,67 @@
+# Copyright © 2026 Konstantin Köppe and Dominik König (Mellow Fellows) and contributors (see CONTRIBUTORS)
+# SPDX-License-Identifier: LicenseRef-MellowFellows-Noncommercial-1.0
+# See LICENSE.md.
+foreach(_cc_var MECOOP_CCACHE MECOOP_CCACHE_DIR MECOOP_CCACHE_MAXSIZE)
+  if(DEFINED ENV{${_cc_var}})
+    set(${_cc_var} "$ENV{${_cc_var}}" CACHE STRING "The compiler cache (cmake/compiler-cache.cmake)" FORCE)
+  endif()
+endforeach()
+
+if(MECOOP_CCACHE MATCHES "^(OFF|off|0|no|NO)$")
+  message(STATUS "Compiler cache: off (MECOOP_CCACHE)")
+  return()
+endif()
+
+execute_process(COMMAND git -C "${CMAKE_SOURCE_DIR}" rev-parse --path-format=absolute --git-common-dir
+  OUTPUT_VARIABLE _cc_git_common OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE _cc_git_result)
+if(_cc_git_result EQUAL 0 AND _cc_git_common)
+  get_filename_component(_cc_main "${_cc_git_common}" DIRECTORY)
+else()
+  set(_cc_main "${CMAKE_SOURCE_DIR}")
+endif()
+
+if(MECOOP_CCACHE)
+  find_program(_cc_bin NAMES "${MECOOP_CCACHE}" NO_CACHE NO_CMAKE_FIND_ROOT_PATH)
+  if(NOT _cc_bin)
+    message(FATAL_ERROR "MECOOP_CCACHE names ${MECOOP_CCACHE}, which isn't a program here")
+  endif()
+elseif(EXISTS "${_cc_main}/local/bin/ccache")
+  set(_cc_bin "${_cc_main}/local/bin/ccache")
+else()
+  message(STATUS "Compiler cache: off (no ${_cc_main}/local/bin/ccache)")
+  return()
+endif()
+
+if(MECOOP_CCACHE_DIR)
+  get_filename_component(_cc_dir "${MECOOP_CCACHE_DIR}" ABSOLUTE)
+else()
+  set(_cc_dir "${_cc_main}/local/ccache")
+endif()
+if(MECOOP_CCACHE_MAXSIZE)
+  set(_cc_max "${MECOOP_CCACHE_MAXSIZE}")
+else()
+  set(_cc_max "5G")
+endif()
+
+get_property(_cc_options DIRECTORY PROPERTY COMPILE_OPTIONS)
+if(_cc_options MATCHES "/clang:")
+  message(WARNING "Compiler cache: a compile option uses /clang:, which ccache doesn't cache; pass it to clang-cl directly or through -Xclang")
+endif()
+
+set(_cc_dirid "${CMAKE_BINARY_DIR}/ccache-build-dir")
+set(_cc_dirid_old "")
+if(EXISTS "${_cc_dirid}")
+  file(READ "${_cc_dirid}" _cc_dirid_old)
+endif()
+if(NOT _cc_dirid_old STREQUAL "${CMAKE_BINARY_DIR}\n")
+  file(WRITE "${_cc_dirid}" "${CMAKE_BINARY_DIR}\n")
+endif()
+set(_cc_env "CCACHE_DIR=${_cc_dir}" "CCACHE_MAXSIZE=${_cc_max}" "CCACHE_SLOPPINESS=pch_defines,time_macros"
+    "MECOOP_CCACHE_EXE=${_cc_bin}" "MECOOP_CCACHE_SRC=${CMAKE_SOURCE_DIR}" "MECOOP_CCACHE_BIN=${CMAKE_BINARY_DIR}"
+    "MECOOP_CCACHE_DIRID=${_cc_dirid}")
+
+foreach(_cc_lang C CXX)
+  list(PREPEND CMAKE_${_cc_lang}_COMPILER_LAUNCHER "${CMAKE_COMMAND}" -E env ${_cc_env})
+  list(APPEND CMAKE_${_cc_lang}_COMPILER_LAUNCHER "${CMAKE_SOURCE_DIR}/cmake/ccache-launch.sh")
+endforeach()
+message(STATUS "Compiler cache: ${_cc_bin}, cache ${_cc_dir} (max ${_cc_max})")

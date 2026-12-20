@@ -1,0 +1,43 @@
+// Copyright © 2026 Konstantin Köppe and Dominik König (Mellow Fellows) and contributors (see CONTRIBUTORS)
+// SPDX-License-Identifier: LicenseRef-MellowFellows-Noncommercial-1.0
+// See LICENSE.md.
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace wheellook {
+
+constexpr uint32_t kShepardRgb = 0xFFD778, kPlayer2Rgb = 0x6EE66E, kPlayer3Rgb = 0x78C3FF;
+constexpr uint32_t PlayerRgb(int slot) {
+    return slot == 2 ? kPlayer3Rgb : kPlayer2Rgb;
+}
+
+struct Arrow {
+    uint16_t frame = 1;
+    uint8_t indicator = 1;
+};
+
+struct Look {
+    bool wheel = false;
+    bool arrow = false;
+    Arrow partner;
+    uint32_t arrowRgb = 0;
+    bool arrow2 = false;
+    Arrow partner2;
+    uint32_t arrow2Rgb = 0;
+    int shepardPick = -1;
+    int playerPick[2] = {-1, -1};
+};
+
+bool OwnArrow(Arrow* out);
+
+void Apply(Look const& look);
+
+std::string Status();
+
+void Remove();
+
+void TestTintFail(bool on);
+
+}

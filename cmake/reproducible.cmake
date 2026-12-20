@@ -1,0 +1,23 @@
+# Copyright © 2026 Konstantin Köppe and Dominik König (Mellow Fellows) and contributors (see CONTRIBUTORS)
+# SPDX-License-Identifier: LicenseRef-MellowFellows-Noncommercial-1.0
+# See LICENSE.md.
+if(NOT CMAKE_GENERATOR MATCHES "Ninja")
+  message(FATAL_ERROR "Build with Ninja (-G Ninja): the reproducible builds' source names resolve from the top build dir only")
+endif()
+file(CREATE_LINK "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/mecoop-src" SYMBOLIC)
+foreach(lang C CXX)
+  set(CMAKE_${lang}_COMPILER_LAUNCHER "${CMAKE_SOURCE_DIR}/cmake/repro-compile.sh" "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}")
+endforeach()
+
+set(repro_options /Brepro -fdebug-compilation-dir=.)
+if(XWIN_DIR)
+  list(APPEND repro_options "SHELL:-Xclang -fdebug-prefix-map=${XWIN_DIR}=/xwin" "SHELL:-Xclang -fmacro-prefix-map=${XWIN_DIR}=/xwin")
+endif()
+foreach(map "${CMAKE_SOURCE_DIR}=/mecoop" "${CMAKE_BINARY_DIR}=/mecoop-build")
+  list(APPEND repro_options "SHELL:-Xclang -fdebug-prefix-map=${map}" "SHELL:-Xclang -fmacro-prefix-map=${map}")
+endforeach()
+list(APPEND repro_options -gno-codeview-command-line -Werror=date-time "SHELL:-Xclang -fno-pch-timestamp")
+foreach(option IN LISTS repro_options)
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:${option}>")
+endforeach()
+add_link_options(/Brepro /pdbaltpath:%_PDB% /pdbsourcepath:/mecoop-build)

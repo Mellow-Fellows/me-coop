@@ -1,0 +1,30 @@
+// Copyright © 2026 Konstantin Köppe and Dominik König (Mellow Fellows) and contributors (see CONTRIBUTORS)
+// SPDX-License-Identifier: LicenseRef-MellowFellows-Noncommercial-1.0
+// See LICENSE.md.
+1 VERSIONINFO
+FILEVERSION MECOOP_RC_MAJOR, MECOOP_RC_MINOR, MECOOP_RC_PATCH, 0
+PRODUCTVERSION MECOOP_RC_MAJOR, MECOOP_RC_MINOR, MECOOP_RC_PATCH, 0
+FILEFLAGSMASK 0x3F
+FILEFLAGS MECOOP_RC_FLAGS
+FILEOS 0x40004
+FILETYPE 0x2
+FILESUBTYPE 0x0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", MECOOP_RC_DESCRIPTION
+      VALUE "FileVersion", MECOOP_RC_VERSION
+      VALUE "InternalName", MECOOP_RC_NAME
+      VALUE "LegalCopyright", L"Copyright \x00A9 2026 Konstantin K\x00F6ppe and Dominik K\x00F6nig (Mellow Fellows) and contributors"
+      VALUE "OriginalFilename", MECOOP_RC_FILENAME
+      VALUE "ProductName", "ME-Coop"
+      VALUE "ProductVersion", MECOOP_RC_VERSION
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

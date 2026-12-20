@@ -1,0 +1,4 @@
+# Build output (ci/build.sh, a local CMake build).
+/build*/
+/out/
+/out.build/

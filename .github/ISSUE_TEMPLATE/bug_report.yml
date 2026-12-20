@@ -1,0 +1,43 @@
+name: Bug report
+description: "Something in ME-Coop doesn't work as it should."
+body:
+  - type: input
+    id: version
+    attributes:
+      label: "Version and build id"
+      description: "The version from the main menu's notice, and the build id from the last \"MECoopMod loaded\" line of dump.log."
+    validations:
+      required: true
+  - type: dropdown
+    id: official
+    attributes:
+      label: "Official release or modified version?"
+      description: "An official release's files match the checksums published with it. Issues with modified versions go to their makers."
+      options:
+        - Official release
+        - Modified version (please report it to its makers)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: "What happened, and what did you expect?"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: "Logs"
+      description: "Attach dump.log and loader.log from Game/ME1/Binaries/Win64/MECoop/A/. If you joined someone's game, the log contains their IP address (the line \"net: joining …\"); replace it before posting."
+  - type: textarea
+    id: thirdparty
+    attributes:
+      label: "Third-party code and AI-made parts (only if you post code or a patch)"
+      description: "List code under other licenses (with its license) and parts made with AI tools, or write \"none\"."
+  - type: checkboxes
+    id: grant
+    attributes:
+      label: "Code in this issue (only if you post code or a patch)"
+      options:
+        - label: "I grant Konstantin Köppe and Dominik König (Mellow Fellows) all rights in term 8.2 of the Mellow Fellows Noncommercial License 1.0 (LICENSE.md, as it reads when I grant them) for the code I post in this issue and in my comments on it. In short: a lasting, non-exclusive right to use, change, combine, publish and distribute it and to pass that right on, also with comments removed and under other terms; the Mellow Fellows promise (term 8.4) to use it only in software everyone gets free of charge, with no ads, paywalls or paid features. I keep my copyright. Term 8 decides. I confirm everything term 8.3 lists: my own work; nothing from the game, no decompiled code, no LExSDKv2 sources and no code under other licenses unless I list it; AI-made parts named; of full age under the law that applies to me (18 in Germany) or with my parents' or guardian's consent."
+          required: false

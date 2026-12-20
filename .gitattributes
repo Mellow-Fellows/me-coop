@@ -1,0 +1,8 @@
+# Every file as it is in the repository, LF line ends everywhere: a checkout on Windows must build the same bytes as anywhere
+# else (ci/reproduce.sh).
+* text=auto eol=lf
+*.svg text eol=lf
+# Microsoft's Visual Studio channel file, byte for byte as saved (its hash is pinned in ci/Dockerfile).
+ci/vs-channel-*.json -text
+# The README's images, never touched by line-end conversion.
+*.png binary

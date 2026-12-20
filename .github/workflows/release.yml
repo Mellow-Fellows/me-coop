@@ -1,0 +1,238 @@
+# Builds and publishes a release from a version tag v<x.y.z[-pre]>. Every tag here is pushed by the Mellow Fellows' export
+# tooling, after it built the same tree and checked the files: the tag's message carries the SHA-256 of the files that build
+# gave. This workflow builds the tag again in the build image (ci/Dockerfile, ci/build.sh) and publishes only when its files
+# are byte-identical to those: two independent builds, one result. Then anyone can do the same with ci/reproduce.sh.
+#
+# The release: MECoopLoader.asi, MECoopMod.dll, me-coop-<version>.zip, manifest.json (for the Mellow Fellows launcher),
+# SHA256SUMS and build-inputs.txt; the notes are the version's CHANGELOG.md section, how to verify it, and the VirusTotal
+# reports of the three player files (uploaded by the export before the tag was pushed, linked from their SHA-256; a release
+# never waits for VirusTotal's analyses). First a draft, its files checked against GitHub's own SHA-256, attested (GitHub's
+# build provenance: which workflow built which file from which commit), then published. Releases are immutable: a published release's files and tag never change.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write      # the release
+      id-token: write      # the attestations' signing identity
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Check out the tag with its submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      # The tag names a version: v<x.y.z> or a pre-release of it, x.y.z being CMakeLists.txt's project(VERSION). The tag's
+      # message has the files the export's build gave ("<sha256>  <file>" lines).
+      - name: The version and the expected files
+        id: version
+        run: |
+          version=${TAG#v}
+          semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ "$TAG" != v* || ! "$version" =~ $semver ]]; then
+            echo "::error::$TAG is not v<x.y.z[-pre]>"; exit 1
+          fi
+          base=$(sed -n 's/^project(MECoop VERSION \([0-9]*\.[0-9]*\.[0-9]*\) .*/\1/p' CMakeLists.txt)
+          if [[ "${version%%-*}" != "$base" ]]; then
+            echo "::error::$TAG is not CMakeLists.txt's version $base or a pre-release of it"; exit 1
+          fi
+          if [[ -n "$(git status --porcelain --ignore-submodules=none)" ]]; then
+            echo "::error::the checkout isn't clean"; git status --short; exit 1
+          fi
+          # the tag object through the API (the checkout has the tagged commit, not the tag; the API also works where the
+          # repository is private, a staging trial): annotated, on the checked-out commit
+          read -r type tagsha < <(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '"\(.object.type) \(.object.sha)"')
+          if [[ "$type" != tag ]]; then
+            echo "::error::$TAG is not an annotated tag from the export"; exit 1
+          fi
+          target=$(gh api "repos/$GH_REPO/git/tags/$tagsha" --jq '"\(.object.type) \(.object.sha)"')
+          if [[ "$target" != "commit $(git rev-parse HEAD)" ]]; then
+            echo "::error::$TAG's tag object points at $target, not the checked-out $(git rev-parse HEAD)"; exit 1
+          fi
+          gh api "repos/$GH_REPO/git/tags/$tagsha" --jq .message >"$RUNNER_TEMP/tag-message"
+          echo "tagsha=$tagsha" >>"$GITHUB_OUTPUT"
+          sed -n 's/^\([0-9a-f]\{64\}\)  \(.*\)$/\1  \2/p' "$RUNNER_TEMP/tag-message" | LC_ALL=C sort -k2 >"$RUNNER_TEMP/expected"
+          if [[ $(wc -l <"$RUNNER_TEMP/expected") -ne 3 ]]; then
+            echo "::error::the tag's message doesn't list the three files"; cat "$RUNNER_TEMP/expected"; exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          [[ "$version" == *-* ]] && echo "prerelease=true" >>"$GITHUB_OUTPUT" || echo "prerelease=false" >>"$GITHUB_OUTPUT"
+          echo "image=me-coop-build:$(git rev-parse --short=12 HEAD:ci)" >>"$GITHUB_OUTPUT"
+
+      # The image is built here from ci/ each time (about ten minutes). It can't be published (Microsoft's runtime and SDK), and
+      # it isn't cached: a cache saved by a tag's run is that tag's alone (GitHub scopes caches to the ref, and every release is a
+      # new tag), and a cache this repository's default branch saved could be restored by a pull request's workflow and handed
+      # out as an artifact.
+      - name: Build the build image
+        env:
+          IMAGE: ${{ steps.version.outputs.image }}
+        run: docker build -t "$IMAGE" ci/
+
+      - name: Build
+        env:
+          IMAGE: ${{ steps.version.outputs.image }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          docker run --rm --network none -u "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$GITHUB_WORKSPACE:/work/src:ro" -v "$RUNNER_TEMP:/work/rw" "$IMAGE" \
+            sh -c "BUILD_DIR=/work/rw/build /work/src/ci/build.sh /work/src /work/rw/out --version '$VERSION'"
+
+      - name: Compare with the export's build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          out=$RUNNER_TEMP/out
+          grep -E "  (MECoopLoader\.asi|MECoopMod\.dll|me-coop-$VERSION\.zip)\$" "$out/SHA256SUMS" | LC_ALL=C sort -k2 >"$RUNNER_TEMP/built"
+          {
+            echo "### $TAG: this build and the export's"
+            echo '```'
+            cat "$RUNNER_TEMP/built"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          if ! diff "$RUNNER_TEMP/expected" "$RUNNER_TEMP/built"; then
+            echo "::error::this build differs from the export's: not published"; exit 1
+          fi
+
+      - name: Release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SERVER: ${{ github.server_url }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          notes=$(awk -v v="$VERSION" '
+            $0 ~ "^## " { if (found) exit; split($0, w, " "); if (w[2] == v) { found = 1; next } }
+            found { print }' CHANGELOG.md)
+          if [[ -z "${notes//[$'\n\t ']/}" ]]; then
+            echo "::error::CHANGELOG.md has no section ## $VERSION"; exit 1
+          fi
+          out=$RUNNER_TEMP/out
+          {
+            printf '%s\n\n' "$notes"
+            echo "### Install"
+            echo
+            echo "With the [Mellow Fellows Launcher](https://github.com/Mellow-Fellows/launcher), or by hand: see the [README]($SERVER/$GH_REPO#installation)."
+            echo
+            echo "### VirusTotal reports"
+            echo
+            # one line: GitHub shows each line break of a release's notes
+            echo "We uploaded each file to VirusTotal when we published this release; its report shows what the antivirus engines found. Mod loaders that hook into a game often draw false positives: the source and the rebuild below show what each file holds."
+            echo
+            for f in MECoopLoader.asi MECoopMod.dll "me-coop-$VERSION.zip"; do
+              sha=$(awk -v f="$f" '$2 == f { print $1 }' "$out/SHA256SUMS")
+              echo "- [\`$f\`](https://www.virustotal.com/gui/file/$sha)"
+            done
+            echo
+            echo "[Impressum / legal notice](https://www.mellow-fellows.eu/legal.html)"
+            echo
+            echo "### Verify it"
+            echo
+            echo "Built from \`$(git rev-parse HEAD)\` by [this run]($RUN). The files are byte-identical in any rebuild:"
+            echo
+            echo '```'
+            echo "ci/reproduce.sh $TAG --repo $GH_REPO"
+            # (a private repository, a staging trial, gets no attestation: › Attest the files)
+            [[ "$PRIVATE" == true ]] || echo "gh attestation verify MECoopMod.dll --repo $GH_REPO"
+            echo '```'
+            echo
+            echo "SHA-256:"
+            echo
+            echo '```'
+            cat "$out/SHA256SUMS"
+            echo '```'
+          } >"$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md" >>"$GITHUB_STEP_SUMMARY"
+
+      # A draft creates no tag of its own: the tag exists (the export pushed it). An earlier draft of this tag (a failed run's)
+      # never went out and is replaced; a published release is never touched.
+      - name: Create the draft
+        id: draft
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name == \"$TAG\") | \"\(.id) \(.draft)\"" \
+            >"$RUNNER_TEMP/existing"
+          while read -r id draft; do
+            if [[ "$draft" != true ]]; then echo "::error::$TAG is released already ($id)"; exit 1; fi
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+          done <"$RUNNER_TEMP/existing"
+          out=$RUNNER_TEMP/out
+          flags=(--draft --verify-tag --title "ME-Coop $VERSION" --notes-file "$RUNNER_TEMP/notes.md")
+          [[ "$PRERELEASE" == true ]] && flags+=(--prerelease)
+          gh release create "$TAG" "${flags[@]}" \
+            "$out/MECoopLoader.asi" "$out/MECoopMod.dll" "$out/me-coop-$VERSION.zip" \
+            "$out/manifest.json" "$out/SHA256SUMS" "$out/build-inputs.txt"
+          id=$(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name == \"$TAG\" and .draft) | .id")
+          [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::not exactly one draft of $TAG: '$id'"; exit 1; }
+          echo "id=$id" >>"$GITHUB_OUTPUT"
+
+      - name: Check the uploaded files
+        env:
+          ID: ${{ steps.draft.outputs.id }}
+        run: |
+          # SHA256SUMS lists the other files, not itself (package.py writes it last), and is uploaded too
+          { cat "$RUNNER_TEMP/out/SHA256SUMS"; echo "$(sha256sum "$RUNNER_TEMP/out/SHA256SUMS" | cut -d' ' -f1)  SHA256SUMS"; } \
+            | LC_ALL=C sort -k2 >"$RUNNER_TEMP/local"
+          gh api --paginate "repos/$GH_REPO/releases/$ID/assets" \
+            --jq '.[] | "\(.digest | ltrimstr("sha256:"))  \(.name)"' | LC_ALL=C sort -k2 >"$RUNNER_TEMP/uploaded"
+          diff "$RUNNER_TEMP/local" "$RUNNER_TEMP/uploaded" || { echo "::error::the draft's files differ from the build's"; exit 1; }
+
+      # Artifact attestations need a public repository on our plan: a private one (the export's staging trials) skips them.
+      - name: Attest the files
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/out/MECoopLoader.asi
+            ${{ runner.temp }}/out/MECoopMod.dll
+            ${{ runner.temp }}/out/me-coop-${{ steps.version.outputs.version }}.zip
+            ${{ runner.temp }}/out/manifest.json
+
+      - name: Note the skipped attestation
+        if: ${{ github.event.repository.private }}
+        run: |
+          echo "### No attestation: a private repository (a staging trial)" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Publish
+        env:
+          ID: ${{ steps.draft.outputs.id }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+          TAGSHA: ${{ steps.version.outputs.tagsha }}
+        run: |
+          # still the tag we built: a published release is immutable, so this is checked before, not after
+          now=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)
+          if [[ "$now" != "$TAGSHA" ]]; then
+            echo "::error::$TAG is now $now, not the tag $TAGSHA this run built"; exit 1
+          fi
+          latest=$([[ "$PRERELEASE" == true ]] && echo false || echo true)
+          gh api -X PATCH "repos/$GH_REPO/releases/$ID" -F draft=false -f make_latest="$latest" --silent
+          state=$(gh api "repos/$GH_REPO/releases/$ID" --jq '"draft \(.draft), immutable \(.immutable)"')
+          echo "$TAG: $state"
+          if [[ "$state" != "draft false, immutable true" ]]; then
+            echo "::error::$TAG is published, but not immutable: $state (switch on release immutability in the settings)"; exit 1
+          fi
+          echo "### Published $(gh api "repos/$GH_REPO/releases/$ID" --jq .html_url)" >>"$GITHUB_STEP_SUMMARY"
