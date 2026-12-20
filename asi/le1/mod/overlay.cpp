@@ -110,16 +110,21 @@ void DrawText(UCanvas* canvas, std::string const& text, float scale) {
     draw.Text.~FString();
 }
 
-void Stats(UCanvas* canvas) {
-    std::vector<std::string> lines = net::StatusLines();
-    if (lines.empty() && !LimitReported()) return;
-    std::string sync;
+struct {
+    std::vector<std::string> lines;
+    bool haveSync = false;
     unsigned char syncColor[3] = {};
-    bool haveSync = !lines.empty() && net::SyncLine(&sync, syncColor);
-    if (haveSync) lines.insert(lines.begin() + 1, sync);
+    std::string partnerRates;
+} g_box;
+
+void Stats(UCanvas* canvas) {
+    std::vector<std::string> lines = g_box.lines;
+    if (lines.empty() && !LimitReported()) return;
+    bool const haveSync = g_box.haveSync;
+    unsigned char const* syncColor = g_box.syncColor;
     bool limited = false;
     lines.push_back(FrameLine(&limited));
-    if (!lines.empty()) lines.back() += net::PartnerFrameRates();
+    if (!lines.empty()) lines.back() += g_box.partnerRates;
     if (UFont* font = (*GEngine)->SmallFont) canvas->Font = font;
     float const scale = 1.0f, pad = 6.0f;
     float w = 0, lineH = 0;
@@ -263,6 +268,18 @@ float FrameRate() {
     QueryPerformanceFrequency(&freq);
     bool drawing = g_frames.last && (now.QuadPart - g_frames.last) * 1000.0 / static_cast<double>(freq.QuadPart) < 1000;
     return g_frames.measured && drawing ? static_cast<float>(g_frames.fps) : 0.0f;
+}
+
+void FrameStart() {
+    if (!g_stats) {
+        g_box.lines.clear(), g_box.haveSync = false, g_box.partnerRates.clear();
+        return;
+    }
+    g_box.lines = net::StatusLines();
+    g_box.haveSync = false;
+    std::string sync;
+    if (!g_box.lines.empty() && net::SyncLine(&sync, g_box.syncColor)) g_box.lines.insert(g_box.lines.begin() + 1, sync), g_box.haveSync = true;
+    g_box.partnerRates = net::PartnerFrameRates();
 }
 
 void Command(std::string const& arg) {

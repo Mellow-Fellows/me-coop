@@ -835,6 +835,7 @@ MECOOP_MODULE_EXPORT void MECoopModuleClientTick(float, bool after) {
     hackwatch::FrameStart();
     partnerstatus::FrameStart();
     pointing::FrameStart();
+    overlay::FrameStart();
     minigame::FrameStart();
     movie::FrameStart();
     menu::FrameStart();

@@ -52,6 +52,8 @@ namespace {
 constexpr uintptr_t kWorldTickReturnRva = 0x41b2be;
 constexpr uintptr_t kNewKismetTickingRva = 0x167b770, kStreamingGateRva = 0x16be7dc;
 constexpr uintptr_t kGSRandSeedRva = 0x16c895c;
+constexpr uintptr_t kObjBeginLoadCountRva = 0x16f0590;
+constexpr uintptr_t kAsyncQueueCountRva = 0x17706b8;
 constexpr uintptr_t kQueueSequenceOpRva = 0x53e280, kQueueDelayedRva = 0x53e160;
 constexpr uintptr_t kPreloadQueueReturnRva = 0x3f200b;
 constexpr size_t kQueueOpSlot = 0x488 / 8, kQueueDelayedSlot = 0x490 / 8;
@@ -393,6 +395,12 @@ struct {
     uint32_t world = 0;
     std::unordered_set<UObject*> logged;
 } g_trackDraws;
+struct {
+    uint32_t inCall = 0, outside = 0;
+    uint32_t world = 0;
+    std::set<std::pair<UObject*, uint32_t>> logged;
+    std::map<uint32_t, uint32_t> sites;
+} g_loadDraws;
 
 struct Frame {
     UObject* obj = nullptr;
@@ -2475,6 +2483,12 @@ void LogSummaries() {
     if (g_trackDraws.inUnit || g_trackDraws.outside)
         Log("rec X3: draws in split matinees' track work (the picture's, each game's own, ADR 0107): %u in a pass or sub-pass, %u outside any",
             g_trackDraws.inUnit, g_trackDraws.outside);
+    if (g_loadDraws.inCall || g_loadDraws.outside) {
+        std::string sites;
+        for (auto const& [site, n] : g_loadDraws.sites) sites += Fmt("%s0x%x %u", sites.empty() ? "" : ", ", site, n);
+        Log("rec X3: draws inside the object loader (each game's own, LoadDraw): %u in a level op's call, %u outside one; by site: %s",
+            g_loadDraws.inCall, g_loadDraws.outside, sites.c_str());
+    }
     if (g_startCheck.recorded || g_startCheck.outside || g_startCheck.answered || g_startCheck.own)
         Log("rec X3: the conversation starts' player checks: recorded %u (refused %u), outside a recorded frame %u; the host's answers taken %u, "
             "ours without one %u", g_startCheck.recorded, g_startCheck.refused, g_startCheck.outside, g_startCheck.answered, g_startCheck.own);
@@ -3867,6 +3881,20 @@ bool TrackWorkDraw(uintptr_t site) {
     return true;
 }
 
+bool LoadDraw(uintptr_t site) {
+    if (static_cast<int32_t>(ExeDword(kObjBeginLoadCountRva)) <= 0) return false;
+    Frame const* f = g_ctx != Ctx::None ? PlaceFrame() : nullptr;
+    UObject* op = f && !f->muted && !(IsTop(f) && f->sequence) ? f->obj : nullptr;
+    ++(op ? g_loadDraws.inCall : g_loadDraws.outside);
+    ++g_loadDraws.sites[static_cast<uint32_t>(site)];
+    if (g_loadDraws.world != g_w.number) g_loadDraws.world = g_w.number, g_loadDraws.logged.clear();
+    if (g_loadDraws.logged.size() < 64 && g_loadDraws.logged.insert({op, static_cast<uint32_t>(site)}).second)
+        Log("rec: a draw (site 0x%x) inside the object loader (depth %d, the async queue %d) in %s: the load's, each game's own",
+            static_cast<uint32_t>(site), static_cast<int32_t>(ExeDword(kObjBeginLoadCountRva)), static_cast<int32_t>(ExeDword(kAsyncQueueCountRva)),
+            op ? kismet::PathOf(op).c_str() : "no level op's call");
+    return true;
+}
+
 bool AiDraw(uintptr_t site, Frame const* f) {
     size_t const from = f == &g_closed ? (g_frames.empty() ? 0 : g_frames.back().scriptDepth) : f->scriptDepth;
     if (size_t const at = AiCall(from)) {
@@ -3922,8 +3950,8 @@ bool InAiCommandStep() {
 }
 
 bool OnRand(uintptr_t callSiteRva, int* value) {
-    if (AnimationDraw(callSiteRva) || TrackWorkDraw(callSiteRva) || RandomVariableDraw(callSiteRva) || InDamageStep() || InAiCommandStep() ||
-        net::ReplayingHostHit())
+    if (AnimationDraw(callSiteRva) || TrackWorkDraw(callSiteRva) || RandomVariableDraw(callSiteRva) || LoadDraw(callSiteRva) || InDamageStep() ||
+        InAiCommandStep() || net::ReplayingHostHit())
         return false;
     if (g_drawWatching && !AiCall(0)) g_drawSites.push_back(static_cast<uint32_t>(callSiteRva));
     if (g_ctx == Ctx::None || !g_ctxRecord || g_ctxFull || !value) return false;

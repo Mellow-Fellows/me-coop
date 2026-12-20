@@ -18,6 +18,8 @@ float FrameRate();
 bool Install();
 bool ScriptOverride(UObject* self, FFrame* stack, void* result);
 
+void FrameStart();
+
 void OnProcessEvent(UObject* self, UFunction* function);
 
 }
