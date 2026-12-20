@@ -907,6 +907,7 @@ struct Shown {
     float location[3] = {};
     bool started = false;
     bool waitLogged = false;
+    bool stopWaitLogged = false;
     ObjRef<UBioActivePower> active;
     ObjRef<UBioPowerScript> script;
     bool releaseOwed = false;
@@ -1130,6 +1131,14 @@ bool TryStart(Shown& r) {
                 r.waitLogged = true;
                 counters::Add("casts: shown start waits for a weapon switch", r.powerName);
                 CasterLog(r.casterName, "casts: shown %s %u of %s waits: its slot holds a weapon switch", r.powerName.c_str(), r.key, r.casterName.c_str());
+            }
+            return false;
+        }
+        if (grenades::ShownThrowEnding(c)) {
+            if (!r.stopWaitLogged) {
+                r.stopWaitLogged = true;
+                counters::Add("casts: shown start waits for a shown throw's stop", r.powerName);
+                CasterLog(r.casterName, "casts: shown %s %u of %s waits: its slot holds a shown throw on to its stop", r.powerName.c_str(), r.key, r.casterName.c_str());
             }
             return false;
         }

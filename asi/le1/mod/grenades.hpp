@@ -9,6 +9,7 @@
 #include "common/protocol.hpp"
 
 class AActor;
+class ABioPawn;
 class APawn;
 class UBioActiveGrenade;
 class UObject;
@@ -22,6 +23,7 @@ void Uninstall();
 void BeforeStart(UBioActiveGrenade* active);
 void AfterStart(UBioActiveGrenade* active, bool started);
 void AfterEnd(UBioActiveGrenade* active, bool ended);
+bool ShownThrowEnding(ABioPawn* thrower);
 
 bool Target(UObject* active, float* point, float distance);
 

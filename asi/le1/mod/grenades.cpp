@@ -38,7 +38,8 @@ constexpr uint8_t kStepLaunch = 2, kStepStop = 3;
 constexpr uint8_t kCombatActionState = 1;
 constexpr uint8_t kDetonator = 1;
 
-enum Piece : unsigned { kHold = 1, kLaunchWait = 2, kLaunch = 4, kStick = 8, kBlast = 16, kLauncher = 32, kAnswer = 64, kNone = 128, kSelfHit = 256, kFrisbeeHits = 512 };
+enum Piece : unsigned { kHold = 1, kLaunchWait = 2, kLaunch = 4, kStick = 8, kBlast = 16, kLauncher = 32, kAnswer = 64, kNone = 128, kSelfHit = 256, kFrisbeeHits = 512,
+                        kEndStop = 1024 };
 unsigned g_without = 0;
 unsigned g_answerDelayMs = 0;
 bool Without(Piece p) {
@@ -452,7 +453,7 @@ struct Shown {
     uint32_t key = 0;
     ObjRef<ABioPawn> thrower;
     std::string name;
-    bool started = false, waitLogged = false;
+    bool started = false, waitLogged = false, stopWaitLogged = false;
     ObjRef<UBioActiveGrenade> active;
     bool holding = false;
     bool stopHeld = false, stopWritten = false;
@@ -571,6 +572,16 @@ void DestroyFrisbee(Shown& r, char const* why) {
     counters::Add("grenades: shown frisbee destroyed", r.name, "key %u: %s", r.key, why);
 }
 
+void WriteStop(Shown& r) {
+    if (r.stopWritten || !r.launchWritten || r.letGo || !(r.asked || r.unaskedLogged)) return;
+    if (!r.stopHeld && !(r.endArrived && !Without(kEndStop))) return;
+    ABioPawn* const c = r.thrower.Get();
+    UBioActiveGrenade* const a = r.active.Get();
+    if (!c || !a || !c->m_oBehavior || c->m_oBehavior->m_oCurrentModalActive != a) return;
+    c->m_eGrenadeThrowAnimationState = kStepStop, r.stopWritten = true;
+    if (!r.stopHeld) counters::Add("grenades: shown stop written at the thrower's end", r.name, "key %u", r.key & proto::kCastKeyCounter);
+}
+
 void LetGo(Shown& r, char const* why) {
     if (!r.started || r.launchWritten || r.letGo) return;
     r.letGo = true, r.holding = false, r.launchArrived = true, r.launchPoint = false;
@@ -583,6 +594,7 @@ void LetGo(Shown& r, char const* why) {
 void End(Shown& r, char const* why, bool keepFrisbee) {
     if (r.finished || r.givenBack) return;
     LetGo(r, why);
+    WriteStop(r);
     if (!keepFrisbee) DestroyFrisbee(r, why);
     r.givenBack = keepFrisbee;
     r.finished = !keepFrisbee || !r.frisbee.Get();
@@ -619,6 +631,10 @@ bool TryStart(Shown& r) {
     if (UBioActive* const modal = b->m_oCurrentModalActive) {
         if (modal->IsA(UBioActiveSelectWeapon::StaticClass())) {
             if (!r.waitLogged) r.waitLogged = true, counters::Add("grenades: shown start waits for a weapon switch", r.name);
+            return false;
+        }
+        if (grenades::ShownThrowEnding(c)) {
+            if (!r.stopWaitLogged) r.stopWaitLogged = true, counters::Add("grenades: shown start waits for the previous shown throw's stop", r.name);
             return false;
         }
         std::string const was = FullName(modal);
@@ -789,6 +805,7 @@ void ApplyEnd(proto::GrenadeEnd const& m) {
     if (!r) return counters::Add("grenades: an edge of a throw not shown here", "GrenadeEnd");
     r->endArrived = true;
     if (!r->started && !r->finished) return Drop(*r, "its GrenadeEnd came while its start waited");
+    WriteStop(*r);
     if (!r->launchArrived) LetGo(*r, "the host's GrenadeEnd with no launch edge");
     if (r->launchArrived && m.launched != r->hostLaunched) {
         Log("grenades: WARNING shown throw %u of %s: the host's GrenadeEnd says %s, its GrenadeLaunch said %s", r->key, r->name.c_str(),
@@ -862,7 +879,7 @@ void TickOne(Shown& r) {
                 r.key, r.name.c_str(), b ? static_cast<unsigned>(b->m_eCurrentActionState) : 255u, a ? static_cast<int>(a->m_animationPlaybackState) : -1,
                 a ? static_cast<int>(a->m_eGrenadeThrowAnimationState) : -1);
         }
-        if ((r.asked || r.unaskedLogged) && r.stopHeld && !r.stopWritten) c->m_eGrenadeThrowAnimationState = kStepStop, r.stopWritten = true;
+        WriteStop(r);
     }
     if (r.askedLaunch && !r.frisbeeFound && !r.frisbeeLost) {
         r.frisbeeLost = true;
@@ -1211,6 +1228,17 @@ void Uninstall() {
     g_watch = false;
 }
 
+bool ShownThrowEnding(ABioPawn* thrower) {
+    UBioPawnBehavior* const b = thrower ? thrower->m_oBehavior : nullptr;
+    UBioActive* const modal = b ? b->m_oCurrentModalActive : nullptr;
+    if (!modal || !modal->IsA(UBioActiveGrenade::StaticClass()) || Without(kEndStop)) return false;
+    auto* const a = static_cast<UBioActiveGrenade*>(modal);
+    if (a->m_animationPlaybackState <= 1 || a->m_eGrenadeThrowAnimationState == kStepStop) return false;
+    for (Shown const& r : g_shown)
+        if (r.started && r.thrower.Raw() == thrower && r.active.Raw() == a) return true;
+    return false;
+}
+
 void BeforeStart(UBioActiveGrenade* active) {
     g_asking = active;
 }
@@ -1527,7 +1555,7 @@ void Command(std::string const& arg) {
             Piece piece;
         } const pieces[] = {{"hold", kHold},         {"launch-wait", kLaunchWait}, {"launch", kLaunch}, {"stick", kStick}, {"blast", kBlast},
                             {"launcher", kLauncher}, {"answer", kAnswer},          {"none", kNone},     {"selfhit", kSelfHit},
-                            {"frisbeehits", kFrisbeeHits}};
+                            {"frisbeehits", kFrisbeeHits}, {"endstop", kEndStop}};
         if (a1 == "off") return g_without = 0, g_answerDelayMs = 0, Log("grenades: test off: every piece on");
         if (a1 == "without")
             for (auto const& p : pieces)
@@ -1537,7 +1565,7 @@ void Command(std::string const& arg) {
             unsigned long const ms = std::strtoul(a2.c_str(), &end, 10);
             if (!a2.empty() && end && !*end && ms <= 10000) return g_answerDelayMs = static_cast<unsigned>(ms), Log("grenades: test answer-delay %lu ms", ms);
         }
-        return Log("usage: grenades test without hold|launch-wait|launch|stick|blast|launcher|answer|none|selfhit|frisbeehits | grenades test answer-delay <ms> | "
+        return Log("usage: grenades test without hold|launch-wait|launch|stick|blast|launcher|answer|none|selfhit|frisbeehits|endstop | grenades test answer-delay <ms> | "
                    "grenades test off");
     }
     if (verb == "status") {
