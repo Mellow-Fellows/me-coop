@@ -2481,7 +2481,7 @@ void LogSummaries() {
             g_clear.recorded, g_clear.outside, g_clear.answered, g_clear.atReturn, g_clear.own, g_clear.picture, g_clear.notReplaying, g_clear.resets);
     if (g_aiDraws) Log("rec X3: the AI's draws in op calls (each game's own, AiDraw): %u", g_aiDraws);
     if (g_trackDraws.inUnit || g_trackDraws.outside)
-        Log("rec X3: draws in split matinees' track work (the picture's, each game's own, ADR 0107): %u in a pass or sub-pass, %u outside any",
+        Log("rec X3: draws in split matinees' track work (the picture's, each game's own): %u in a pass or sub-pass, %u outside any",
             g_trackDraws.inUnit, g_trackDraws.outside);
     if (g_loadDraws.inCall || g_loadDraws.outside) {
         std::string sites;
@@ -2740,7 +2740,7 @@ void DumpRecord(FILE* f, Entry const& entry) {
     R::Record const& r = entry.record;
     R::PassHeader const& h = r.header;
     uint32_t w = r.kismetWorld;
-    fprintf(f, "pass %u world %u (D30 %u) delta %.6f (0x%08x) flags 0x%02x", h.pass, w, r.d30World, static_cast<double>(FloatOf(h.deltaBits)),
+    fprintf(f, "pass %u world %u (load world %u) delta %.6f (0x%08x) flags 0x%02x", h.pass, w, r.d30World, static_cast<double>(FloatOf(h.deltaBits)),
             h.deltaBits, h.flags);
     if (h.flags & R::kHasTimeSeconds) fprintf(f, " time %.6f", static_cast<double>(FloatOf(h.timeSecondsBits)));
     if (h.flags & R::kHasGameTime) fprintf(f, " game %.6f", static_cast<double>(FloatOf(h.gameTimeBits)));
@@ -2994,7 +2994,7 @@ void ClientTick(bool after) {
     g_role = status.role;
     uint8_t d30 = static_cast<uint8_t>(status.world);
     if (g_d30Known && d30 != g_d30)
-        Log("rec: D30's world went from %u to %u at pass %u of Kismet world %u", g_d30, d30, g_w.pass, g_w.number);
+        Log("rec: the load world went from %u to %u at pass %u of Kismet world %u", g_d30, d30, g_w.pass, g_w.number);
     g_d30 = d30, g_d30Known = true;
     g_wanted = g_mode == Mode::On || (g_mode == Mode::Auto && g_role == 1);
     if (g_dumpPending) {
@@ -3874,7 +3874,7 @@ bool TrackWorkDraw(uintptr_t site) {
     if (g_trackDraws.world != g_w.number) g_trackDraws.world = g_w.number, g_trackDraws.logged.clear();
     if (g_trackDraws.logged.size() < 64 && g_trackDraws.logged.insert(w->op).second) {
         std::string const calls = CallsText(w->scriptDepth, 6);
-        Log("rec: a draw (site 0x%x) in %s's tracks (%s), under: %s: the picture's, each game's own (ADR 0107)", static_cast<uint32_t>(site),
+        Log("rec: a draw (site 0x%x) in %s's tracks (%s), under: %s: the picture's, each game's own", static_cast<uint32_t>(site),
             kismet::PathOf(w->op).c_str(), inUnit ? "in a pass or sub-pass" : "outside any pass",
             calls.empty() ? "no script call in its step" : calls.c_str());
     }

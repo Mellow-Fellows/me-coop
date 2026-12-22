@@ -374,6 +374,20 @@ void SortWrapper(UObject* self, FFrame* stack, void* result) {
     ItemBlocked("Sort", ListName(self), nullptr);
 }
 
+wrap::Wrapped g_passives{L"Function SFXGame.BioGamerProfile.AwardAllPassiveBonusTalents"};
+unsigned g_passiveLines = 0;
+void PassivesWrapper(UObject* self, FFrame* stack, void* result) {
+    if (!self || !self->IsA(UBioGamerProfile::StaticClass()) || !net::ClientInSession()) return g_passives.original(self, stack, result);
+    auto* profile = static_cast<UBioGamerProfile*>(self);
+    auto* count = reinterpret_cast<int32_t*>(reinterpret_cast<uintptr_t>(&profile->aPassiveBonusTalents) + 8);
+    int32_t const n = *count;
+    *count = 0;
+    g_passives.original(self, stack, result);
+    *count = n;
+    if (g_passiveLines++ < 20)
+        Log("progression: our profile's passive bonus talents not awarded (its list of %d, a script call): the host's Shepard's talents come as its progression", n);
+}
+
 uintptr_t AchievementHook(UObject* profile, int id, uint32_t earned, uint32_t plot, uint32_t award, uint32_t save) {
     loaderguard::Frame frame;
     if (award && net::InHostsWorld()) {
@@ -460,7 +474,7 @@ void FrameStart() {
 }
 
 void NewSession() {
-    g_rankLines = g_adderLines = g_achievementLines = g_resourceLines = g_itemLines = g_noticeLines = g_gearLines = g_tickerLines = 0;
+    g_rankLines = g_passiveLines = g_adderLines = g_achievementLines = g_resourceLines = g_itemLines = g_noticeLines = g_gearLines = g_tickerLines = 0;
 }
 
 bool Install() {
@@ -517,9 +531,12 @@ bool Install() {
     if (!WrapAll(std::make_index_sequence<std::size(g_adders)>{})) return Log("progression: WARNING the talent container's adders not all wrapped"), false;
     if (!wrap::Wrap(g_sort, &SortWrapper) || wrap::IndexMissed(g_sort)) return Log("progression: WARNING BioInventory.Sort not wrapped"), false;
     if (!wrap::Wrap(g_helmet, &HelmetWrapper) || wrap::IndexMissed(g_helmet)) return Log("progression: WARNING BioPawn.SetHeadGearVisiblePreference not wrapped"), false;
+    if (!wrap::Wrap(g_passives, &PassivesWrapper) || wrap::IndexMissed(g_passives))
+        return Log("progression: WARNING BioGamerProfile.AwardAllPassiveBonusTalents not wrapped"), false;
     Log("progression: player 2's own talent, resource, item and gear writers hooked (ScaleToRank, the achievement grant, %zu container adders, the squad "
         "inventory's four resource writers; the item lists' Add, Remove, SubsumeItems, Empty and Sort, both tickers, the X-mods' install and uninstall "
-        "in %zu vtables, ClearNewItemFlags; the item interface's Equip, Unequip, SetQuickSlot and ClearQuickSlot, the helmet setter)",
+        "in %zu vtables, ClearNewItemFlags; the item interface's Equip, Unequip, SetQuickSlot and ClearQuickSlot, the helmet setter, the profile's "
+        "passive bonus talents' award)",
         std::size(g_adders), std::size(kInstallSlotRvas));
     return true;
 }
@@ -546,6 +563,7 @@ void Uninstall() {
     for (Adder& a : g_adders) wrap::Unwrap(a.w);
     wrap::Unwrap(g_sort);
     wrap::Unwrap(g_helmet);
+    wrap::Unwrap(g_passives);
 }
 
 }

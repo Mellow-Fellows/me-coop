@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.27)
 if(NOT DEFINED CMAKE_BUILD_TYPE AND NOT DEFINED ENV{CMAKE_BUILD_TYPE})
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "")
 endif()
-project(MECoop VERSION 1.0.0 LANGUAGES C CXX RC)
+project(MECoop VERSION 1.0.1 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -87,7 +87,7 @@ file(STRINGS "${ENET_ROOT}/protocol.c" enet_sends REGEX "enet_socket_send *\\(")
 list(LENGTH enet_sends enet_protocol_sends)
 if(NOT enet_send_count EQUAL 1 OR NOT enet_protocol_sends EQUAL 1 OR NOT enet_receive_count EQUAL 1)
   message(FATAL_ERROR "ENet sends at ${enet_send_count} and receives at ${enet_receive_count} places, the seal hooks protocol.c's "
-                      "one of each (ADR 0198): read the new path before moving the ENet pin")
+                      "one of each: read the new path before moving the ENet pin")
 endif()
 set_source_files_properties("${ENET_ROOT}/protocol.c" PROPERTIES COMPILE_DEFINITIONS "enet_socket_send=mecoop_enet_socket_send")
 

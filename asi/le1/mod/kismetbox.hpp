@@ -34,6 +34,8 @@ bool ApplyUnitRuns(mecoop::record::UnitRuns const& runs, uint32_t gap);
 enum class Copy { None, Held, Closed, Missing };
 Copy CopyOf(uint8_t world, uint32_t pass, mecoop::proto::PausedUnit unit, uint32_t opener = 0);
 char const* CopyName(Copy copy);
+bool CreditsRunning();
+void CloseCredits();
 bool Marked();
 enum class Answer { Closed, Queued, Diverged };
 Answer ApplyHostAnswer(mecoop::record::UiClose const& answer, UObject* op, uint32_t gap, uint32_t item);

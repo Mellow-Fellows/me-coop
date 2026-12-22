@@ -8,5 +8,6 @@ namespace movie {
 bool Install();
 void Uninstall();
 void FrameStart();
+void OnMapLoadEntry();
 
 }

@@ -3,6 +3,8 @@
 // See LICENSE.md.
 #include "animbranch.hpp"
 
+#include <windows.h>
+
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -13,6 +15,7 @@
 #include "LESDK/Headers.hpp"
 #include "common/makename.hpp"
 #include "common/engine.hpp"
+#include "common/loader_guard.hpp"
 #include "common/log.hpp"
 #include "common/objref.hpp"
 #include "counters.hpp"
@@ -159,6 +162,7 @@ void Reset() {
     g_powerWatch.clear();
     g_ownWatch.clear();
     g_sceneStartPawn = nullptr, g_sceneStartSets = -1;
+    DrivesBegin();
 }
 
 bool ReadPower(APawn* pawn, PowerNodes* out) {
@@ -325,6 +329,163 @@ void WatchOwnAfter(char const* why, APawn* pawn) {
             return;
         }
     g_ownWatch.push_back({pawn, why, false, 3, true});
+}
+
+namespace {
+
+constexpr uintptr_t kBehaviourVtableRva = 0x13053a0;
+constexpr uintptr_t kChoiceSlotRva = kBehaviourVtableRva + 0x2c0;
+constexpr uintptr_t kChoiceRva = 0xc14270;
+constexpr uint8_t kPostureBehaviour = 4;
+constexpr int kStormChild = 2;
+
+using ChoiceFn = int (*)(UObject* behaviour, float delta, UAnimNode* node);
+ChoiceFn g_choice = nullptr;
+void** g_choiceSlot = nullptr;
+unsigned g_fallbacks = 0;
+unsigned g_basesCount = 0;
+unsigned g_copySprints = 0;
+std::vector<ObjRef<UAnimNode>> g_toldNodes;
+std::vector<ObjRef<UAnimNode>> g_toldCopies;
+std::vector<ObjRef<APawn>> g_drivenSprints;
+
+bool FirstOf(std::vector<ObjRef<UAnimNode>>& told, UAnimNode* node) {
+    for (ObjRef<UAnimNode> const& n : told)
+        if (n.Is(node)) return false;
+    if (told.size() >= 64) return false;
+    told.emplace_back(node);
+    return true;
+}
+
+uintptr_t Base() { return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)); }
+
+bool WriteSlot(void** slot, void* fn) {
+    DWORD old;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) return false;
+    *slot = fn;
+    VirtualProtect(slot, sizeof(void*), old, &old);
+    return true;
+}
+
+std::vector<ObjRef<UAnimNodeBlendBase>> g_basesSet;
+
+char const* MakeDrawable(UAnimNode* node, USkeletalMeshComponent* mesh, int depth) {
+    if (!node || depth > 6) return nullptr;
+    if (node->IsA(UAnimNodeSequence::StaticClass())) {
+        auto* const q = static_cast<UAnimNodeSequence*>(node);
+        return q->AnimSeqName.GetName() && strcmp(q->AnimSeqName.GetName(), "None") && !q->AnimSeq ? "a sprint animation its sets lack" : nullptr;
+    }
+    if (!node->IsA(UAnimNodeBlendBase::StaticClass())) return nullptr;
+    auto* const blend = static_cast<UAnimNodeBlendBase*>(node);
+    FAnimBlendChild* const c = blend->Children.GetData();
+    unsigned const n = blend->Children.Count();
+    if (node->IsA(UBioAnimNodeBlendAdditive::StaticClass()) && n == 3) {
+        if (!c[1].Anim) return "a direction additive without its additive";
+        if (!c[2].Anim) {
+            if (node->SkelComponent != mesh) return "a direction additive without its base pose, not in the pawn's own tree";
+            c[2].Anim = c[1].Anim;
+            std::erase_if(g_basesSet, [](ObjRef<UAnimNodeBlendBase> const& b) { return !b.Get(); });
+            g_basesSet.emplace_back(blend);
+            ++g_basesCount;
+        }
+        return MakeDrawable(c[0].Anim, mesh, depth + 1);
+    }
+    for (unsigned i = 0; i < n; ++i)
+        if (char const* const why = MakeDrawable(c[i].Anim, mesh, depth + 1)) return why;
+    return nullptr;
+}
+
+bool ControllerSprints(AController* c) {
+    if (!c) return false;
+    if (c->IsA(ABioPlayerController::StaticClass())) return static_cast<ABioPlayerController*>(c)->bStorming != 0;
+    return c->IsA(ABioAiController::StaticClass()) && static_cast<ABioAiController*>(c)->bWantsToSprint != 0;
+}
+
+bool DrivenSprints(AActor* pawn) {
+    for (ObjRef<APawn> const& p : g_drivenSprints)
+        if (p.Is(static_cast<APawn*>(pawn))) return true;
+    return false;
+}
+
+int ChoiceHook(UObject* behaviour, float delta, UAnimNode* node) {
+    loaderguard::Frame frame;
+    int const child = g_choice(behaviour, delta, node);
+    if (!behaviour || !node || (child != kStormChild && g_drivenSprints.empty())) return child;
+    if (static_cast<UBioAnimNodeBlendStateActionBehavior*>(behaviour)->ActionBehavior != kPostureBehaviour) return child;
+    if (!node->IsA(UAnimNodeBlendBase::StaticClass())) return child;
+    auto* const blend = static_cast<UAnimNodeBlendBase*>(node);
+    if (blend->Children.Count() <= static_cast<unsigned>(kStormChild)) return child;
+    USkeletalMeshComponent* const mesh = node->SkelComponent;
+    AActor* const owner = mesh ? mesh->Owner : nullptr;
+    if (!owner || !owner->IsA(ABioPawn::StaticClass())) return child;
+    bool const copy = DrivenSprints(owner);
+    if (!copy) {
+        if (child != kStormChild) return child;
+        AController* const controller = static_cast<ABioPawn*>(owner)->Controller;
+        if (!controller || !controller->IsA(ABioPlayerController::StaticClass())) return child;
+    }
+    char const* const nodeName = node->NodeName.GetName();
+    char const* const ownerName = owner->Name.GetName();
+    unsigned const basesBefore = g_basesCount;
+    char const* const why = MakeDrawable(blend->Children.GetData()[kStormChild].Anim, mesh, 0);
+    if (g_basesCount != basesBefore)
+        Log("anim: %s_%d's %s: %u of its sprint's directions had no base pose: set, so it draws while it turns", ownerName ? ownerName : "?",
+            owner->Name.Number - 1, nodeName ? nodeName : "?", g_basesCount - basesBefore);
+    if (!why) {
+        if (copy) {
+            ++g_copySprints;
+            if (FirstOf(g_toldCopies, node))
+                Log("anim: %s_%d's %s shows its sprint, as the game that moves it says", ownerName ? ownerName : "?", owner->Name.Number - 1,
+                    nodeName ? nodeName : "?");
+        }
+        return kStormChild;
+    }
+    ++g_fallbacks;
+    if (FirstOf(g_toldNodes, node))
+        Log("anim: %s_%d's %s keeps its posture off Storm while it sprints: its Storm child has %s, so it shows its run", ownerName ? ownerName : "?",
+            owner->Name.Number - 1, nodeName ? nodeName : "?", why);
+    return static_cast<ABioPawn*>(owner)->bIsCrouched ? 1 : 0;
+}
+
+}
+
+bool InstallStormChoice() {
+    if (g_choiceSlot) return true;
+    if (!loaderguard::Available())
+        return Log("anim: WARNING the loader has no MECoopLoaderEnter/Leave (older loader): the posture's Storm choice not wrapped"), false;
+    auto** const slot = reinterpret_cast<void**>(Base() + kChoiceSlotRva);
+    if (reinterpret_cast<uintptr_t>(*slot) != Base() + kChoiceRva)
+        return Log("anim: WARNING the action behaviour's choice slot holds rva 0x%llx, not the supported build's 0x%llx: not wrapped",
+                   static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(*slot) - Base()), static_cast<unsigned long long>(kChoiceRva)),
+               false;
+    g_choice = reinterpret_cast<ChoiceFn>(Base() + kChoiceRva);
+    if (!WriteSlot(slot, reinterpret_cast<void*>(&ChoiceHook))) return Log("anim: WARNING the action behaviour's choice slot couldn't be written"), false;
+    g_choiceSlot = slot;
+    Log("anim: the posture's Storm choice wrapped (BioAnimNodeBlendStateActionBehavior +0x2c0 at rva 0x%llx)", static_cast<unsigned long long>(kChoiceSlotRva));
+    return true;
+}
+
+void UninstallStormChoice() {
+    if (!g_choiceSlot) return;
+    WriteSlot(g_choiceSlot, reinterpret_cast<void*>(g_choice)), g_choiceSlot = nullptr;
+    Log("anim: the posture's Storm choice put back (%u ticks kept a pawn off Storm, %u put a copy on it)", g_fallbacks, g_copySprints);
+    unsigned back = 0;
+    for (ObjRef<UAnimNodeBlendBase> const& b : g_basesSet)
+        if (UAnimNodeBlendBase* const n = b.Get(); n && n->Children.Count() == 3 && n->Children.GetData()[2].Anim == n->Children.GetData()[1].Anim)
+            n->Children.GetData()[2].Anim = nullptr, ++back;
+    if (g_basesCount) Log("anim: the sprint directions' base poses taken out again: %u (%u set in all)", back, g_basesCount);
+    g_basesSet.clear();
+    g_toldNodes.clear(), g_toldCopies.clear();
+}
+
+void DrivesBegin() { g_drivenSprints.clear(); }
+
+void DrivenSprint(APawn* pawn, bool sprint) {
+    if (sprint && pawn && !DrivenSprints(pawn)) g_drivenSprints.emplace_back(pawn);
+}
+
+bool Sprints(APawn* pawn) {
+    return pawn && pawn->IsA(ABioPawn::StaticClass()) && (DrivenSprints(pawn) || ControllerSprints(pawn->Controller));
 }
 
 }

@@ -1,0 +1,77 @@
+# Keeps the build image (ci/Dockerfile) in this repository's Actions cache, for the release workflow. Saved from main: a cache
+# saved by a tag's run would be that tag's alone (GitHub scopes caches to the ref, and every release is a new tag), while one
+# saved from the default branch is read by every tag's run. Each export updates main, so this runs then: it builds and saves the
+# image when ci/'s files changed, and otherwise reads the cache once, which restarts GitHub's seven days without use after which
+# a cache is dropped. It also runs twice a week, so the entry outlives a quiet stretch between releases.
+#
+# The image is never published (it holds Microsoft's C/C++ runtime and Windows SDK, whose terms forbid passing them on), and
+# this cache is no way around that: a pull request's workflow could read it, so no outside contributor's workflow may run here
+# without our approval (Settings › Actions › "Require approval for all external contributors"), and we give none. A release
+# whose image came from here still builds every file from the tag's source, and publishes only when its files are the export's
+# byte for byte (release.yml): an image that built anything else couldn't pass. ci/reproduce.sh never uses a cache.
+name: Build image
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 4 * * 1,4'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  image:
+    name: Build or keep the build image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: ci
+
+      # The image's name and the cache's key by ci/'s tree: the same as release.yml's
+      - name: Image tag
+        id: image
+        run: |
+          echo "tag=me-coop-build:$(git rev-parse --short=12 HEAD:ci)" >>"$GITHUB_OUTPUT"
+          echo "key=build-image-$(git rev-parse HEAD:ci)" >>"$GITHUB_OUTPUT"
+
+      - name: Restore the image
+        id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: image.tar
+          key: ${{ steps.image.outputs.key }}
+
+      - name: Build the image
+        if: steps.restore.outputs.cache-hit != 'true'
+        env:
+          TAG: ${{ steps.image.outputs.tag }}
+        run: docker build -t "$TAG" ci/ && docker save -o image.tar "$TAG"
+
+      - name: Save the image
+        if: steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: image.tar
+          key: ${{ steps.image.outputs.key }}
+
+      - name: Summary
+        env:
+          HIT: ${{ steps.restore.outputs.cache-hit }}
+          KEY: ${{ steps.image.outputs.key }}
+        run: |
+          if [[ "$HIT" == true ]]; then echo "### $KEY: in the cache, kept"; else echo "### $KEY: built and saved"; fi \
+            >>"$GITHUB_STEP_SUMMARY"

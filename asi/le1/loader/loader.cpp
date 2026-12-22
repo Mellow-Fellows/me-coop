@@ -579,6 +579,8 @@ int g_engineTickNesting = 0;
 bool g_frameClientTickDone = false;
 
 std::atomic<uint64_t> g_ticks{0};
+std::atomic<uint64_t> g_frameTicks{0};
+constexpr ULONGLONG kFrameStartStallMs = 30000;
 DWORD g_gameThreadId = 0;
 DWORD g_watchdogThreadId = 0;
 
@@ -888,7 +890,7 @@ void LogThreadStack(DWORD id, bool game) {
     LogFrames(id, w, false);
 }
 
-void LogAllThreads(double seconds) {
+void LogAllThreads(double seconds, bool frameStartOnly) {
     std::vector<DWORD> ids{g_gameThreadId};
     DWORD const pid = GetCurrentProcessId(), self = GetCurrentThreadId();
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -903,8 +905,12 @@ void LogAllThreads(double seconds) {
     }
     size_t const total = ids.size();
     if (ids.size() > static_cast<size_t>(kMaxThreads)) ids.resize(kMaxThreads);
-    Log("watchdog: the game thread hasn't ticked for %.1f s: the stacks of %zu of the game's %zu threads follow (the watchdog's own aside)", seconds,
-        ids.size(), total);
+    if (frameStartOnly)
+        Log("watchdog: the modules' frame start hasn't come for %.1f s while the client's tick still runs nested (the game thread loops in a wait inside its own processing, a load's or a movie's): the stacks of %zu of the game's %zu threads follow (the watchdog's own aside)",
+            seconds, ids.size(), total);
+    else
+        Log("watchdog: the game thread hasn't ticked for %.1f s: the stacks of %zu of the game's %zu threads follow (the watchdog's own aside)", seconds,
+            ids.size(), total);
     LogRenderState(ReadRenderState());
     for (size_t i = 0; i < ids.size(); ++i) LogThreadStack(ids[i], i == 0);
     Log("watchdog: the stacks end");
@@ -1036,7 +1042,7 @@ void RaiseThroughCrashReport() {
 void GameStopped(double seconds) {
     if (HANDLE t = CreateThread(nullptr, 0, &StopReaper, nullptr, 0, nullptr)) CloseHandle(t);
     Log("watchdog: the render thread died and the game thread has waited on it for %.1f s: the game ends through the crash report", seconds);
-    LogAllThreads(seconds);
+    LogAllThreads(seconds, false);
     HANDLE game = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, g_gameThreadId);
     CONTEXT c{};
     c.ContextFlags = CONTEXT_FULL;
@@ -1069,6 +1075,9 @@ DWORD WINAPI Watchdog(void*) {
     uint64_t last = g_ticks.load();
     ULONGLONG since = GetTickCount64(), nextPoll = since + 1000;
     bool reported = false, focused = true, deathSeen = false;
+    uint64_t lastFrame = g_frameTicks.load();
+    ULONGLONG frameSince = since;
+    bool frameReported = false;
     uint64_t deathTicks = 0;
     RECT clip{};
     GetClipCursor(&clip);
@@ -1084,11 +1093,21 @@ DWORD WINAPI Watchdog(void*) {
         uint64_t now = g_ticks.load();
         ULONGLONG ms = GetTickCount64();
         if (now != last) {
-            if (reported) Log("watchdog: the game thread ticks again after %.1f s", (ms - since) / 1000.0);
+            if (reported) {
+                Log("watchdog: the game thread ticks again after %.1f s", (ms - since) / 1000.0);
+                frameSince = ms;
+            }
             last = now, since = ms, reported = false;
         } else if (!reported && ms - since >= 10000) {
-            LogAllThreads((ms - since) / 1000.0);
+            LogAllThreads((ms - since) / 1000.0, false);
             reported = true;
+        }
+        if (uint64_t const frame = g_frameTicks.load(); frame != lastFrame) {
+            if (frameReported) Log("watchdog: the modules' frame start came again after %.1f s", (ms - frameSince) / 1000.0);
+            lastFrame = frame, frameSince = ms, frameReported = false;
+        } else if (frame && !frameReported && !reported && ms - frameSince >= kFrameStartStallMs) {
+            LogAllThreads((ms - frameSince) / 1000.0, true);
+            frameReported = true;
         }
         RenderState const render = ReadRenderState();
         if (g_renderProbe && render.threaded && !render.healthy && !render.exiting) {
@@ -1137,6 +1156,7 @@ void ClientTickHook(UObject* self, float deltaSeconds) {
         return;
     }
     g_frameClientTickDone = true;
+    g_frameTicks.fetch_add(1, std::memory_order_relaxed);
     if (ULONGLONG const now = GetTickCount64(); now >= g_nextScan) {
         g_nextScan = now + 500;
         ScanModules();
@@ -1591,6 +1611,40 @@ void HookGrenadeTarget() {
         g_grenadeTargetHooked ? "ok" : "WARNING FAILED");
 }
 
+using MotionBlurScaleFn = float(BYTE* component);
+MotionBlurScaleFn* g_motionBlurScaleOrig = nullptr;
+constexpr uintptr_t kMotionBlurScaleRva = 0x251eb0;
+constexpr uintptr_t kMotionBlurScaleCallRvas[] = {0x79d3af, 0x79d442, 0x7a2073, 0x87aa84};
+constexpr uintptr_t kMotionBlurScaleShareRva = 0x1022814;
+float const* g_motionBlurScaleShare = nullptr;
+bool g_motionBlurScaleHooked = false;
+
+template <typename R>
+R CallSlot(BYTE* object, size_t offset) {
+    return reinterpret_cast<R (*)(BYTE*)>(*reinterpret_cast<void**>(*reinterpret_cast<BYTE**>(object) + offset))(object);
+}
+
+float MotionBlurScaleHook(BYTE* component) {
+    float const own = *reinterpret_cast<float const*>(component + 0x164);
+    BYTE* const owner = *reinterpret_cast<BYTE* volatile*>(component + 0x78);
+    BYTE* const pawn = owner ? CallSlot<BYTE*>(owner, 0x6e8) : nullptr;
+    BYTE* const controller = pawn ? *reinterpret_cast<BYTE* volatile*>(pawn + 0x400) : nullptr;
+    if (!controller) return own;
+    if (CallSlot<int>(controller, 0x8c8) || *reinterpret_cast<void* volatile*>(pawn + 0x490)) return 0.f;
+    return CallSlot<BYTE>(controller, 0x320) != 0 ? own : own * *g_motionBlurScaleShare;
+}
+
+void HookMotionBlurScale() {
+    auto* base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
+    if (!CallsAt(base, kMotionBlurScaleCallRvas, std::size(kMotionBlurScaleCallRvas), kMotionBlurScaleRva, "MECoopLoader_MotionBlurScale")) return;
+    g_motionBlurScaleShare = reinterpret_cast<float const*>(base + kMotionBlurScaleShareRva);
+    SPIReturn rc = g_spi->InstallHook("MECoopLoader_MotionBlurScale", base + kMotionBlurScaleRva, reinterpret_cast<void*>(&MotionBlurScaleHook),
+                                      reinterpret_cast<void**>(&g_motionBlurScaleOrig));
+    g_motionBlurScaleHooked = rc == SPIReturn::Success;
+    Log("MECoopLoader_MotionBlurScale hook at rva 0x%llx: %s", static_cast<unsigned long long>(kMotionBlurScaleRva),
+        g_motionBlurScaleHooked ? "ok" : "WARNING FAILED");
+}
+
 using PropertyAddFn = void(UObject* manager, UObject* property, UObject* target);
 PropertyAddFn* g_propertyAddOrig = nullptr;
 PropertyAddFn* g_propertyRemoveOrig = nullptr;
@@ -1971,6 +2025,7 @@ void HookNatives() {
     HookStartCheck();
     HookPortArms();
     HookGrenadeTarget();
+    HookMotionBlurScale();
     HookPropertyAdd();
     HookDestroyActor();
     HookSquadLoops();
@@ -2027,6 +2082,7 @@ MECOOP_MODULE_EXPORT bool MECoopLoaderClipEventHooked() { return g_clipEventHook
 MECOOP_MODULE_EXPORT uint32_t MECoopLoaderDestroyGate() { return g_destroyActorHooked ? 1u : 0u; }
 MECOOP_MODULE_EXPORT uint32_t MECoopLoaderPropertyAdd() { return g_propertyAddHooked && g_propertyRemoveHooked ? 2u : 0u; }
 MECOOP_MODULE_EXPORT uint32_t MECoopLoaderGrenadeTarget() { return g_grenadeTargetHooked ? 1u : 0u; }
+MECOOP_MODULE_EXPORT uint32_t MECoopLoaderMotionBlurScale() { return g_motionBlurScaleHooked ? 1u : 0u; }
 MECOOP_MODULE_EXPORT void MECoopLoaderSetKismetClock(bool on, float timeSeconds) {
     g_kismetClock = timeSeconds;
     g_kismetClockOn.store(on, std::memory_order_relaxed);

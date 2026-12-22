@@ -22,6 +22,7 @@
 
 #include <cmath>
 #include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <cwctype>
 #include <deque>
@@ -30,6 +31,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <type_traits>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -155,6 +157,7 @@ uint32_t HeardSilentMs(ENetHost const* host, ENetPeer const* peer) {
     return 0;
 }
 double g_hostLoadingAtMs = 0;
+double g_hostLoadingSinceMs = 0;
 ENetHost* CreatedHost(ENetHost* host) {
     if (!host) return nullptr;
     if (!seal::Attach(host)) return enet_host_destroy(host), nullptr;
@@ -470,6 +473,7 @@ void FillPawnState(APawn* pawn, proto::ActorState& s, bool oursToDrive) {
     UBioPawnBehavior* b = static_cast<ABioPawn*>(pawn)->m_oBehavior;
     if (!b) return;
     s.desiredSpeed = b->m_fDesiredMaxSpeed;
+    s.sprint = animbranch::Sprints(pawn);
     s.actionState = ActionStateGoing(b);
     proto::ShotAim shot;
     bool const aimed = ownAim && b->m_eCurrentActionState == 1 && ShotAimOf(pawn, &shot);
@@ -774,6 +778,7 @@ struct SampleOf {
     uint32_t pass = 0;
     uint32_t snapshot = 0;
     float desiredSpeed = -1;
+    bool sprint = false;
 };
 
 AActor* MoverHere(uint32_t key);
@@ -811,6 +816,7 @@ struct Interp {
     double delayMs = kInterpolationDelayMs;
     bool haveOffset = false;
     unsigned held = 0;
+    unsigned sprintHolds = 0;
 
     bool Current(uint32_t sequence) const {
         return buffer.empty() || sequence >= buffer.back().sequence;
@@ -870,7 +876,7 @@ struct Interp {
                 *physics = a->physics == proto::kPhysicsInterpolating || b->physics == proto::kPhysicsInterpolating ? proto::kPhysicsInterpolating : b->physics;
             if (of)
                 of->kismetWorld = buffer[i + 1].kismetWorld, of->pass = buffer[i + 1].pass, of->snapshot = buffer[i + 1].sequence,
-                of->desiredSpeed = b->desiredSpeed;
+                of->desiredSpeed = b->desiredSpeed, of->sprint = b->sprint;
             return true;
         }
         for (auto it = buffer.rbegin(); it != buffer.rend(); ++it) {
@@ -881,7 +887,9 @@ struct Interp {
                 rot->Pitch = s->rotation[0], rot->Yaw = s->rotation[1], rot->Roll = s->rotation[2];
                 *vel = {};
                 if (physics) *physics = s->physics;
-                if (of) of->kismetWorld = it->kismetWorld, of->pass = it->pass, of->snapshot = it->sequence, of->desiredSpeed = s->desiredSpeed;
+                if (of) of->kismetWorld = it->kismetWorld, of->pass = it->pass, of->snapshot = it->sequence, of->desiredSpeed = s->desiredSpeed, of->sprint = s->sprint;
+                if (s->sprint && sprintHolds++ < 10)
+                    Log("net: actor %u's newest state held while it sprints (%.0f ms past its snapshot's time)", id, renderTime - it->hostTimeMs);
                 ++held;
                 return true;
             }
@@ -1367,6 +1375,8 @@ struct State {
         std::array<bool, kSlots + 1> joinedPending{};
         bool hostIntroKnown = false;
         bool droppedBeforeIntro = false;
+        std::vector<std::vector<uint8_t>> bulkBeforeIntro;
+        std::optional<proto::SaveFile> saveAhead;
         proto::Intro hostIntro;
         struct World {
             bool requested = false, granted = false;
@@ -1982,8 +1992,8 @@ size_t Send(ENetPeer* peer, M const& msg, wire::RefEncoder* refs = nullptr) {
     return SendBytes(peer, row, bytes);
 }
 
-template <class M>
-size_t SendAll(M const& msg) {
+template <class M, class Per = std::nullptr_t>
+size_t SendAll(M const& msg, Per per = nullptr) {
     if (!g.host) return 0;
     proto::Row const& row = proto::RowOf<M>();
     if (!SendGateOurWorld(row)) return 0;
@@ -2001,7 +2011,14 @@ size_t SendAll(M const& msg) {
             withheld = why;
             continue;
         }
-        if (bytes.empty() && !EncodeFor(msg, bytes, nullptr)) return 0;
+        if constexpr (std::is_same_v<Per, std::nullptr_t>) {
+            if (bytes.empty() && !EncodeFor(msg, bytes, nullptr)) return 0;
+        } else {
+            M own = msg;
+            per(p.conn, own);
+            bytes.clear();
+            if (!EncodeFor(own, bytes, nullptr)) return 0;
+        }
         if (size_t b = SendBytes(p.conn, row, bytes, !sentOne)) sent = b, sentOne = true;
     }
     if (withheld) WorldWithheld(row, withheld);
@@ -3167,6 +3184,47 @@ bool SameProgressionMember(proto::ProgressionMember const& a, proto::Progression
            a.specialization == b.specialization && a.spectreRank == b.spectreRank;
 }
 
+std::string ProgressionMemberDiff(proto::ProgressionMember const& mine, proto::ProgressionMember const& host) {
+    using std::to_string;
+    std::string out;
+    auto put = [&](std::string const& text) { out += (out.empty() ? "" : ", ") + text; };
+    auto i32 = [&](char const* what, int32_t ours, int32_t theirs) {
+        if (ours != theirs) put(std::string(what) + " " + to_string(ours) + "/" + to_string(theirs));
+    };
+    auto f32 = [&](char const* what, float ours, float theirs) {
+        if (SameBits(ours, theirs)) return;
+        char b[96];
+        snprintf(b, sizeof b, "%s %.9g/%.9g", what, ours, theirs);
+        put(b);
+    };
+    i32("level", mine.level, host.level), i32("points", mine.points, host.points), i32("pool", mine.poolPoints, host.poolPoints);
+    i32("stamina", mine.stamina, host.stamina), i32("focus", mine.focus, host.focus), i32("precision", mine.precision, host.precision);
+    i32("coordination", mine.coordination, host.coordination), f32("health per level", mine.healthPerLevel, host.healthPerLevel);
+    i32("shepard", mine.shepard, host.shepard), f32("charm", mine.charm, host.charm), f32("intimidate", mine.intimidate, host.intimidate);
+    f32("haggle", mine.haggle, host.haggle), i32("specialization", mine.specialization, host.specialization);
+    i32("spectre rank", mine.spectreRank, host.spectreRank), i32("talents", static_cast<int32_t>(mine.talents.size()), static_cast<int32_t>(host.talents.size()));
+    auto text = [&](proto::ProgressionTalent const& t) {
+        std::string s = to_string(t.id) + " (rank " + to_string(t.rank);
+        if (t.simple) return s + " simple)";
+        s += " max " + to_string(t.maxRank) + " offset " + to_string(t.levelOffset) + " per " + to_string(t.levelsPerRank) + " order " + to_string(t.visualOrder) + " prereqs";
+        for (size_t k = 0; k < t.prereqIds.size(); ++k) s += " " + to_string(t.prereqIds[k]) + ":" + (k < t.prereqRanks.size() ? to_string(t.prereqRanks[k]) : "?");
+        return s + ")";
+    };
+    auto find = [](std::vector<proto::ProgressionTalent> const& list, int32_t id) -> proto::ProgressionTalent const* {
+        for (proto::ProgressionTalent const& t : list)
+            if (t.id == id) return &t;
+        return nullptr;
+    };
+    for (proto::ProgressionTalent const& o : mine.talents) {
+        proto::ProgressionTalent const* h = find(host.talents, o.id);
+        if (!h) put("talent " + text(o) + "/none");
+        else if (!SameProgressionTalent(o, *h)) put("talent " + text(o) + "/" + text(*h));
+    }
+    for (proto::ProgressionTalent const& h : host.talents)
+        if (!find(mine.talents, h.id)) put("talent none/" + text(h));
+    return out.empty() ? "nothing but the gear, or the talents' order" : out;
+}
+
 USFXSaveGame* CurrentSaveGame() {
     auto* engine = *reinterpret_cast<UObject**>(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + 0x17813f0);
     return engine && engine->IsA(USFXEngine::StaticClass()) ? static_cast<USFXEngine*>(engine)->CurrentSaveGame : nullptr;
@@ -3522,6 +3580,14 @@ void PutProgressionTalents(ABioPawn* pawn, std::vector<proto::ProgressionTalent>
         }
         changed = true;
     }
+    for (unsigned i = c->m_SimpleTalentArray.Count(); i-- > 0;) {
+        UBioTalent* talent = c->m_SimpleTalentArray.GetData()[i];
+        if (!talent || wanted.count(talent->m_nID)) continue;
+        ours.erase(talent->m_nID);
+        c->m_SimpleTalentArray.Erase(i);
+        changed = true;
+        Log("net join: our simple talent %d on %s removed: the host's member has none", talent->m_nID, FullName(pawn).c_str());
+    }
     for (int32_t id : ours) {
         if (wanted.count(id)) continue;
         UBioTalentContainer_execRemoveTalent_Parms p;
@@ -3718,13 +3784,21 @@ void ClientProgressionWrite() {
         proto::ProgressionMember const mine = ReadProgressionMember(p, a, shepard);
         auto const it = c.members.find(mine.tag);
         if (it != c.members.end() && !SameProgressionMember(mine, it->second, false) && c.lines++ < 20)
-            Log("net join: our copy of %s's progression differed from the host's: level %d (the host's %d), points %d (%d), pool %d (%d): the host's",
-                mine.tag.c_str(), mine.level, it->second.level, mine.points, it->second.points, mine.poolPoints, it->second.poolPoints);
+            Log("net join: our copy of %s's progression differed from the host's (ours/the host's: %s): the host's", mine.tag.c_str(),
+                ProgressionMemberDiff(mine, it->second).c_str());
     });
     if (c.recordsKnown && !SameRecords(ReadAbsentRecords(squad), c.records) && c.lines++ < 20)
         Log("net join: our copy of the absent members' records differed from the host's (%zu of ours, %zu of the host's): the host's", ReadAbsentRecords(squad).size(),
             c.records.size());
     ClientApplyProgression(true, true, true);
+    ForEachProgressionMember(squad, [&](ABioPawn* p, UBioAttributesPawnParty* a, bool shepard) {
+        if (medigel::BorrowedOn(p)) return;
+        proto::ProgressionMember const mine = ReadProgressionMember(p, a, shepard);
+        auto const it = c.members.find(mine.tag);
+        if (it != c.members.end() && !SameProgressionMember(mine, it->second, false) && c.lines++ < 20)
+            Log("net join: WARNING our copy of %s's progression still differs from the host's after its write (ours/the host's: %s)", mine.tag.c_str(),
+                ProgressionMemberDiff(mine, it->second).c_str());
+    });
 }
 
 void ClientProgressionAfterMenu() {
@@ -3996,6 +4070,12 @@ void ReceivePacket(ENetEvent const& e, bool host, double now) {
         }
         return host ? HostOnIntro(e.peer, intro) : ClientOnIntro(intro);
     }
+    if (!host && !g.join.hostIntroKnown && e.channelID == static_cast<uint8_t>(proto::Channel::Bulk)) {
+        g.join.bulkBeforeIntro.emplace_back(e.packet->data, e.packet->data + e.packet->dataLength);
+        counters::Add("net client: the host's bulk packet before its intro, read after it");
+        Log("net client: the host's bulk packet came before its intro (%zu bytes): read after it", e.packet->dataLength);
+        return;
+    }
     bool& dropped = host ? g.intros[e.peer].dropped : g.join.droppedBeforeIntro;
     if (!(host ? g.intros[e.peer].known : g.join.hostIntroKnown && g.join.hostIntro.protocol == OurProtocol())) {
         if (!dropped)
@@ -4223,7 +4303,7 @@ void HostHandle(ENetEvent const& e) {
             char text[32];
             uint32_t const a = ntohl(e.peer->address.host);
             snprintf(text, sizeof text, "%u.%u.%u.%u", a >> 24 & 255, a >> 16 & 255, a >> 8 & 255, a & 255);
-            Log("net host: REFUSED a connect from %s:%u: not on this PC's networks and its link not under the pair's key (ADR 0201)", text,
+            Log("net host: REFUSED a connect from %s:%u: not on this PC's networks and its link not under the pair's key", text,
                 e.peer->address.port);
             g.refusedPeers.insert(e.peer);
             g.intros[e.peer].unheard = true;
@@ -4292,6 +4372,7 @@ void HostPeerGone(ENetPeer* peer, Peer* player) {
     uint64_t const gone = p.player;
     g_records.End(peer, "the client left"), p.conn = nullptr, p.player = 0, p.awaitsLoad = false, p.resyncGiveUps = 0;
     p.joining = false, p.announce = false;
+    notice::DropInLobby(p.slot, "that player left again");
     p.load = {}, p.world = {};
     if (p.remote.id) g.shotsIn.erase(p.remote.id);
     p.name.clear(), p.rosterSent.clear(), p.leavesOwed.clear();
@@ -4616,7 +4697,8 @@ void OnMessage(proto::Hello const& hello, Inbound const& in) {
         p.pause.remote = false, p.pause.remoteMode = 0, p.pause.remotePanel.clear(), p.pause.remoteWheel = false, p.pause.remoteActivity = proto::PartnerActivity::None;
     if (g.load.ready) SendMapReady(in.peer);
     static uint32_t s_joins = 0;
-    if (p.conn != in.peer) p.joinOrder = ++s_joins;
+    bool const newPlayer = p.conn != in.peer;
+    if (newPlayer) p.joinOrder = ++s_joins;
     p.conn = in.peer, ++p.connection;
     if (std::vector<proto::GameOption> const options = HostOptionsNow(); !options.empty())
         HostSendOptionsTo(in.peer, options, "the player's welcome");
@@ -4654,6 +4736,7 @@ void OnMessage(proto::Hello const& hello, Inbound const& in) {
         p.load.waitLoading = true;
         p.awaitsLoad = true;
         Log("net host: the client starts from the save we load next");
+        if (newPlayer && noWorld) notice::PlayerInLobby(p.slot, PeerName(p), 1 + PlayersIn(), 1 + g_playersAdmitted);
     }
 }
 
@@ -6549,6 +6632,36 @@ void ClientOnScriptFix(proto::ScriptFix const& m) {
 }
 
 uint64_t OurPlayerId();
+void ClientAfterReceive(ENetPeer* peer, double now) {
+    if (g.join.hostIntroKnown && !g.join.bulkBeforeIntro.empty()) {
+        std::vector<std::vector<uint8_t>> early = std::move(g.join.bulkBeforeIntro);
+        g.join.bulkBeforeIntro.clear();
+        if (g.join.hostIntro.protocol != OurProtocol()) {
+            Log("net client: %zu bulk packets of the host's from before its intro dropped: its protocol isn't ours", early.size());
+        } else {
+            for (std::vector<uint8_t> const& bytes : early) {
+                ENetPacket* packet = enet_packet_create(bytes.data(), bytes.size(), ENET_PACKET_FLAG_RELIABLE);
+                if (!packet) continue;
+                ENetEvent e{};
+                e.type = ENET_EVENT_TYPE_RECEIVE;
+                e.peer = peer;
+                e.channelID = static_cast<uint8_t>(proto::Channel::Bulk);
+                e.packet = packet;
+                Log("net client: the host's bulk packet from before its intro read now (%zu bytes)", bytes.size());
+                ReceivePacket(e, false, now);
+                enet_packet_destroy(packet);
+            }
+        }
+    }
+    if (g.join.saveAhead && g.copiesIn.next >= g.join.saveAhead->orderedBefore) {
+        proto::SaveFile const save = std::move(*g.join.saveAhead);
+        g.join.saveAhead.reset();
+        Log("net join: resync %u: our channel 1 has the %u packets the host sent before its save: the save handled now", save.sequence,
+            save.orderedBefore);
+        ClientOnSaveFile(save);
+    }
+}
+
 void ClientHandle(ENetEvent const& e, double now) {
     if (e.type == ENET_EVENT_TYPE_CONNECT) {
         game_build::Build const& own = game_build::Current();
@@ -6561,7 +6674,7 @@ void ClientHandle(ENetEvent const& e, double now) {
         memcpy(hello.exeSha256, own.sha256, sizeof hello.exeSha256);
         g.copiesIn = {};
         g.ourDisconnects.erase(e.peer);
-        g.join.hostIntroKnown = false, g.join.droppedBeforeIntro = false;
+        g.join.hostIntroKnown = false, g.join.droppedBeforeIntro = false, g.join.bulkBeforeIntro.clear(), g.join.saveAhead.reset();
         if (OurProtocol() >= proto::kFirstIntroProtocol) SendIntro(e.peer);
         Send(e.peer, hello);
         Log("net client: connected, hello sent");
@@ -6601,16 +6714,11 @@ void ClientHandle(ENetEvent const& e, double now) {
         return;
     }
     if (e.type != ENET_EVENT_TYPE_RECEIVE) return;
-    if (g_hostLoadingAtMs) {
-        double const ms = NowMs() - g_hostLoadingAtMs;
-        counters::Add("net client: the host's game blocked on a load", "ms", "%.0f ms", ms);
-        if (ms >= 1000) Log("net client: the host's load done (%.0f ms after its HostLoading)", ms);
-        g_hostLoadingAtMs = 0;
-    }
     bool ordered = e.channelID == static_cast<uint8_t>(proto::Channel::Ordered);
     if (!ordered || CopiesOrderedArrived(e)) ReceivePacket(e, false, now);
     enet_packet_destroy(e.packet);
     if (ordered || e.channelID == static_cast<uint8_t>(proto::Channel::Copies)) CopiesDrain(e.peer, now);
+    ClientAfterReceive(e.peer, now);
 }
 
 void OnMessage(proto::PlayerName const& m, Inbound const& in) {
@@ -6719,9 +6827,19 @@ void OnMessage(proto::Roster const& m, Inbound const&) {
 }
 
 void OnMessage(proto::HostLoading const& m, Inbound const&) {
+    bool const fresh = !g_hostLoadingAtMs;
     g_hostLoadingAtMs = std::max(NowMs(), 1.0);
+    if (fresh) g_hostLoadingSinceMs = g_hostLoadingAtMs;
     static unsigned lines = 0;
-    if (lines++ < 20) Log("net client: the host's game blocks on a load (after its pass %u): our notice names it after a second of its silence", m.pass);
+    if (fresh && lines++ < 20) Log("net client: the host's game blocks on a load (after its pass %u): our notice names it after a second of its silence", m.pass);
+}
+
+void ClientHostLoadDone(uint64_t echoUs) {
+    if (!g_hostLoadingAtMs || static_cast<double>(echoUs) <= g_hostLoadingAtMs * 1000.0) return;
+    double const ms = NowMs() - g_hostLoadingSinceMs;
+    counters::Add("net client: the host's game blocked on a load", "ms", "%.0f ms", ms);
+    if (ms >= 1000) Log("net client: the host's load done (%.0f ms after its first HostLoading)", ms);
+    g_hostLoadingAtMs = 0;
 }
 
 void OnMessage(proto::Welcome const& welcome, Inbound const&) {
@@ -6906,6 +7024,7 @@ void OnMessage(proto::Heartbeat const& m, Inbound const& in) {
         return;
     }
     p.theirDatagramsIn = g_eventDatagramsIn, p.theirSimulatedLost = g_eventSimulatedLost;
+    ClientHostLoadDone(m.echoUs);
     p.hostLinkPingMs = m.linkPingMs, p.hostLossTenths = m.lossTenths;
     uint8_t world = 0;
     uint32_t pass = 0;
@@ -7128,7 +7247,7 @@ void OnMessage(proto::SpectateState const& m, Inbound const& in) {
 void ClientOnSpectateState(proto::SpectateState const& m) {
     g.join.world.hostStory = m.active;
     if (g.join.world.hostStory) {
-        Log("net join: host story mode began (its snapshots go on: ADR 0090)");
+        Log("net join: host story mode began (its snapshots go on)");
     } else {
         g.join.world.hostStoryEndedMs = NowMs();
         Log("net join: host story mode ended");
@@ -7257,6 +7376,13 @@ void OnMessage(proto::MenuPartnerInput const& m, Inbound const& in) {
 }
 
 void OnMessage(proto::SaveFile const& m, Inbound const&) {
+    if (g.copiesIn.next < m.orderedBefore) {
+        counters::Add("net join: the host's save ahead of its channel 1, held");
+        Log("net join: resync %u: the host's save came ahead of its channel 1 (%u of the %u packets sent before it here): held until they're in",
+            m.sequence, g.copiesIn.next, m.orderedBefore);
+        g.join.saveAhead = m;
+        return;
+    }
     ClientOnSaveFile(m);
 }
 
@@ -7520,7 +7646,7 @@ void ApplyDesiredSpeed(APawn* pawn, float desiredSpeed) {
     CallFunction(pawn, L"SetDesiredSpeed", &parms, true);
 }
 
-Drove DrivePawn(APawn* pawn, Placement const& at, FRotator const& rot, FVector const& vel, float desiredSpeed) {
+Drove DrivePawn(APawn* pawn, Placement const& at, FRotator const& rot, FVector const& vel, float desiredSpeed, bool sprint) {
     bool moved = false;
     if (!at.baseKey) {
         moved = PlaceAsOtherHasIt(pawn, at.place);
@@ -7551,6 +7677,7 @@ Drove DrivePawn(APawn* pawn, Placement const& at, FRotator const& rot, FVector c
         pawn->Acceleration = {};
     }
     ApplyDesiredSpeed(pawn, desiredSpeed);
+    animbranch::DrivenSprint(pawn, sprint);
     return moved ? Drove::Moved : Drove::Failed;
 }
 
@@ -7708,7 +7835,7 @@ bool ClientOwnPlotWrite(int kind, int index, uint32_t raw) {
     unsigned count = ++g_plotBlocked[caller];
     if (count <= 3 || count % 100 == 0)
         Log("net join: our plot write %s = 0x%x %s blocked (caller 0x%llx, %u so far): the host's comes", PlotName(kind, index).c_str(), raw,
-            profile ? "of the account's profile (0044)" : writer == record::Writer::OpCall ? "in a step's world code"
+            profile ? "of the account's profile" : writer == record::Writer::OpCall ? "in a step's world code"
             : lockstep::InPass()                ? "in a pass"
             : lockstep::InUnit()                ? "in a performed conversation transition"
                                                 : "outside a driven unit",
@@ -7749,7 +7876,7 @@ void ClientOnPlotState(proto::PlotState const& m) {
     diff(t->BoolVariables, m.bools, 'b');
     diff(t->IntVariables, m.ints, 'i');
     diff(t->FloatVariables, m.floats, 'f');
-    Log("net join: the host's plot table at gap %u: %u words differ here (compared at the same place, not adopted: D41)", m.at.gap, differ);
+    Log("net join: the host's plot table at gap %u: %u words differ here (compared at the same place, not adopted)", m.at.gap, differ);
 }
 
 ABioTriggerStream** g_currentTrigger = nullptr;
@@ -10616,7 +10743,7 @@ void HostApplyRemote(Peer& pl, double now) {
     }
     pl.remote.inSweep = sweep;
     if (proto::ActorState const* st = pl.remote.interp.Latest(pl.remote.id); st && !cover::CopyApplyOff()) ApplyCoverState(pawn, *st, pl.remote.cover);
-    Drove const drove = DrivePawn(pawn, at, rot, vel, of.desiredSpeed);
+    Drove const drove = DrivePawn(pawn, at, rot, vel, of.desiredSpeed, of.sprint);
     if (drove == Drove::NotHere) MoverAbsent(pawn, at.baseKey, of, pl.remote.id, "the client's companion");
     else if (drove == Drove::Failed) ++g.setLocationFailed;
     if (proto::ActorState const* st = pl.remote.interp.Latest(pl.remote.id, &pl.remote.weaponSnapshot))
@@ -10765,7 +10892,7 @@ void HoldForcedMove(proto::ForcedMove const& msg, APawn* p, std::string const& w
     counters::Add("net join: the host's forced move held: its destination's level still coming here", waiting);
     if (!logged)
         Log("net join: forced move epoch %u at gap %u to (%.0f, %.0f, %.0f) held: its levels %s are asked shown by the host and not visible here "
-            "yet (our show follows the host's completion, ADR 0229); our companion waits with its physics off",
+            "yet (our show follows the host's completion); our companion waits with its physics off",
             msg.epoch, msg.at.gap, spotAt.X, spotAt.Y, spotAt.Z, waiting.c_str());
 }
 
@@ -10832,7 +10959,7 @@ void ApplyForcedMove(proto::ForcedMove const& msg, APawn* p, Placement const& at
     FVector was = p->Location;
     FRotator rot = p->Rotation;
     rot.Yaw = msg.yaw;
-    DrivePawn(p, at, rot, {}, -1);
+    DrivePawn(p, at, rot, {}, -1, false);
     if (APlayerController* pc = LocalPlayerController()) pc->Rotation.Yaw = msg.yaw;
     g.join.epoch = msg.epoch;
     ++g.join.forcedMoves;
@@ -11887,7 +12014,7 @@ void JoinApplyPuppets(double now) {
                 if (g_testCoverRefused && a.cover.known) --g_testCoverRefused, a.cover.asking = true, a.cover.askingWhy |= 1;
             }
             PuppetGetUpEase(pawn, a.hold, id, "puppet", at);
-            if (DrivePawn(pawn, at, rot, vel, of.desiredSpeed) != Drove::Moved) ++g.setLocationFailed;
+            if (DrivePawn(pawn, at, rot, vel, of.desiredSpeed, of.sprint) != Drove::Moved) ++g.setLocationFailed;
             RecordDrivenBase(id, pawn, at.baseKey);
             a.lastDriven = PlaceNow(pawn), a.lastYaw = pawn->Rotation.Yaw, a.haveDriven = true;
             ++a.applied;
@@ -12049,7 +12176,7 @@ void JoinSpectate(double now) {
         } else if (g.interp.Sample(g.join.world.shepardId, now, &at, &rot, &vel, &hostPhysics, &of) && hostPhysics != proto::kPhysicsInterpolating) {
             ClientApplyShepardCover(shepard);
             PuppetGetUpEase(shepard, g.join.world.shepardHold, g.join.world.shepardId, "Shepard", at);
-            Drove const drove = DrivePawn(shepard, at, rot, vel, of.desiredSpeed);
+            Drove const drove = DrivePawn(shepard, at, rot, vel, of.desiredSpeed, of.sprint);
             if (drove == Drove::NotHere) MoverAbsent(shepard, at.baseKey, of, g.join.world.shepardId, "Shepard"), DropDrivenBase(g.join.world.shepardId);
             else RecordDrivenBase(g.join.world.shepardId, shepard, at.baseKey);
             if (drove == Drove::Failed) ++g.setLocationFailed;
@@ -12270,7 +12397,7 @@ void JoinTick(double now) {
             ClientApplyShepardCover(s);
             ClientApplyShepardWeapon(s);
             PuppetGetUpEase(s, g.join.world.shepardHold, g.join.world.shepardId, "Shepard", at);
-            Drove const drove = DrivePawn(s, at, rot, vel, of.desiredSpeed);
+            Drove const drove = DrivePawn(s, at, rot, vel, of.desiredSpeed, of.sprint);
             if (drove != Drove::NotHere) RecordDrivenBase(g.join.world.shepardId, s, at.baseKey);
             if (drove == Drove::NotHere) {
                 MoverAbsent(s, at.baseKey, of, g.join.world.shepardId, "Shepard");
@@ -12329,7 +12456,7 @@ void PauseReceived(Peer& p, proto::PauseState const& msg) {
     g.pause.unitLogged.clear(), g.pause.unitDiverged = false;
     g.pause.waitingLogged = false;
     ++g.pause.received;
-    if (p.pause.remoteBy) Log("net pause: the host's pause is player %d's, relayed (ADR 0218 § 7)", p.pause.remoteBy + 1);
+    if (p.pause.remoteBy) Log("net pause: the host's pause is player %d's, relayed", p.pause.remoteBy + 1);
     Log("net pause: %s %s%s, after its pass %u of Kismet world %u%s%s", g.host ? "client" : "host", p.pause.remote ? "paused" : "resumed",
         p.pause.remote ? (" (mode " + std::to_string(msg.mode) + ", panel " + (p.pause.remotePanel.empty() ? "-" : p.pause.remotePanel) + ")").c_str() : "",
         msg.pass, msg.kismetWorld, p.pause.remoteUnit == proto::PausedUnit::Box ? ", its paused unit (a box)" : p.pause.remoteUnit == proto::PausedUnit::Screen ? ", its paused unit (the squad screen)" : p.pause.remoteUnit == proto::PausedUnit::Menu ? ", its followed menu, opener " : "",
@@ -12877,6 +13004,7 @@ void PauseTick() {
     bool ownGameOver = local && !g.host && _stricmp(panel.c_str(), "GameOver") == 0;
     if (ownGameOver) local = false, mode = 0, panel.clear();
     bool sendPaused = local;
+    if (g.host && kismetbox::CreditsRunning()) sendPaused = false, mode = 0, panel.clear();
     if (!g.host) ClientBrakeTick();
     if (!g.host && Other().brake.asking && !local) sendPaused = true, mode = 0, panel = "CatchingUp";
     bool ownLoadHold = g.host && g.resync.ownLoad &&
@@ -13425,7 +13553,7 @@ void ClientBlockAutoSave(bool session) {
     }
     game->m_bDissableAutoSave = 1;
     b.autoSaveOff = game;
-    Log("net join: our timed autosave off for this session's world (D13)");
+    Log("net join: our timed autosave off for this session's world (saves are the host's)");
 }
 bool g_applyingGameOver = false;
 
@@ -13572,7 +13700,7 @@ uint32_t SetProfilePlotHook(void* profile, void* a, void* b, void* c) {
     loaderguard::Frame frame;
     if (ClientWorldIsHosts()) {
         if (g_profileSavesBlocked++ < 5)
-            Log("net: our account profile's save blocked: a session, or the host's world after it (0044; %u so far)", g_profileSavesBlocked);
+            Log("net: our account profile's save blocked: a session, or the host's world after it (%u so far)", g_profileSavesBlocked);
         return 0;
     }
     return g_setProfilePlot(profile, a, b, c);
@@ -13631,7 +13759,7 @@ uint32_t IsAbleToSaveHook(void* world, FString* reason) {
         std::wstring const why = names::Strip(text::W(text::Id::OnlyHostSaves, {names::Host()}));
         reason->~FString(), new (reason) FString(why.c_str());
     }
-    if (g_saveBlocks++ < 3) Log("net: our game can't save: %s (D13)", g.join.active ? "a session" : "the host's world after its session");
+    if (g_saveBlocks++ < 3) Log("net: our game can't save: %s (saves are the host's)", g.join.active ? "a session" : "the host's world after its session");
     return 0;
 }
 
@@ -13674,7 +13802,7 @@ bool BlockScriptOverride(UObject* self, FFrame* stack, void*) {
     if (!g.join.active || !g.clientWelcomed) {
         if (!g_hostWorldKept || (!saveStep && f != b.quickSave)) return false;
         if (b.logged[8]++ < 3)
-            Log("net: our %s blocked: the host's world after its session (D13)", f == b.autoSave ? "autosave step" : f == b.quickSave ? "quick save" : "character save step");
+            Log("net: our %s blocked: the host's world after its session", f == b.autoSave ? "autosave step" : f == b.quickSave ? "quick save" : "character save step");
         return true;
     }
     if ((f == b.skipCinematic || f == b.cinematicFF) && !GameWouldSkip(self, f)) {
@@ -13692,8 +13820,8 @@ bool BlockScriptOverride(UObject* self, FFrame* stack, void*) {
         return true;
     }
     if (saveStep) {
-        if (f == b.saveCharacter) return once(21, "character save step (our saves stay ours: D13; the step ends with the host's)"), true;
-        return once(3, "autosave step (our saves stay ours: D13; the step ends with the host's)"), true;
+        if (f == b.saveCharacter) return once(21, "character save step (our saves stay ours; the step ends with the host's)"), true;
+        return once(3, "autosave step (our saves stay ours; the step ends with the host's)"), true;
     }
     if (f == b.lootCorpse) return once(11, "corpse's loot (the host's roll is the one)"), true;
     if (f == b.grantExperience) return once(13, "XP grant (the host's XP and level come as its progression)"), true;
@@ -13726,7 +13854,7 @@ bool BlockScriptOverride(UObject* self, FFrame* stack, void*) {
         return true;
     }
     if (f == b.quickSave) {
-        once(7, "quick save (only Shepard's player saves: D13)");
+        once(7, "quick save (only Shepard's player saves)");
         notice::Answer(text::W(text::Id::CantSaveGame), text::W(text::Id::OnlyHostSaves, {names::Host()}), notice::kShortMs);
         return true;
     }
@@ -13842,6 +13970,12 @@ bool LoaderHooksHere() {
     if (!grenade || grenade() != 1) {
         StartRefused(StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
         return Log("net: WARNING the loader doesn't answer the grenade's interface (older than this mod, or its hook refused: loader.log): no session"),
+               false;
+    }
+    auto* motionBlur = reinterpret_cast<MECoopLoaderMotionBlurScaleFn*>(GetProcAddress(loader, MECOOP_LOADER_MOTIONBLURSCALE));
+    if (!motionBlur || motionBlur() != 1) {
+        StartRefused(StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
+        return Log("net: WARNING the loader doesn't report its motion blur scale (older than this mod, or its hook refused: loader.log): no session"),
                false;
     }
     auto* propertyAdd = reinterpret_cast<MECoopLoaderPropertyAddFn*>(GetProcAddress(loader, MECOOP_LOADER_PROPERTYADD));
@@ -14052,8 +14186,8 @@ bool StartJoin(std::string const& hostAddress, int squadIndex, std::string const
     g.join.character = character;
     g.join.asked = character;
     g.join.start = start;
-    if (via) Log("net: joining by code through the punched socket (ADR 0199)");
-    else Log("net: WARNING joining by address: the link is encrypted but not authenticated (ADR 0201; a join by code is both)");
+    if (via) Log("net: joining by code through the punched socket");
+    else Log("net: WARNING joining by address: the link is encrypted but not authenticated (a join by code is both)");
     Log("net: joining %s:%u (protocol v%u), will control %s", hostAddress.c_str(), g.port, static_cast<unsigned>(OurProtocol()),
         squadIndex == kNoCompanion ? "nobody (we spectate)" : character.empty() ? ("the host's squad[" + std::to_string(squadIndex) + "]").c_str() : character.c_str());
     if (start == proto::JoinStart::HostNextLoad) Log("net: joining for the host's next load (nextload): we load the save it loads");
@@ -14171,9 +14305,9 @@ void HostBlocksOnLoad(uint32_t pass) {
     double const now = NowMs();
     if (now - lastMs < 1000) return;
     lastMs = now;
-    Send(nullptr, proto::HostLoading{pass});
+    size_t const sent = SendAll(proto::HostLoading{pass});
     enet_host_flush(g.host);
-    counters::Add("net host: our game blocked on a load, the players told");
+    if (sent) counters::Add("net host: our game blocked on a load, the players told");
 }
 
 void GameExit() {
@@ -14239,6 +14373,7 @@ void StopWith(proto::DisconnectReason why) {
     for (Peer& p : g.peers) HostReleaseRemote(p, "net stop");
     g_records.End("net stop");
     DropReceived();
+    notice::DropInLobby(0, "the session stopped");
     reach::HostStopping(g.host);
     Close(g.client, "client", why);
     Close(g.host, "host", why);
@@ -15552,7 +15687,10 @@ std::wstring FindSaveFile(std::string const& name) {
 void HostSendSaveFile(State::Resync const& r, std::vector<uint8_t> const& file) {
     using SR = proto::SaveReason;
     SR const reason = r.retry ? SR::Retry : r.ownLoad ? SR::HostLoad : r.joining ? SR::Join : SR::Resync;
-    SendAll(proto::SaveFile{r.sequence, r.name, file, r.answersLadder, reason});
+    SendAll(proto::SaveFile{r.sequence, r.name, file, r.answersLadder, reason}, [](ENetPeer* peer, proto::SaveFile& m) {
+        auto const it = g.copiesOut.find(peer);
+        m.orderedBefore = it != g.copiesOut.end() && it->second.connectID == peer->connectID ? it->second.next : 0;
+    });
     g.load.noteReason = reason, g.load.noteOwed = true, g.load.noteSequence = r.sequence;
     if (g.host) enet_host_flush(g.host);
     for (Peer& p : g.peers)
@@ -16921,14 +17059,7 @@ bool HostsOutcomeOnly(USequenceOp* op) {
 bool g_creditsClose = false;
 
 void ClientCreditsCloseTick() {
-    if (!std::exchange(g_creditsClose, false) || g.host) return;
-    UBioSFPanel* panel = flash::FindPanel("Credits");
-    UBioSFHandler* h = panel ? panel->m_DefaultHandler : nullptr;
-    if (!h || !h->IsA(UBioSFHandler_Credits::StaticClass())) return Log("net join: the host's credits ended: ours are gone already");
-    UBioSFHandler_Credits_execHandleEvent_Parms p{};
-    p.nCommand = 4;
-    CallFunction(h, L"HandleEvent", &p, true);
-    Log("net join: our credits closed at the host's end (their cancel): %s", flash::FindPanel("Credits") ? "WARNING still up" : "gone");
+    if (std::exchange(g_creditsClose, false) && !g.host) kismetbox::CloseCredits();
 }
 
 uint32_t ForceEnd(USequenceOp* op, LatentUpdateFn original, float deltaTime, record::OutputBits const& hostOutputs) {
@@ -17316,7 +17447,7 @@ public:
                     ToUtf8(HandlerNameOf(op->Class)).c_str(), PathOf(op).c_str());
             if (!op->IsA(USeqAct_ToggleInput::StaticClass()) && !op->IsA(USeqAct_ToggleHUD::StaticClass()) &&
                 !op->IsA(USeqAct_ForceFeedback::StaticClass()))
-                DivergedHere("a step on Shepard outside the freeze's three classes reached our controller (ADR 0099)");
+                DivergedHere("a step on Shepard outside the freeze's three classes reached our controller");
         }
         if (!held_.empty()) action_ = action, pc_ = pc;
     }
@@ -18407,7 +18538,7 @@ void PlayerSwapBegin() {
         if (g_playerSwap.notOurs++ < 5)
             Log("net join: WARNING our controller has our companion, whose controller is %s: our Kismet sees our companion as the player's",
                 FullName(companion->Controller).c_str());
-        Diverged("our companion's controller isn't ours in our Kismet's unit (ADR 0098)");
+        Diverged("our companion's controller isn't ours in our Kismet's unit");
         return;
     }
     AController* const form = none ? nullptr : g.join.world.form.Get();
@@ -18415,7 +18546,7 @@ void PlayerSwapBegin() {
         if (g_playerSwap.noForm++ < 5)
             Log("net join: WARNING our companion has no free form controller for our Kismet's unit (%s): our Kismet would take it for the player's",
                 form ? "it has a pawn" : "none");
-        Diverged("our companion without its form controller in our Kismet's unit (ADR 0098)");
+        Diverged("our companion without its form controller in our Kismet's unit");
         return;
     }
     g_playerSwap.pc = pc, g_playerSwap.real = none ? nullptr : companion, g_playerSwap.shepard = shepard, g_playerSwap.form = form;
@@ -19017,7 +19148,7 @@ std::string Install() {
     g_getBaseAimRotation = UObject::FindObject<UFunction>(L"Function Engine.Pawn.GetBaseAimRotation");
     g_getAdjustedAim = UObject::FindObject<UFunction>(L"Function SFXGame.BioWeaponRanged.GetAdjustedAim");
     need(g_isMin1Health && g_getBaseAimRotation && g_getAdjustedAim, "the replayed hits and the driven aim (its shots' aim too)");
-    need(MenuPauseResolve(), "the menus' pause calls (ADR 0143)");
+    need(MenuPauseResolve(), "the menus' pause calls");
     g_fellOutOfWorld = UObject::FindObject<UFunction>(L"Function Engine.Pawn.FellOutOfWorld");
     g_outsideWorldBounds[0] = UObject::FindObject<UFunction>(L"Function Engine.Pawn.OutsideWorldBounds");
     g_outsideWorldBounds[1] = UObject::FindObject<UFunction>(L"Function SFXGame.BioPawn.OutsideWorldBounds");
@@ -20276,7 +20407,8 @@ bool InTalkOrCutscene() {
 bool Spectating() {
     auto const& w = g.join.world;
     bool const between = w.requested || (!w.leftTag.empty() && w.offered && !w.refused.count(w.offered));
-    return !g.host && g.join.active && g.clientWelcomed && Other().load.settled && !LoadWaiting() && !w.granted && !between && !JoinInScene();
+    return !g.host && g.join.active && g.clientWelcomed && Other().load.settled && !LoadWaiting() && !w.granted && !between && !JoinInScene() &&
+           !kismetbox::CreditsRunning();
 }
 
 std::wstring HackWatchersHeading() {
@@ -20287,7 +20419,7 @@ std::wstring HackWatchersHeading() {
 }
 
 bool HostPlayersWatching(std::wstring* heading) {
-    if (!g.host || LoadWaiting() || LocalStoryMode()) return false;
+    if (!g.host || LoadWaiting() || LocalStoryMode() || kismetbox::CreditsRunning()) return false;
     size_t n = 0;
     std::wstring const who = PeerNames(
         [](Peer const& p) { return !WithoutWorld(p) && p.load.settled && !p.remote.pawn.Kept() && (!p.offered || p.offerTurnedDown); }, &n);
@@ -20429,7 +20561,7 @@ void ChooseCompanion(int slot, std::string const& tag, bool marked) {
     for (HostActor const& a : g.hostActors)
         if (a.kind == proto::ActorKind::SquadMember && a.pawn.Get() && a.tag == tag) p.chosenBefore.push_back(a.id), before += " " + std::to_string(a.id);
     Log("net host: %s chose %s at the squad screen's confirm (%s): offered once the screen's rebuild brings it into our squad, nobody "
-        "before (ADR 0105's chosen state; its pawns now:%s)",
+        "before (the chosen state; its pawns now:%s)",
         slot == 2 ? "player 3" : "player 2", tag.c_str(), marked ? "an F's mark: its own pick" : "the screen's default mark", before.empty() ? " none" : before.c_str());
     HostOffer(slot == 2 ? "player 3's choice at the squad screen" : "player 2's choice at the squad screen");
 }
@@ -20848,7 +20980,7 @@ void SetTestKeepAis(bool on, bool released) {
         return;
     }
     g_aisSeenAtCollection = ~0u;
-    Log("net test: this game lets its kept puppets' AIs go: 0075's sweep ends those of pawns gone");
+    Log("net test: this game lets its kept puppets' AIs go: the sweep ends those of pawns gone");
 }
 
 void SetTestPauseSkip(unsigned n) {
@@ -21284,6 +21416,17 @@ void AnimWatchTick() {
         if (APawn* const p = a.hostDropped ? nullptr : a.local.Get()) animbranch::Watch(g.join.world.companion.Is(p) ? "join own" : "join", id, p);
 }
 
+void HostTellsMapStart() {
+    static uint32_t toldWorld = 0;
+    if (!g.host || g.load.startPending || !loadscreen::MapLoadScreenUp()) return;
+    uint32_t world = 0, pass = 0;
+    bool inPass = false;
+    rec::Position(&world, &pass, &inPass);
+    if (!SendAll(proto::HostLoading{pass})) return;
+    enet_host_flush(g.host);
+    if (std::exchange(toldWorld, world) != world) Log("net host: our loading screen is still up after the meeting at %s: the players told our game loads", g.load.map.c_str());
+}
+
 void FrameStart() {
     g_destroyedPawns.clear();
     if (!g_optionsApplies.empty()) {
@@ -21344,6 +21487,7 @@ void FrameStart() {
     AnimWatchTick();
     ClientStasisTick();
     ControlsTick();
+    HostTellsMapStart();
 }
 
 void ClientMainMenuTick() {
@@ -21496,6 +21640,7 @@ void Work(double now) {
         if (!clientLoading && !g.host && g.join.active && g.clientWelcomed) ClientBlockAutoSave(true);
         if (!g.host && g.join.active && g.clientWelcomed && lockstep::Driven()) g.clientWasDriven = true;
         if (!clientLoading) ClientTutorialsGate(!g.host && g.join.active && g.clientWelcomed);
+        animbranch::DrivesBegin();
         for (Peer& p : g.peers) HostApplyRemote(p, now);
         if (!clientLoading) JoinTick(now);
         loot::SessionTick();

@@ -1550,6 +1550,7 @@ public:
                     where, ReferentText(e.originator, ro).c_str(), ReferentText(e.instigator, ri).c_str());
             net::Diverged("the host's event fired without its originator or instigator", OpHash(s, e.event));
         }
+        if (event->IsA(UBioSeqEvt_PlayerInput::StaticClass())) CallFunction(event, L"PublishLinkedVariableValues", nullptr, true);
         std::vector<int> outputs(e.outputs.begin(), e.outputs.end());
         if (!kismet::FireEventObject(event, originator, instigator, e.allOutputs ? nullptr : &outputs, e.pushTop))
             return Divergence("an event not fired", std::string(where) + ": " + kismet::PathOf(event) + " (no parent sequence)");
@@ -2629,7 +2630,7 @@ void ApplyGap(Stream const& s, HostRecord& r, size_t items = SIZE_MAX, bool trai
             if (auto const* p = std::get_if<R::Plot>(&g)) {
                 ++g_o.callWritesHost;
                 if (g_o.lines++ < 200)
-                    Log("lockstep: the host's plot write %s %d = 0x%x in its %s call at gap %u: ours was the account profile's, blocked (0044), the "
+                    Log("lockstep: the host's plot write %s %d = 0x%x in its %s call at gap %u: ours was the account profile's, blocked, the "
                         "host's after our call",
                         p->kind == R::PlotKind::Bool ? "bool" : p->kind == R::PlotKind::Int ? "int" : "float", p->index, p->raw,
                         conversation::TransitionName(x.kind), r.pass.header.pass);
@@ -2868,7 +2869,7 @@ std::string CollectionsAtTheirPlaces(Stream& s, HostRecord& r, size_t end, bool&
         if (!g_o.collectWaitLogged) {
             g_o.collectWaitLogged = true;
             Log("lockstep: the host's collection at gap %u (item %zu, %zu levels pending unload:%s) runs at our own ask once our pending-unload list "
-                "holds them (ADR 0229): on it%s; being dropped%s; still loading%s",
+                "holds them: on it%s; being dropped%s; still loading%s",
                 pass, k + 1, c->purged.size(), PurgedText(s, *c).c_str(), LevelsText(ours).c_str(), dropping.empty() ? " none" : dropping.c_str(),
                 loading.empty() ? " none" : loading.c_str());
         }
@@ -2908,6 +2909,7 @@ std::string AheadRefusal(Stream const& s, HostRecord const& r, size_t k, std::st
     for (size_t i = r.gapFrom; i < k; ++i) {
         R::GapItem const& g = r.gap[i];
         if (auto const* n = std::get_if<R::Nested>(&g)) {
+            joined.clear();
             join(n->sequences, i);
             continue;
         }
@@ -3758,7 +3760,7 @@ void WriteVars(UObject* op, std::vector<R::VarValue> const& vars, bool afterPubl
 void Undecided(UObject* op, char const* how) {
     std::string cls = kismet::ClassShortName(op);
     if (g_o.undecided.insert(cls).second)
-        Log("lockstep: WARNING timed step class %s has no decision for a forced end (design 2.5): %s (%s, pass %u of world %u)", cls.c_str(), how,
+        Log("lockstep: WARNING timed step class %s has no decision for a forced end: %s (%s, pass %u of world %u)", cls.c_str(), how,
             kismet::PathOf(op).c_str(), g_o.nextPass, g_o.kismetWorld);
 }
 

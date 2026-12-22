@@ -515,7 +515,7 @@ void HostFrame() {
     bool const f = KeyHeld("F");
     if (f && !std::exchange(g_host.fHeld, true) && first) {
         int const card = CardUnderPointer(movie);
-        if (!kHostMovesMark) Log("partyselect: our F: player %d's mark is its own to move (ADR 0117's other answer)", first + 1);
+        if (!kHostMovesMark) Log("partyselect: our F: player %d's mark is its own to move (not the host's to move)", first + 1);
         else if (boxUp) Log("partyselect: our F while the squad's confirm box is up: ignored");
         else if (card < 0 || !((picks >> card) & 1)) Log("partyselect: our F over card %d, not a picked member: ignored", card);
         else {
@@ -935,7 +935,7 @@ void OnRequest(proto::ScreenRequest const& m) {
             case R::MenuCall::PartyAccept: {
                 movie.Invoke("_root.AcceptParty", nullptr);
                 if (!FindBox(h, nullptr)) return answer(K::Stale, "our movie's AcceptParty sent nothing (our squad isn't complete)");
-                Log("partyselect: player %d accepted the squad (no note: the confirm box shows its ready, ADR 0193)", net::RequestSlot() + 1);
+                Log("partyselect: player %d accepted the squad (no note: the confirm box shows its ready)", net::RequestSlot() + 1);
                 break;
             }
             case R::MenuCall::PartyCompanion: {

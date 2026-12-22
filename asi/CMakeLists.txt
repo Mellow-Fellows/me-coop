@@ -51,7 +51,7 @@ add_module(MECoopMod le1/mod/mod.cpp le1/mod/agree.cpp le1/mod/partyselect.cpp l
   le1/mod/loadscreen.cpp le1/mod/lockstep.cpp le1/mod/netsim.cpp le1/mod/reach.cpp le1/mod/joincode.cpp le1/mod/partner.cpp le1/mod/seal.cpp le1/mod/recorder.cpp le1/mod/version.cpp le1/mod/text.cpp le1/mod/ui/movies.cpp "${CMAKE_BINARY_DIR}/ui/overlay.inc" "${CMAKE_BINARY_DIR}/ui/Mark_draw.inc")
 target_include_directories(MECoopMod PRIVATE "${LESDK_ROOT}/External" "${CMAKE_BINARY_DIR}/ui")
 target_compile_definitions(MECoopMod PRIVATE MECOOP_MOD_VERSION="${MECOOP_MOD_VERSION}")
-set(MECOOP_BUILD_ID "" CACHE STRING "The build id's text instead of the inputs' hash (ADR 0042)")
+set(MECOOP_BUILD_ID "" CACHE STRING "The build id's text instead of the inputs' hash")
 set(mecoop_build_id_dir "${CMAKE_BINARY_DIR}/build_id")
 add_custom_target(MECoopBuildId
   COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}" "-DOUT=${mecoop_build_id_dir}/build_id.hpp" "-DOVERRIDE=${MECOOP_BUILD_ID}" -DGAME=LE1

@@ -177,6 +177,8 @@ using MECoopLoaderCollectGateFn = uint32_t();
 
 using MECoopLoaderGrenadeTargetFn = uint32_t();
 
+using MECoopLoaderMotionBlurScaleFn = uint32_t();
+
 using MECoopLoaderPropertyAddFn = uint32_t();
 
 using MECoopLoaderDestroyGateFn = uint32_t();
@@ -224,6 +226,7 @@ using MECoopLoaderLogStatsFn = bool(MECoopLogFile* file, MECoopLogStats* stats);
 #define MECOOP_LOADER_COLLECTGATE "MECoopLoaderCollectGate"
 #define MECOOP_LOADER_CLIPEVENTHOOKED "MECoopLoaderClipEventHooked"
 #define MECOOP_LOADER_GRENADETARGET "MECoopLoaderGrenadeTarget"
+#define MECOOP_LOADER_MOTIONBLURSCALE "MECoopLoaderMotionBlurScale"
 #define MECOOP_LOADER_PROPERTYADD "MECoopLoaderPropertyAdd"
 #define MECOOP_LOADER_DESTROYGATE "MECoopLoaderDestroyGate"
 

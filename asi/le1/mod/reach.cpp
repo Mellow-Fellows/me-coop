@@ -596,6 +596,7 @@ Target const* PeerAt(Addr a) {
 std::thread* g_puncher = nullptr;
 bool g_restricted = false;
 bool g_testPublicLoop = false;
+bool g_testMaking = false, g_testNoCode = false;
 bool g_testWrongKey = false;
 std::vector<std::pair<uint32_t, int>> g_subnets;
 ENetAddress g_stunAddress[kServerCount] = {};
@@ -1220,7 +1221,9 @@ std::string CodeView::Key() const {
 
 CodeView Codes() {
     std::lock_guard lock(g_mutex);
-    return g_punch.view;
+    CodeView view = g_punch.view;
+    if ((g_testMaking || g_testNoCode) && view.own != CodeView::Own::Off) view.own = g_testNoCode ? CodeView::Own::Off : CodeView::Own::Making;
+    return view;
 }
 
 std::string PasteHostCode(std::string const& text) {
@@ -1471,6 +1474,8 @@ void TestKnob(std::string const& name, bool on) {
     std::lock_guard lock(g_mutex);
     if (name == "publicloop") g_testPublicLoop = on;
     else if (name == "wrongkey") g_testWrongKey = on;
+    else if (name == "making") g_testMaking = on;
+    else if (name == "nocode") g_testNoCode = on;
     else return Log("reach: no test knob %s", name.c_str());
     Log("reach: test %s %s", name.c_str(), on ? "on" : "off");
 }

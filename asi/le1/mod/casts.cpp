@@ -676,7 +676,7 @@ void HumanWrapper(UObject* self, FFrame* stack, void* result) {
     std::string const caller = (stack->Node && stack->Node->Outer ? NameOf(stack->Node->Outer) + "." : std::string()) + fn;
     if (g_humanCallers.emplace(caller, true).second) {
         bool const read = !strcmp(fn, "EffectRagdoll") || !strcmp(fn, "ShouldIncrementPowerUsage") || caller == "BioMarksmanScript.OnImpact";
-        Log("casts: IsHumanControlled from a power script's %s: %s", caller.c_str(), read ? "a caller read (part-b-current.md § 3.8)" : "WARNING a caller not read");
+        Log("casts: IsHumanControlled from a power script's %s: %s", caller.c_str(), read ? "a caller read" : "WARNING a caller not read");
     }
     bool session = false;
     bool const player = SessionPlayer(static_cast<APawn*>(self), &session);
@@ -2630,7 +2630,7 @@ unsigned TakeStatusTimes(APawn* p, proto::PawnStatuses const& host) {
     UBioPawnBehavior* const b = pawn->m_oBehavior;
     UBioGamePropertyManager* const m = b ? b->m_oAppliedGameProperties : nullptr;
     UBioGamePropertyTimer* const t = m ? m->m_oRegisteredGPs : nullptr;
-    static_assert(sizeof(FBioGPTimingData) == 0x14, "the timer's entries are 0x14 bytes (squad-and-combat.md)");
+    static_assert(sizeof(FBioGPTimingData) == 0x14, "the timer's entries are 0x14 bytes");
     static unsigned lines = 0;
     unsigned moved = 0;
     auto line = [&](char const* what, float ours, float hosts) {

@@ -88,7 +88,7 @@ bool Install() {
     g_hasFocusFn = fn;
     g_hasFocusOriginal = reinterpret_cast<NativeFn>(fn->Func);
     fn->Func = reinterpret_cast<void*>(&HasFocusWrap);
-    Log("game overlay: BioWorldInfo.HasFocus wrapped: an overlay up in a session is a minimize (ADR 0241)");
+    Log("game overlay: BioWorldInfo.HasFocus wrapped: an overlay up in a session is a minimize");
     return true;
 }
 

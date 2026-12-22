@@ -59,6 +59,7 @@ bool g_injecting = false;
 double g_sinceMs = 0;
 bool g_startHeld = false;
 bool g_waitLogged = false;
+char const* g_waitWhy = nullptr;
 uint64_t g_frames = 0;
 uint64_t g_injectFrame = 0;
 int g_logged = 0;
@@ -429,7 +430,10 @@ char const* InFlight(std::string const& tag) {
     for (unsigned i = 0; manager && i < manager->m_lstPanels.Count(); ++i) {
         UBioSFPanel* const p = manager->m_lstPanels.GetData()[i];
         char const* const name = p ? p->nmTag.GetName() : nullptr;
-        if (p && !p->bToBeRemoved && name && _stricmp(name, tag.c_str()) == 0 && (!p->bInitialized || !flash::Movie::Of(p).Raw())) return "the panel's load";
+        if (!p || p->bToBeRemoved || !name) continue;
+        if (_stricmp(name, tag.c_str()) == 0 && (!p->bInitialized || !flash::Movie::Of(p).Raw())) return "the panel's load";
+        if (_stricmp(name, "MessageBox") == 0 && msgbox::HandlerOf(p))
+            if (flash::Movie const box = flash::Movie::Of(p); box && !box.Text("_root.sPendingEvent").empty()) return "a box's answer, sent at its fade-out's end";
     }
     return nullptr;
 }
@@ -461,8 +465,8 @@ void Pump() {
             continue;
         }
         char const* const flight = InFlight(g_queue.front().panel);
-        if (!g_waitLogged) {
-            g_waitLogged = true;
+        if (!g_waitLogged || (flight && flight != g_waitWhy)) {
+            g_waitLogged = true, g_waitWhy = flight;
             Log("mirror: the host's menu %s isn't open here yet: %zu inputs wait for it (in flight here: %s)", g_queue.front().panel.c_str(), g_queue.size(),
                 flight ? flight : "nothing yet");
         }

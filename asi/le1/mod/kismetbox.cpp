@@ -24,10 +24,13 @@
 #include "kismet.hpp"
 #include "lockstep.hpp"
 #include "msgbox.hpp"
+#include "names.hpp"
 #include "net.hpp"
+#include "notice.hpp"
 #include "partyselect.hpp"
 #include "recorder.hpp"
 #include "screens.hpp"
+#include "text.hpp"
 #include "uilock.hpp"
 
 using namespace mecoop;
@@ -40,6 +43,7 @@ namespace {
 
 UFunction* g_messageInputPressed = nullptr;
 UFunction* g_tutorialDismissed = nullptr;
+UFunction* g_creditsCommand = nullptr;
 UFunction* g_messageBoxUpdate = nullptr;
 UClass* g_stepClass = nullptr;
 UClass* g_worldClass = nullptr;
@@ -132,6 +136,20 @@ struct OurCopy {
     Copy state = Copy::None;
 } g_copy;
 std::vector<OurCopy> g_closed;
+
+struct Credits {
+    bool on = false;
+    uint8_t world = 0;
+    bool endHeld = false;
+    bool skipPressed = false;
+} g_credits;
+constexpr uint8_t kCreditScrollComplete = 3, kCreditsCancel = 4;
+
+UBioSFHandler_Credits* CreditsHandler() {
+    UBioSFPanel* panel = flash::FindPanel("Credits");
+    UBioSFHandler* h = panel && !panel->bToBeRemoved ? panel->m_DefaultHandler : nullptr;
+    return h && h->IsA(UBioSFHandler_Credits::StaticClass()) ? static_cast<UBioSFHandler_Credits*>(h) : nullptr;
+}
 
 UBioSFPanel* SquadScreen() {
     return partyselect::Screen();
@@ -316,6 +334,10 @@ bool Install() {
     if (!update || !update->IsA(UFunction::StaticClass()))
         return Log("kismetbox: WARNING BioSeqAct_ShowMessage.MessageBoxUpdate not found: a timed story box can't be held for the host's end"), false;
     g_messageBoxUpdate = static_cast<UFunction*>(update);
+    UObject* credits = EngineFindObject("SFXGame.BioSFHandler_Credits.HandleEvent");
+    if (!credits || !credits->IsA(UFunction::StaticClass()) || !UBioSFHandler_Credits::StaticClass())
+        return Log("kismetbox: WARNING BioSFHandler_Credits.HandleEvent not found: player 2's credits can't be held for the host's end"), false;
+    g_creditsCommand = static_cast<UFunction*>(credits);
     g_stepClass = UBioSeqAct_ShowMessage::StaticClass(), g_worldClass = ABioWorldInfo::StaticClass();
     if (!g_stepClass || !g_worldClass)
         return Log("kismetbox: WARNING the boxes' delegate classes not found (BioSeqAct_ShowMessage %d, BioWorldInfo %d)", g_stepClass != nullptr,
@@ -326,6 +348,7 @@ bool Install() {
 
 bool HostPassStarts(bool playersOnly, R::HeldUnit* unit, uint32_t* notedPass) {
     g_passPlayersOnly = playersOnly;
+    if (g_credits.on && !CreditsHandler()) g_credits = {}, Log("kismetbox: our credits ended");
     if (!g_note.on) return false;
     if (!NotedUp()) {
         g_note.on = false;
@@ -350,6 +373,12 @@ void HostPassEnded(uint32_t world, uint32_t pass, bool playersOnly) {
                     "are items", pass, world);
             return;
         }
+        if (CreditsHandler()) {
+            g_credits = {}, g_credits.on = true, g_credits.world = static_cast<uint8_t>(world);
+            Log("kismetbox: the host's pass %u of world %u opened the credits: each game shows its own, no pause of ours is reported while they run", pass,
+                world);
+            return;
+        }
         if (screens::HostLootOpened(world, pass)) return;
         if (screens::HostShopOpened(world, pass)) return;
         if (screens::HostLockerOpened(world, pass)) return;
@@ -371,6 +400,15 @@ void HostPassEnded(uint32_t world, uint32_t pass, bool playersOnly) {
 
 void OnProcessEvent(UObject* self, UFunction* function, void* parms) {
     if (g_note.on) WatchOff(self, function);
+    if (function && function == g_creditsCommand && parms && g_credits.on && !g_applying && lockstep::Driven()) {
+        auto* const p = static_cast<UBioSFHandler_Credits_execHandleEvent_Parms*>(parms);
+        if (p->nCommand != kCreditScrollComplete && p->nCommand != kCreditsCancel) return;
+        if (p->nCommand == kCreditsCancel) g_credits.skipPressed = true;
+        if (!std::exchange(g_credits.endHeld, true))
+            Log("kismetbox: our credits' own end (%s) held until the host's end", p->nCommand == kCreditsCancel ? "our skip" : "their scroll's end");
+        p->nCommand = 0;
+        return;
+    }
     if (function && function == g_messageBoxUpdate && self && parms && lockstep::Driven() && self->IsA(g_stepClass)) {
         auto* const step = static_cast<UBioSeqAct_ShowMessage*>(self);
         auto* const p = static_cast<UBioSeqAct_ShowMessage_execMessageBoxUpdate_Parms*>(parms);
@@ -481,7 +519,34 @@ void OnReplayPaused(uint32_t pass) {
     g_due = true, g_duePass = pass;
 }
 
+bool CreditsRunning() {
+    return g_credits.on;
+}
+
+void CloseCredits() {
+    UBioSFHandler_Credits* h = CreditsHandler();
+    if (!h) return Log("kismetbox: the host's credits ended: ours are gone already");
+    UBioSFHandler_Credits_execHandleEvent_Parms p{};
+    p.nCommand = kCreditsCancel;
+    g_applying = true;
+    CallFunction(h, L"HandleEvent", &p, true);
+    g_applying = false;
+    Log("kismetbox: our credits closed at the host's end (their cancel): %s", CreditsHandler() ? "WARNING still up" : "gone");
+}
+
+void ClientCreditsTick() {
+    if (!g_credits.on) return;
+    uint8_t world = 0;
+    uint32_t pass = 0;
+    if (!lockstep::ReplayedPass(&world, &pass) || world != g_credits.world) return void(g_credits = {});
+    if (std::exchange(g_credits.skipPressed, false) && CreditsHandler())
+        notice::Answer(text::W(text::Id::WaitingForPlayerToSkip, {names::Host()}), text::W(text::Id::OnlyHostSkipsCredits, {names::Host()}),
+                       notice::kShortMs, {}, "info");
+}
+
 void FrameStart() {
+    if (lockstep::Driven()) ClientCreditsTick();
+    else if (g_credits.on && !net::IsHost()) g_credits = {};
     if (!lockstep::Driven()) {
         g_timedReleased.clear();
         if (g_note.on) WatchOff(nullptr, nullptr);
@@ -529,6 +594,11 @@ void FrameStart() {
     if (UBioSFPanel* screen = SquadScreen()) {
         g_copy.unit = Unit::Screen, g_copy.state = Copy::Held;
         return partyselect::Mark(screen, world, g_duePass);
+    }
+    if (CreditsHandler()) {
+        g_copy = {};
+        g_credits = {}, g_credits.on = true, g_credits.world = world;
+        return Log("kismetbox: our credits up from pass %u: they run until the host's end", g_duePass);
     }
     if (screens::ReplayLootOpened(world, g_duePass)) return void(g_copy = {});
     if (screens::ReplayShopOpened(world, g_duePass)) return void(g_copy = {});

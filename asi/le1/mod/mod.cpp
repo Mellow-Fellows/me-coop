@@ -60,6 +60,7 @@
 #include "menusound.hpp"
 #include "soundprobe.hpp"
 #include "probes.hpp"
+#include "animbranch.hpp"
 #include "crouchcam.hpp"
 #include "aicosmetics.hpp"
 #include "gear.hpp"
@@ -720,6 +721,7 @@ std::string InstallHooks() {
     need(areamap::Install(), "the area map's commands");
     need(mako::Install(), "the Mako's seat changes and gunner");
     need(crouchcam::Install(), "player 2's camera over its companion's crouch (the camera mode's actor hook)");
+    need(animbranch::InstallStormChoice(), "a sprint's pose (the posture switches' Storm choice)");
     need(movie::Install(), "the movie skip");
     need(companion_input::Install(), "player 2's input");
     need(casts::Install(), "the powers' slots (an active power's end, cancel and release, a power's impact picture)");
@@ -891,6 +893,7 @@ MECOOP_MODULE_EXPORT void MECoopModuleMapLoad(FURL const* url, bool after, bool 
     if (!after) partnerstatus::OnMapLoadEntry();
     if (!after) medigel::OnMapLoadEntry();
     if (!after) loot::OnMapLoad();
+    if (!after) movie::OnMapLoadEntry();
     if (!after) mako::OnMapLoadEntry();
     if (!after) net::OnMapLoadEntry(url);
     rec::OnMapLoad(after, loaded);
@@ -1144,6 +1147,7 @@ MECOOP_MODULE_EXPORT void MECoopModuleUnload() {
     areamap::Uninstall();
     mako::Uninstall();
     crouchcam::Uninstall();
+    animbranch::UninstallStormChoice();
     movie::Uninstall();
     rec::Uninstall();
     net::Uninstall();

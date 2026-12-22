@@ -57,22 +57,16 @@ constexpr char const* kJoinNet = "joinnet";
 constexpr char const* kJoinLan = "joinlan";
 constexpr char const* kPartnerLobby = "partner";
 constexpr char const* kInvite = "invite";
-constexpr int kNewCareer = 0, kLoadCareer = 1, kHostName = 2, kCloseLobby = 3;
+constexpr int kNewCareer = 0, kLoadCareer = 1, kInviteEntry = 2, kHostName = 3, kCloseLobby = 4, kHostEntries = 5;
 constexpr int kCopyCode = 0, kPasteReply = 1;
-struct HostEntries {
-    int invite = -1, name = kHostName, close = kCloseLobby, length = 4;
-};
-HostEntries HostEntriesOf(bool invite) {
-    return invite ? HostEntries{2, 3, 4, 5} : HostEntries{};
-}
-bool InviteShown(net::LobbyInfo const& lobby) {
-    return lobby.players > 0 && lobby.players < lobby.admitted;
+bool SlotFree(net::LobbyInfo const& lobby) {
+    return lobby.players < lobby.admitted;
 }
 constexpr int kHubHost = 0, kHubJoinNet = 1, kHubJoinLan = 2;
 constexpr int kNetPaste = 0, kNetCopy = 1;
 constexpr int kLanAddress = 0, kLanConnect = 1;
 constexpr int kPartnerName = 0, kPartnerLeave = 1;
-constexpr int kHostNameRow = 3, kLanAddressRow = 0, kPartnerNameRow = 2;
+constexpr int kHostNameRow = 1, kLanAddressRow = 0, kPartnerNameRow = 2;
 constexpr char const* kOverlayTag = "MECoopOverlay";
 constexpr int kOverlayZ = 225;
 
@@ -317,45 +311,63 @@ void ExtrasLength(Movie const& movie, int length, int selected) {
     PlaceSelection(movie, "extraMC", length);
 }
 
+void CareerEntries(Movie const& movie, bool partner) {
+    ExtrasEntry(movie, kNewCareer, Tx(Id::MenuStartNewCareer), partner ? kStartNewGame : kUnusedCommand, !partner);
+    ExtrasEntry(movie, kLoadCareer, Tx(Id::MenuLoadCareer), partner ? kShowLoadGui : kUnusedCommand, !partner);
+    movie.Set("mecoop_partner", Value(partner));
+}
+void InviteEntry(Movie const& movie, bool full) {
+    ExtrasEntry(movie, kInviteEntry, Tx(Id::MenuInvitePlayer), kUnusedCommand, full);
+    movie.Set("mecoop_inviteFull", Value(full));
+}
+
 void ApplyHostLobby(Movie const& movie, net::LobbyInfo const& lobby) {
     movie.Set("TitleBar.Title.text", Value(Tx(Id::MenuHostCoop).c_str()));
-    bool const partner = lobby.partner, invite = InviteShown(lobby);
-    HostEntries const e = HostEntriesOf(invite);
-    bool const ready = reach::Codes().own == reach::CodeView::Own::Ready;
     bool const fixed = !names::OwnChangeable();
-    if (partner) {
-        ExtrasEntry(movie, kNewCareer, Tx(Id::MenuStartNewCareer), kStartNewGame);
-        ExtrasEntry(movie, kLoadCareer, Tx(Id::MenuLoadCareer), kShowLoadGui);
-    } else {
-        ExtrasEntry(movie, kCopyCode, Tx(Id::MenuCopyCode), kUnusedCommand, !ready);
-        ExtrasEntry(movie, kPasteReply, Tx(Id::MenuPasteReply), kUnusedCommand);
-    }
-    movie.Set("mecoop_codeReady", Value(ready));
-    if (invite) ExtrasEntry(movie, e.invite, Tx(Id::MenuInvitePlayer), kUnusedCommand);
-    ExtrasEntry(movie, e.name, Tx(Id::MenuYourName), kUnusedCommand, fixed);
-    ExtrasEntry(movie, e.close, Tx(Id::MenuCloseLobby), kUnusedCommand);
-    movie.Set("mecoop_partner", Value(partner));
-    movie.Set("mecoop_invite", Value(invite));
+    CareerEntries(movie, lobby.partner);
+    InviteEntry(movie, !SlotFree(lobby));
+    ExtrasEntry(movie, kHostName, Tx(Id::MenuYourName), kUnusedCommand, fixed);
+    ExtrasEntry(movie, kCloseLobby, Tx(Id::MenuCloseLobby), kUnusedCommand);
     movie.Set("mecoop_nameFixed", Value(fixed));
-    ExtrasLength(movie, e.length, partner ? kLoadCareer : e.close);
+    ExtrasLength(movie, kHostEntries, lobby.partner ? kLoadCareer : kInviteEntry);
+}
+
+constexpr int kCodeDotsMs = 400, kCodeDots = 3;
+void CodeEntry(Movie const& movie, int index, Id label) {
+    reach::CodeView::Own const own = reach::Codes().own;
+    bool const ready = own == reach::CodeView::Own::Ready;
+    int const dots = own == reach::CodeView::Own::Making ? 1 + static_cast<int>(GetTickCount64() / kCodeDotsMs % kCodeDots) : 0;
+    int const shown = ready ? -1 : dots;
+    if (static_cast<int>(movie.Number("extraMC.mecoop_codeShown", -2)) == shown) return;
+    std::string const field = Path("extraMC.Text%02d.textBoxMC.textBox", index + 1);
+    if (!movie.Defined("extraMC.mecoop_codeX")) movie.Copy((field + "._x").c_str(), "extraMC.mecoop_codeX");
+    double left = 0;
+    if (dots) {
+        std::string const making = Tx(Id::CodeMaking);
+        movie.Set((field + ".text").c_str(), Value((making + std::string(kCodeDots, '.')).c_str()));
+        double const full = movie.Number((field + ".textWidth").c_str(), 0);
+        ExtrasEntry(movie, index, making + std::string(dots, '.'), kUnusedCommand, true);
+        left = (full - movie.Number((field + ".textWidth").c_str(), full)) * movie.Number((field + "._xscale").c_str(), 100) / 100;
+    } else {
+        ExtrasEntry(movie, index, Tx(label), kUnusedCommand, !ready);
+    }
+    movie.Set((field + "._x").c_str(), Value(movie.Number("extraMC.mecoop_codeX", 0) - left));
+    movie.Set("mecoop_codeReady", Value(ready));
+    movie.Set("extraMC.mecoop_codeShown", Value(shown));
 }
 
 void ApplyInvite(Movie const& movie) {
     movie.Set("TitleBar.Title.text", Value(Tx(Id::MenuInvitePlayer).c_str()));
-    bool const ready = reach::Codes().own == reach::CodeView::Own::Ready;
-    ExtrasEntry(movie, kCopyCode, Tx(Id::MenuCopyCode), kUnusedCommand, !ready);
+    CodeEntry(movie, kCopyCode, Id::MenuCopyCode);
     ExtrasEntry(movie, kPasteReply, Tx(Id::MenuPasteReply), kUnusedCommand);
-    movie.Set("mecoop_codeReady", Value(ready));
-    ExtrasLength(movie, 2, ready ? kCopyCode : kPasteReply);
+    ExtrasLength(movie, 2, movie.Bool("mecoop_codeReady") ? kCopyCode : kPasteReply);
 }
 
 void ApplyJoinNet(Movie const& movie) {
     movie.Set("TitleBar.Title.text", Value(Tx(Id::MenuJoinInternet).c_str()));
-    bool const ready = reach::Codes().own == reach::CodeView::Own::Ready;
     ExtrasEntry(movie, kNetPaste, Tx(Id::MenuPasteHostCode), kUnusedCommand);
-    ExtrasEntry(movie, kNetCopy, Tx(Id::MenuCopyReply), kUnusedCommand, !ready);
-    movie.Set("mecoop_codeReady", Value(ready));
-    ExtrasLength(movie, 2, ready ? kNetCopy : kNetPaste);
+    CodeEntry(movie, kNetCopy, Id::MenuCopyReply);
+    ExtrasLength(movie, 2, movie.Bool("mecoop_codeReady") ? kNetCopy : kNetPaste);
 }
 
 void ApplyJoinLan(Movie const& movie) {
@@ -471,16 +483,13 @@ void ExecuteAButton(Movie const& movie, CallParams const& call) {
     }
     std::string screen = movie.Text("mecoop_screen");
     if (screen == kHostLobby) {
-        bool partner = movie.Bool("mecoop_partner");
-        HostEntries const e = HostEntriesOf(movie.Bool("mecoop_invite"));
-        if (selected == kCopyCode && !partner && !movie.Bool("mecoop_codeReady")) return;
-        if (selected == e.name && movie.Bool("mecoop_nameFixed")) return;
+        if ((selected == kNewCareer || selected == kLoadCareer) && !movie.Bool("mecoop_partner")) return;
+        if (selected == kInviteEntry && movie.Bool("mecoop_inviteFull")) return;
+        if (selected == kHostName && movie.Bool("mecoop_nameFixed")) return;
         CallOriginal(movie, "ExecuteAButton", call);
-        if (selected == e.close) g_choice = Choice::CloseLobby;
-        if (selected == e.name) g_choice = Choice::EditName;
-        if (e.invite >= 0 && selected == e.invite) g_choice = Choice::Invite;
-        if (!partner && selected == kCopyCode) g_choice = Choice::CopyCode;
-        if (!partner && selected == kPasteReply) g_choice = Choice::PasteCode;
+        if (selected == kCloseLobby) g_choice = Choice::CloseLobby;
+        if (selected == kHostName) g_choice = Choice::EditName;
+        if (selected == kInviteEntry) g_choice = Choice::Invite;
         return;
     }
     if (screen == kInvite) {
@@ -767,66 +776,63 @@ void LogCodeCard(char const* card, reach::CodeView const& c) {
         CodeLinkText(c, "idle").c_str(), g_codeRefusal.empty() ? "" : "; refused: ", g_codeRefusal.c_str());
 }
 
+void PlayerRows(Movie const& overlay, net::LobbyInfo const& lobby, reach::CodeView const& code, std::string const& refused) {
+    OverlayRow(overlay, Tx(Id::RowHostShepard), OwnRow());
+    if (!refused.empty()) return OverlayRow(overlay, PlayerLabel(1, lobby.admitted), refused, kWarn);
+    size_t waiting = 0;
+    for (int slot = 1; slot <= lobby.admitted; ++slot) {
+        auto in = std::find_if(lobby.others.begin(), lobby.others.end(), [slot](net::LobbyInfo::Player const& p) { return p.slot == slot; });
+        if (in != lobby.others.end()) OverlayRow(overlay, PlayerLabel(slot, lobby.admitted), Named(in->name, Connected(in->pingMs)));
+        else OverlayRow(overlay, PlayerLabel(slot, lobby.admitted),
+                        (waiting < code.waiting.size() ? Tx(Id::WaitingFor, {code.waiting[waiting]}) : Tx(Id::WaitingForPlayer)) + kEllipsis, kPending),
+            ++waiting;
+    }
+}
+
+std::string RefusedRow(net::LobbyInfo const& lobby) {
+    using K = net::RefusedJoin::Kind;
+    if (lobby.partner || lobby.refused.kind == K::None) return {};
+    return Tx(Id::CouldntJoin) + kDot + Tx(lobby.refused.kind == K::Release       ? Id::RowDifferentRelease
+                                           : lobby.refused.kind == K::GameVersion ? Id::RowDifferentGameVersion
+                                                                                  : Id::RowUnsupportedBuild);
+}
+
 void ShowHostLobby(Movie const& overlay, net::LobbyInfo const& lobby, int selected, bool typing = false) {
     std::string address = LocalAddress();
     std::string port = std::to_string(lobby.port);
     int const players = lobby.players, admitted = lobby.admitted;
-    HostEntries const entries = HostEntriesOf(InviteShown(lobby));
     OverlayCard(overlay, Tx(players >= admitted ? Id::CardLobbyFull : Id::CardLobbyOpen), PlayerCount(1 + players, admitted));
     OverlayRow(overlay, Tx(Id::RowLanAddress), (address.empty() ? std::string("?") : address) + " : " + port, kAddress);
     reach::CodeView const code = reach::Codes();
-    bool const refused = !g_codeRefusal.empty();
-    if (!lobby.partner) {
-        OverlayRow(overlay, Tx(Id::RowYourCode), code.own == reach::CodeView::Own::Ready ? Tx(Id::CodeReadySend) : Tx(Id::CodeMaking) + kEllipsis,
-                   code.own == reach::CodeView::Own::Ready ? kPlain : kPending);
-        OverlayRow(overlay, Tx(Id::RowTheirReply), refused ? Tx(Id::CodeNotTaken) : CodeLinkText(code, Tx(Id::CodePasteReplyHere)),
-                   refused ? kFieldError : code.link == reach::CodeView::Link::Idle ? kPlain : CodeLinkStyle(code));
-    } else {
-        OverlayRow(overlay, Tx(Id::RowYourCode), Tx(Id::CodeDone), kDim);
-        OverlayRow(overlay, Tx(Id::RowTheirReply), Tx(Id::CodeDone), kDim);
-    }
-    LogCodeCard("host", code);
-    OverlayRow(overlay, Tx(Id::RowHostShepard), OwnRow());
-    using K = net::RefusedJoin::Kind;
-    net::RefusedJoin const& r = lobby.refused;
-    if (!lobby.partner && r.kind != K::None && !typing) {
-        std::string row, hint;
+    std::string const row = typing ? std::string() : RefusedRow(lobby);
+    PlayerRows(overlay, lobby, code, row);
+    if (!row.empty()) {
+        using K = net::RefusedJoin::Kind;
+        net::RefusedJoin const& r = lobby.refused;
+        std::string hint;
         if (r.kind == K::Release)
-            row = Tx(Id::CouldntJoin) + kDot + Tx(Id::RowDifferentRelease),
             hint = Tx(Id::HintPartnerTriedRelease, {r.theirs.empty() ? UnknownRelease(r) : r.theirs, Bare(r.ours)}) + " " +
                    Tx(r.order < 0 ? Id::HintPartnerNeedsCurrent : r.order > 0 ? Id::HintUpdateToCurrent : Id::HintBothSameRelease) + " " +
                    Tx(Id::HintLobbyStaysOpen);
         else if (r.kind == K::GameVersion)
-            row = Tx(Id::CouldntJoin) + kDot + Tx(Id::RowDifferentGameVersion),
             hint = Tx(Id::HintPartnerTriedGameVersion, {r.theirs, r.ours}) + " " + Tx(Id::HintLobbyStaysOpen);
         else
-            row = Tx(Id::CouldntJoin) + kDot + Tx(Id::RowUnsupportedBuild),
             hint = Tx(Id::HintPartnerBuildUnsupported, {r.theirs}) + " " + Tx(Id::HintLobbyStaysOpen);
-        OverlayRow(overlay, PlayerLabel(1, admitted), row, kWarn);
         OverlayHint(overlay, hint);
         Log("menu: card \"Lobby open\": the partner's row \"%s\": %s", row.c_str(), hint.c_str());
         return overlay.Invoke("show", nullptr), void();
     }
-    size_t waiting = 0;
-    for (int slot = 1; slot <= admitted; ++slot) {
-        auto in = std::find_if(lobby.others.begin(), lobby.others.end(), [slot](net::LobbyInfo::Player const& p) { return p.slot == slot; });
-        if (in != lobby.others.end()) OverlayRow(overlay, PlayerLabel(slot, admitted), Named(in->name, Connected(in->pingMs)));
-        else OverlayRow(overlay, PlayerLabel(slot, admitted),
-                        (waiting < code.waiting.size() ? Tx(Id::WaitingFor, {code.waiting[waiting]}) : Tx(Id::WaitingForPlayer)) + kEllipsis, kPending),
-            ++waiting;
-    }
-    OverlayHint(overlay, typing                   ? Tx(Id::HintTypeName)
-                         : selected == entries.name ? (!names::OwnChangeable() ? Tx(Id::NameFixed)
-                                                    : NameHint(Id::RoleHost) + " " + Tx(Id::NameChangeUntilCareer))
-                         : !lobby.partner && refused ? g_codeRefusal
-                         : !lobby.partner && code.link == reach::CodeView::Link::Failed ? NoPath()
+    OverlayHint(overlay, typing                    ? Tx(Id::HintTypeName)
+                         : selected == kHostName   ? (!names::OwnChangeable() ? Tx(Id::NameFixed)
+                                                                             : NameHint(Id::RoleHost) + " " + Tx(Id::NameChangeUntilCareer))
+                         : selected == kCloseLobby ? Tx(Id::HintCloseLobby)
+                         : selected == kInviteEntry && !SlotFree(lobby) ? Tx(Id::SessionFull)
                          : !lobby.partner && !code.waiting.empty() && !code.pasted
-                             ? Tx(Id::HintRememberedCanJoin, {Listed(code.waiting)}) + " " + Tx(Id::HintAnyoneElseCopyCode)
-                         : !lobby.partner ? Tx(Id::HintHostLobbyCodes)
-                         : selected == kNewCareer ? Tx(Id::HintNewCareer)
-                         : selected == kLoadCareer ? Tx(Id::HintLoadCareer)
-                         : entries.invite >= 0 && selected == entries.invite ? Tx(Id::HintInvite)
-                                                   : Tx(Id::HintCloseLobby));
+                             ? Tx(Id::HintRememberedCanJoin, {Listed(code.waiting)}) + " " + Tx(Id::HintAnyoneElseInvite)
+                         : selected == kInviteEntry ? Tx(Id::HintInvite)
+                         : !lobby.partner          ? Tx(Id::HintCareerAfterJoin)
+                         : selected == kNewCareer  ? Tx(Id::HintNewCareer)
+                                                   : Tx(Id::HintLoadCareer));
     overlay.Invoke("show", nullptr);
 }
 
@@ -834,12 +840,16 @@ void ShowInvite(Movie const& overlay, net::LobbyInfo const& lobby, int selected)
     reach::CodeView const code = reach::Codes();
     bool const refused = !g_codeRefusal.empty();
     OverlayCard(overlay, Tx(Id::CardInvite), PlayerCount(1 + lobby.players, lobby.admitted));
-    OverlayRow(overlay, Tx(Id::RowYourCode), code.own == reach::CodeView::Own::Ready ? Tx(Id::CodeReadySend) : Tx(Id::CodeMaking) + kEllipsis,
-               code.own == reach::CodeView::Own::Ready ? kPlain : kPending);
+    using Own = reach::CodeView::Own;
+    OverlayRow(overlay, Tx(Id::RowYourCode),
+               code.own == Own::Ready ? Tx(Id::CodeReadySend) : code.own == Own::Making ? Tx(Id::CodeMaking) + kEllipsis : Tx(Id::CodeNotMade),
+               code.own == Own::Ready ? kPlain : code.own == Own::Making ? kPending : kErrorLine);
     OverlayRow(overlay, Tx(Id::RowTheirReply), refused ? Tx(Id::CodeNotTaken) : CodeLinkText(code, Tx(Id::CodePasteReplyHere)),
                refused ? kFieldError : code.link == reach::CodeView::Link::Idle ? kPlain : CodeLinkStyle(code));
+    PlayerRows(overlay, lobby, code, RefusedRow(lobby));
     LogCodeCard("invite", code);
     OverlayHint(overlay, refused                                         ? g_codeRefusal
+                         : code.own == Own::Off                          ? Tx(Id::ErrNoConnectionHint)
                          : code.link == reach::CodeView::Link::Failed    ? NoPath()
                          : selected == kCopyCode || selected == kPasteReply || code.waiting.empty()
                              ? Tx(Id::HintInviteCodes)
@@ -1131,6 +1141,8 @@ void OverlayTick(Movie const& menu) {
         return;
     }
     if (g_editing) return EditTick(menu, overlay);
+    if (screen == kInvite) CodeEntry(menu, kCopyCode, Id::MenuCopyCode);
+    if (screen == kJoinNet) CodeEntry(menu, kNetCopy, Id::MenuCopyReply);
     bool failed = JoinFailed(lobby);
     int selected = static_cast<int>(menu.Number("nSelectedEntry", -1));
     int waitedS = static_cast<int>((GetTickCount64() - g_connectSinceMs) / 1000);
@@ -1157,26 +1169,19 @@ void OverlayTick(Movie const& menu) {
         ShowHub(overlay, selected, static_cast<int>(menu.Number("mecoop_hubRejoin", -1)), static_cast<int>(menu.Number("mecoop_hubForget", -1)));
     } else if (screen == kHostLobby) {
         ShowHostLobby(overlay, lobby, selected);
-        HostEntries const e = HostEntriesOf(menu.Bool("mecoop_invite"));
-        if (menu.Bool("mecoop_invite") != InviteShown(lobby)) EnterScreen(menu, kHostLobby);
-        else if (menu.Bool("mecoop_partner") != lobby.partner) ApplyHostLobby(menu, lobby);
-        else if (bool const ready = reach::Codes().own == reach::CodeView::Own::Ready; !lobby.partner && menu.Bool("mecoop_codeReady") != ready)
-            ExtrasEntry(menu, kCopyCode, Tx(Id::MenuCopyCode), kUnusedCommand, !ready), menu.Set("mecoop_codeReady", Value(ready));
-        if (menu.Bool("mecoop_nameFixed") != fixed) ExtrasEntry(menu, e.name, Tx(Id::MenuYourName), kUnusedCommand, fixed), menu.Set("mecoop_nameFixed", Value(fixed));
+        if (menu.Bool("mecoop_partner") != lobby.partner) CareerEntries(menu, lobby.partner);
+        if (menu.Bool("mecoop_inviteFull") != !SlotFree(lobby)) InviteEntry(menu, !SlotFree(lobby));
+        if (menu.Bool("mecoop_nameFixed") != fixed) ExtrasEntry(menu, kHostName, Tx(Id::MenuYourName), kUnusedCommand, fixed), menu.Set("mecoop_nameFixed", Value(fixed));
     } else if (screen == kInvite) {
-        if (!InviteShown(lobby)) {
-            Log("menu: Invite Player: %s: back to the lobby", lobby.players >= lobby.admitted ? "the lobby is full" : "no player in");
+        if (!SlotFree(lobby)) {
+            Log("menu: Invite Player: the lobby is full: back to the lobby");
             g_codeRefusal.clear();
             EnterScreen(menu, kHostLobby);
         } else {
             ShowInvite(overlay, lobby, selected);
-            if (bool const ready = reach::Codes().own == reach::CodeView::Own::Ready; menu.Bool("mecoop_codeReady") != ready)
-                ExtrasEntry(menu, kCopyCode, Tx(Id::MenuCopyCode), kUnusedCommand, !ready), menu.Set("mecoop_codeReady", Value(ready));
         }
     } else if (screen == kJoinNet) {
         ShowJoinNet(overlay, selected);
-        if (bool const ready = reach::Codes().own == reach::CodeView::Own::Ready; menu.Bool("mecoop_codeReady") != ready)
-            ExtrasEntry(menu, kNetCopy, Tx(Id::MenuCopyReply), kUnusedCommand, !ready), menu.Set("mecoop_codeReady", Value(ready));
     } else if (screen == kJoinLan) {
         ShowJoinLan(overlay, false, selected);
     } else {
@@ -1302,7 +1307,9 @@ UBioSFPanel* InvitePanel() {
 std::string InviteText() {
     reach::CodeView const code = reach::Codes();
     bool const refused = !g_codeRefusal.empty();
-    std::string const copy = code.own == reach::CodeView::Own::Ready ? Tx(Id::InviteStepCopy) : Tx(Id::CodeMaking) + kEllipsis;
+    std::string const copy = code.own == reach::CodeView::Own::Ready    ? Tx(Id::InviteStepCopy)
+                             : code.own == reach::CodeView::Own::Making ? Tx(Id::CodeMaking) + kEllipsis
+                                                                        : Tx(Id::CodeNotMade);
     std::string const paste = refused ? Tx(Id::CodeNotTaken) : CodeLinkText(code, Tx(Id::InviteStepPaste));
     std::string const out = Tx(Id::InviteStep, {"1", copy}) + "\n" + Tx(Id::InviteStep, {"2", paste}) + "\n";
     if (refused) return out + g_codeRefusal;
@@ -1481,7 +1488,7 @@ void CodeCommand(std::string const& arg) {
         return Log("code: remembered %s%s%s; the last session's role \"%s\", the hub's Rejoin last session %s", r.any ? (r.host ? "a partner we hosted: " : "a host we joined: ") : "none",
                    r.any ? r.name.c_str() : "", r.thisRun ? " (this run)" : "", last.c_str(), CanRejoin() ? "shown" : "not shown");
     }
-    Log("usage: code show | copy | clip <text> | paste [<text>] | rejoin | forget | remembered | fieldpaste | test restricted|publicloop|wrongkey on|off");
+    Log("usage: code show | copy | clip <text> | paste [<text>] | rejoin | forget | remembered | fieldpaste | test restricted|publicloop|wrongkey|making|nocode on|off");
 }
 
 void FrameStart() {
@@ -1557,7 +1564,7 @@ void FrameStart() {
         g_editing = true;
     } else if (choice == Choice::EditName && g_overlay && names::OwnChangeable()) {
         bool const host = movie.Text("mecoop_screen") == kHostLobby;
-        if (host) ShowHostLobby(Movie::Of(g_overlay), net::Lobby(), HostEntriesOf(movie.Bool("mecoop_invite")).name, true);
+        if (host) ShowHostLobby(Movie::Of(g_overlay), net::Lobby(), kHostName, true);
         else ShowPartnerLobby(Movie::Of(g_overlay), net::Lobby(), static_cast<int>((GetTickCount64() - g_connectSinceMs) / 1000), kPartnerName, true);
         std::string const own = ToUtf8(names::Own());
         Value args[3];

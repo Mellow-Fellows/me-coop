@@ -500,7 +500,7 @@ unsigned g_replayLines = 0, g_slotWarned = 0, g_pawnLines = 0;
 void ReplayHostTick(USeqAct_Interp* op, Track& t) {
     if (op->bLooping && op->bNoResetOnRewind) {
         Log("matinee: WARNING %s loops with bNoResetOnRewind: its movers aren't replayed at its deactivation", t.path.c_str());
-        net::Diverged("a looping matinee with bNoResetOnRewind deactivated here: its movers' rest isn't the host's (matinee-stop-design.md)");
+        net::Diverged("a looping matinee with bNoResetOnRewind deactivated here: its movers' rest isn't the host's");
         return;
     }
     float const keep = op->Position;

@@ -52,4 +52,10 @@ void NoteSceneStart(APawn* pawn);
 void WatchOwnAfter(char const* why, APawn* pawn);
 void CancelOwnWatch();
 
+bool InstallStormChoice();
+void UninstallStormChoice();
+void DrivesBegin();
+void DrivenSprint(APawn* pawn, bool sprint);
+bool Sprints(APawn* pawn);
+
 }

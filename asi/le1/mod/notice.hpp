@@ -51,6 +51,8 @@ std::string ShownLine();
 
 void PartnerLeft(mecoop::proto::LeaveReason why, std::wstring const& who);
 void PlayerJoined(std::wstring const& who);
+void PlayerInLobby(int slot, std::wstring const& who, int players, int admitted);
+void DropInLobby(int slot, char const* why);
 
 void FrameStart();
 

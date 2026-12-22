@@ -160,7 +160,7 @@ ME-Coop only adds files. The ASI loader it needs renames one game file, as it do
 <table>
   <tr>
     <td>
-      <p><b>Host:</b> main menu › <b>Co-Op</b> › <b>Host Co-Op</b>. Copy your code and send it to your friend, then paste the code they send back.</p>
+      <p><b>Host:</b> main menu › <b>Co-Op</b> › <b>Host Co-Op</b> › <b>Invite Player</b>. Copy your code and send it to your friend, then paste the code they send back.</p>
       <p><b>Friend:</b> main menu › <b>Co-Op</b> › <b>Join Co-Op (Internet)</b>. Paste the host's code, then copy your reply code and send it back. On the same network, pick <b>Join Co-Op (LAN)</b> and type the host's address instead.</p>
       <p>Once everyone shows up in the lobby, the host picks <b>Start New Career</b> or <b>Load Career</b>, and every game loads in together. Friends don't need the host's save files.</p>
       <p>Next time, <b>Rejoin last session</b> reconnects without new codes.</p>

@@ -197,7 +197,7 @@ uint32_t OnTransition(size_t k, UBioConversation* c, int32_t arg) {
     if (outermost) {
         ++g_watched;
         if (!drew.empty() && (++g_drawing, g_drawsLogged++ < 20))
-            Log("conv: WARNING %s(%d) %s drew at entry %d: %s (not recorded: each game draws its own, design 2.7)", s.name, s.takesArg ? arg : -1,
+            Log("conv: WARNING %s(%d) %s drew at entry %d: %s (not recorded: each game draws its own)", s.name, s.takesArg ? arg : -1,
                 Where(), entry, drew.c_str());
     }
     uint32_t state = 0;

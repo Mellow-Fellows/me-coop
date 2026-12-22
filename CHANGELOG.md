@@ -2,6 +2,37 @@
 
 What changed in each ME-Coop release, for players, newest first. Each release's notes on GitHub are its section here.
 
+## 1.0.1 (2026-12-22)
+
+Fixes for problems found in the first days after release. **Everyone you play with needs to update to 1.0.1.** Players on
+1.0.0 can't join a 1.0.1 game, or the other way round.
+
+**Playing together**
+
+- Fixed a few situations where your games could go out of sync, for example sometimes when arriving on the Citadel, or after
+  cancelling a bomb's defusal on Eden Prime.
+- Fixed creating a new Shepard together sometimes failing when a friend's PC is slower than the host's.
+- Fixed joining sometimes getting stuck when a player's internet connection is unstable.
+- While the host's game is loading, friends now see that it's loading. Before, it looked as if the host had lost the connection.
+
+**Inviting friends**
+
+- The lobby always has an Invite Player button now. Its page shows who has already joined, and you get a message when someone
+  joins.
+- You can now see when your invite code is still being created.
+
+**Conversations, movies and credits**
+
+- Fixed a rare case where a conversation could freeze shortly after loading a save.
+- Fixed a friend's game getting stuck on the Normandy after a story scene late in the game.
+- Friends who lose the connection during a movie and rejoin no longer miss the movies after it.
+- The end credits now play for everyone. The host can skip them.
+
+**Looks and stability**
+
+- Sprinting now looks right on every player's screen.
+- Fixed a rare crash when a session ended or a squadmate changed between a player and the game.
+
 ## 1.0.0 (2026-12-20)
 
 The first public release. ME-Coop lets you play the Mass Effect 1 story (Legendary Edition) together with one or two friends:

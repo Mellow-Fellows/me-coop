@@ -79,6 +79,22 @@ uint32_t PassNow() {
     return pass;
 }
 
+constexpr uintptr_t kMovieStepsRva = 0x1b9ec88;
+struct MovieSteps {
+    void** data;
+    int32_t count, max;
+};
+
+}
+
+void OnMapLoadEntry() {
+    if (!g_base) return;
+    auto* steps = reinterpret_cast<MovieSteps*>(g_base + kMovieStepsRva);
+    if (steps->count <= 0) return;
+    Log("movie: a map load starts with %d story movie step(s) of the old world still running: taken out of the game's movie queue, which would "
+        "hold back every later movie",
+        steps->count);
+    steps->count = 0;
 }
 
 bool Install() {
@@ -105,7 +121,7 @@ void FrameStart() {
     g_skips(&blocked, &skipped);
     if (blocked != g_blockedShown) {
         g_blockedShown = blocked;
-        Log("movie: our skip of a movie blocked (%u so far): only Shepard's player skips (design Q8), no note", blocked);
+        Log("movie: our skip of a movie blocked (%u so far): only Shepard's player skips, no note", blocked);
     }
     if (skipped != g_skippedShown)
         g_skippedShown = skipped, Log("movie: our player's skip key reached the movie player (%u so far; it skips only a movie its config lists)", skipped);

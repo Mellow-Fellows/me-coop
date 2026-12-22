@@ -215,7 +215,7 @@ void FrameStart() {
     }
     if (following && g_firstSkipMs && NowMs() - g_firstSkipMs > kBoundMs) {
         Log("collect: WARNING %.0f s since our first skipped periodic collection (%u skipped) and no Collect of the host's came: the host's "
-            "world collects nothing (the memory bound, ADR 0147)",
+            "world collects nothing (the memory bound)",
             (NowMs() - g_firstSkipMs) / 1000, g_periodicSkips);
         g_firstSkipMs = NowMs();
         net::Diverged("the host's collections stopped coming while we skip our own");

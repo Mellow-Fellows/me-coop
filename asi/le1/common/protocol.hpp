@@ -16,7 +16,7 @@
 
 namespace mecoop::proto {
 
-constexpr uint16_t kVersion = 262;
+constexpr uint16_t kVersion = 264;
 constexpr uint16_t kDefaultPort = 27960;
 
 constexpr size_t kMaxString = 0xFFFF, kMaxList = 0xFFFF;
@@ -802,6 +802,7 @@ struct SaveFile {
     std::vector<uint8_t> file;
     bool ladder = false;
     SaveReason reason = SaveReason::HostLoad;
+    uint32_t orderedBefore = 0;
 };
 
 enum class MenuKind : uint8_t {
@@ -1399,6 +1400,7 @@ struct ActorState {
     uint8_t coverAction = 0xFF;
     float coverNormal[3] = {};
     float desiredSpeed = -1;
+    bool sprint = false;
 };
 constexpr uint8_t kCoverIn = 0x01;
 constexpr uint8_t kCoverTypeShift = 1;
@@ -1413,10 +1415,10 @@ constexpr size_t kEnetMtu = kDatagramMax - kSealOverhead;
 constexpr size_t kUnreliableBudget = kEnetMtu - 4 - 24;
 static_assert(kUnreliableBudget == 1340, "the budget before the seal");
 constexpr size_t kReliableCapacity = size_t{32} << 20;
-constexpr size_t kActorStateWireSize = 77;
+constexpr size_t kActorStateWireSize = 78;
 constexpr size_t kSnapshotOverhead = 33;
 constexpr uint16_t kActorsPerSnapshotPacket = static_cast<uint16_t>((kUnreliableBudget - kSnapshotOverhead) / kActorStateWireSize);
-static_assert(kActorsPerSnapshotPacket == 16, "the budget's snapshot packet (v164: 16 of 77 bytes)");
+static_assert(kActorsPerSnapshotPacket == 16, "the budget's snapshot packet (v264: 16 of 78 bytes)");
 static_assert(kActorsPerSnapshotPacket <= 127, "the count is one varint byte");
 constexpr size_t kShotAimEntryWireMax = 5 + 5 + 28;
 constexpr uint32_t kMaxShotAims = static_cast<uint32_t>((kUnreliableBudget - 6) / kShotAimEntryWireMax);
@@ -1452,6 +1454,7 @@ template <class IO> void Fields(IO& io, ActorState& m) {
     io.U8(m.coverAction, "coverAction");
     for (float& f : m.coverNormal) io.F32(f, "coverNormal");
     io.F32(m.desiredSpeed, "desiredSpeed");
+    io.Bool(m.sprint, "sprint");
 }
 template <class IO> void Fields(IO& io, SnapshotBody& m) {
     io.U32(m.sequence, "sequence");
@@ -2076,6 +2079,7 @@ template <class IO> void Fields(IO& io, SaveFile& m) {
     io.Blob(m.file, kMaxSaveFile, "file");
     io.Bool(m.ladder, "ladder");
     io.Enum(m.reason, "reason");
+    io.U32(m.orderedBefore, "orderedBefore");
 }
 template <class IO> void Fields(IO& io, SaveLoading& m) { io.U32(m.sequence, "sequence"); }
 template <class IO> void Fields(IO& io, ResyncRequest& m) {

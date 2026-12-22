@@ -84,7 +84,7 @@ void Save() {
     std::wstring const path = StorePath(), temp = path + L".new";
     FILE* f = _wfopen(temp.c_str(), L"w");
     if (!f) return Log("hotbar: WARNING the store's new file couldn't be opened (%s)", ToUtf8(temp).c_str());
-    bool ok = fputs("# Player 2's power bar per companion (ADR 0112): its tag, then 12 slots: '-' empty, '@-1'..'@-4' the grenade, heal,\n"
+    bool ok = fputs("# Player 2's power bar per companion: its tag, then 12 slots: '-' empty, '@-1'..'@-4' the grenade, heal,\n"
                     "# weapon power, armour emitter, else the power's name. Written by MECoopMod after each drop; kept across sessions.\n", f) >= 0;
     for (auto const& [tag, layout] : g.store) {
         ok = ok && fputs(tag.c_str(), f) >= 0;

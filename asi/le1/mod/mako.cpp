@@ -619,7 +619,7 @@ bool InCar(AController* c) {
 
 void PastTheSlots(char const* what, UObject* self) {
     if (g_pathLines++ < 40)
-        Log("mako: WARNING %s on %s outside our seat slots' calls, in a session: a seat change past the slots (mako-design.md § 3.3)", what,
+        Log("mako: WARNING %s on %s outside our seat slots' calls, in a session: a seat change past the slots", what,
             PathOf(self).c_str());
     if (net::ClientInSession()) net::Diverged("a seat change past the seat slots");
     else net::DivergedHere("a seat change past the seat slots");
@@ -1024,11 +1024,11 @@ bool ScriptOverride(UObject* self, FFrame* stack, void* result) {
     case Path::KeyBool:
         if (OurRole() != Role::Gunner && OurRole() != Role::Rider) return false;
         if (result) *static_cast<uint32_t*>(result) = 0;
-        KeyBlocked(static_cast<UFunction*>(stack->Node), "the other player drives (ADR 0149)", DrivingHeading(), OurLine());
+        KeyBlocked(static_cast<UFunction*>(stack->Node), "the other player drives", DrivingHeading(), OurLine());
         return true;
     case Path::GunKey:
         if (OurRole() != Role::Driver && OurRole() != Role::Rider) return false;
-        KeyBlocked(static_cast<UFunction*>(stack->Node), "another player has the car's guns (ADR 0149)", GunsHeading(), OurLine());
+        KeyBlocked(static_cast<UFunction*>(stack->Node), "another player has the car's guns", GunsHeading(), OurLine());
         return true;
     case Path::Buttons: {
         auto* car = static_cast<APawn*>(self);
@@ -1048,7 +1048,7 @@ bool ScriptOverride(UObject* self, FFrame* stack, void* result) {
     }
     case Path::Fire:
         if ((OurRole() != Role::Driver && OurRole() != Role::Rider) || !self->IsA(USFXGameModeVehicle::StaticClass())) return false;
-        KeyBlocked(static_cast<UFunction*>(stack->Node), "another player has the car's guns (ADR 0149)", GunsHeading(), OurLine());
+        KeyBlocked(static_cast<UFunction*>(stack->Node), "another player has the car's guns", GunsHeading(), OurLine());
         return true;
     case Path::Enter: {
         if (!net::ClientInSession() && g_handlerEntry.ops.empty()) return false;
@@ -1300,7 +1300,7 @@ void RunPartnerEnter(APlayerController* pc, uint32_t id, Refuse const& refuse) {
     test.ActivatedEvents.~TArray();
     if (handled) {
         if (!g_handlerEntry.ops.empty()) return refuse(R::Busy, "an entry through the car's Kismet handler is in flight");
-        if (ops.empty()) return refuse(R::PlayerOnly, "the car's Kismet handler reaches no EnterVehicle by its own output (not built: none in LE1, vehicles.md)");
+        if (ops.empty()) return refuse(R::PlayerOnly, "the car's Kismet handler reaches no EnterVehicle by its own output (not built: none in LE1)");
         for (ObjRef<UObject> const& o : ops)
             if (!net::OpHooksCover(static_cast<USequenceObject*>(o.Get())))
                 return refuse(R::PlayerOnly, "the EnterVehicle op's start isn't hooked (net's steps' starts)");

@@ -172,7 +172,7 @@ uintptr_t SiftHook(UBioSFHandler_HUD* hud) {
         g_roles.turned = want, g_roles.companion = companion, g_roles.heldLogged = false;
     } else if (changed && !g_roles.heldLogged) {
         g_roles.heldLogged = true;
-        Log("hud: WARNING the menu's layout held until no wheel is open (unreachable since ADR 0143): the roles stay %s (now we'd want them %s)",
+        Log("hud: WARNING the menu's layout held until no wheel is open (unreachable since a wheel pauses only while all have one open): the roles stay %s (now we'd want them %s)",
             g_roles.turned ? "turned" : "the game's", want ? "turned" : "the game's");
     }
     g_roles.applied = g_roles.turned && Turn(hud, g_roles.companion);

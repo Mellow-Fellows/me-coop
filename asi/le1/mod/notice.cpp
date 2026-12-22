@@ -87,6 +87,7 @@ struct ShortNote {
     double ms = 0;
     double firstShownMs = 0;
     void* world = nullptr;
+    int lobbySlot = 0;
     void Set(std::wstring h, std::wstring l, double forMs, std::wstring hi, char const* i, bool c, bool waiting) {
         double const now = NowMs();
         if (untilMs && now < untilMs && heading == h && line == l && hint == hi) {
@@ -111,6 +112,10 @@ struct ShortNote {
 } g_ended, g_answer, g_info;
 
 UBioSFPanel* g_panel = nullptr;
+
+UBioSFPanel* Ours(UBioSFPanel* held, char const* tag) {
+    return held && held == flash::FindPanel(tag) ? held : nullptr;
+}
 bool g_openFailed = false;
 double g_hideAtMs = 0;
 Notice g_shown;
@@ -210,7 +215,7 @@ void Gather(Notice (&out)[static_cast<size_t>(Kind::Count)], bool (&active)[stat
                                          text::W(role == mako::Role::Rider ? text::Id::RidingAlong : text::Id::OnTheGuns), L"");
     if (net::Spectating())
         put(Kind::Spectating, text::W(text::Id::SpectatingHeading), "eye", text::W(text::Id::SpectatingLine),
-            padicon::Pad(g_panel && flash::IsOpen(g_panel) ? g_panel : nullptr) ? text::W(text::Id::SpectatingHintPad, {padicon::Marker(padicon::Button::RS)}) : text::W(text::Id::SpectatingHint));
+            padicon::Pad(Ours(g_panel, kTag)) ? text::W(text::Id::SpectatingHintPad, {padicon::Marker(padicon::Button::RS)}) : text::W(text::Id::SpectatingHint));
     if (std::wstring watching; net::HostPlayersWatching(&watching)) put(Kind::Watching, watching, "eye", text::W(text::Id::WatchingLine), L"");
     if (hackwatch::OwnHackWatched())
         put(Kind::Watching, net::HackWatchersHeading(), "eye", text::W(text::Id::WatchingHackLine), L"");
@@ -227,12 +232,15 @@ Notice g_active[static_cast<size_t>(Kind::Count)];
 bool g_isActive[static_cast<size_t>(Kind::Count)] = {};
 
 void ClosePanel() {
-    if (g_panel && flash::IsOpen(g_panel)) flash::ClosePanel(g_panel);
+    if (Ours(g_panel, kTag)) flash::ClosePanel(g_panel);
     g_panel = nullptr, g_drawnKey.clear(), g_hideAtMs = 0;
 }
 
 flash::Movie Panel() {
-    if (g_panel && !flash::IsOpen(g_panel)) g_panel = nullptr, g_drawnKey.clear();
+    if (g_panel && !Ours(g_panel, kTag)) {
+        if (flash::IsOpen(g_panel)) Log("notice: our panel is gone and another panel has its address: not ours");
+        g_panel = nullptr, g_drawnKey.clear(), g_hideAtMs = 0;
+    }
     if (!g_panel) {
         g_builds = 0;
         if (!flash::RegisterPanel(kTag, "Notice", ui::kOverlay, ui::kOverlaySize, kZ)) {
@@ -254,7 +262,7 @@ flash::Movie Panel() {
 }
 
 void Draw(Notice const& n, double now) {
-    if (!(g_panel && flash::IsOpen(g_panel)) && flash::FindPanel("MessageBox")) return;
+    if (!Ours(g_panel, kTag) && flash::FindPanel("MessageBox")) return;
     flash::Movie movie = Panel();
     if (!movie) return;
     g_hideAtMs = 0;
@@ -306,7 +314,7 @@ void Draw(Notice const& n, double now) {
 }
 
 void Undraw(double now) {
-    if (!g_panel || !flash::IsOpen(g_panel)) return;
+    if (!Ours(g_panel, kTag)) return;
     if (!g_drawnKey.empty()) {
         if (flash::Movie movie = flash::Movie::Of(g_panel); movie && movie.Defined("unnotice")) movie.Invoke("unnotice", nullptr);
         g_drawnKey.clear();
@@ -324,7 +332,7 @@ unsigned g_churnFrames = 0, g_churnDraws = 0, g_churnOpens = 0;
 UBioSFPanel* g_churnPanel = nullptr;
 
 void ChurnEnd(char const* why) {
-    if (g_churnPanel && flash::IsOpen(g_churnPanel)) flash::ClosePanel(g_churnPanel);
+    if (Ours(g_churnPanel, kChurnTag)) flash::ClosePanel(g_churnPanel);
     g_churnPanel = nullptr, g_churnUntilMs = 0;
     Undraw(NowMs());
     Log("notice: churn ended (%s): %u frames, %u notice draws, %u panel opens", why, g_churnFrames, g_churnDraws, g_churnOpens);
@@ -359,7 +367,7 @@ bool ChurnStep(double now) {
         Undraw(now);
     }
     if (frame % kChurnPanelFrames == 0) {
-        if (g_churnPanel && flash::IsOpen(g_churnPanel)) {
+        if (Ours(g_churnPanel, kChurnTag)) {
             flash::ClosePanel(g_churnPanel);
             g_churnPanel = nullptr;
         } else if (flash::RegisterPanel(kChurnTag, "Churn", ui::kOverlay, ui::kOverlaySize, kZ - 1)) {
@@ -421,6 +429,7 @@ void Interrupted(Personal what) {
 
 void Info(std::wstring heading, std::wstring line, double ms, std::wstring hint, char const* icon, bool centre) {
     g_info.Set(std::move(heading), std::move(line), ms, std::move(hint), icon, centre, true);
+    g_info.lobbySlot = 0;
 }
 
 bool g_endedDropped = false;
@@ -459,6 +468,17 @@ void PlayerJoined(std::wstring const& who) {
     Info(text::W(text::Id::PlayerJoined, {who}), text::W(text::Id::PlayerJoinedLine), kAfterLoadMs, {}, "info");
 }
 
+void PlayerInLobby(int slot, std::wstring const& who, int players, int admitted) {
+    Info(text::W(text::Id::PlayerJoined, {who}), text::W(text::Id::PlayerJoinedLobbyLine, {std::to_wstring(players), std::to_wstring(admitted)}), kAfterLoadMs, {}, "info");
+    g_info.lobbySlot = slot;
+}
+
+void DropInLobby(int slot, char const* why) {
+    if (!g_info.untilMs || !g_info.lobbySlot || (slot && slot != g_info.lobbySlot)) return;
+    Log("notice: the lobby's note of player %d's join ends before its time: %s", g_info.lobbySlot + 1, why);
+    g_info.untilMs = 0;
+}
+
 void FrameStart() {
     PlayOwedSounds();
     double const now = NowMs();
@@ -467,8 +487,8 @@ void FrameStart() {
     char const* const nowhere = NoNoticeHere();
     char const* const screen = !nowhere && loadscreen::MapLoadScreenUp() ? "the loading screen" : nullptr;
     bool const scene = !nowhere && !screen && net::InTalkOrCutscene();
-    g_where = nowhere == kMainMenu ? "the main menu (ENDED and ANSWER only)" : nowhere ? nowhere : screen ? screen : scene ? "a scene (LEFT, ENDED, CONNECTION and ANSWER only)" : "";
-    if (!nowhere && !(g_panel && flash::IsOpen(g_panel)) &&
+    g_where = nowhere == kMainMenu ? "the main menu (ENDED, ANSWER and the lobby's JOINED only)" : nowhere ? nowhere : screen ? screen : scene ? "a scene (LEFT, ENDED, CONNECTION and ANSWER only)" : "";
+    if (!nowhere && !Ours(g_panel, kTag) &&
         (net::HostWithPartner() || net::ClientInSession() || g_isActive[static_cast<size_t>(Kind::Ended)]) && !flash::FindPanel("MessageBox")) {
         Panel();
         if (g_panel) g_panel->IsVisible = 0;
@@ -486,6 +506,8 @@ void FrameStart() {
         pick = Kind::Ended;
     else if (nowhere == kMainMenu && g_isActive[static_cast<size_t>(Kind::Answer)])
         pick = Kind::Answer;
+    else if (nowhere == kMainMenu && g_isActive[static_cast<size_t>(Kind::Info)] && g_info.lobbySlot)
+        pick = Kind::Info;
     ShortNote* const note = pick == Kind::Ended ? &g_ended : pick == Kind::Answer ? &g_answer : pick == Kind::Info ? &g_info : nullptr;
     bool const newer = note && g_shown.kind == pick && note->shown != note->sequence;
     if (newer) Log("notice: ended %s \"%s\" (%s)", NameOf(g_shown.kind), names::Plain(g_shown.heading).c_str(), pick == Kind::Answer ? "a newer answer" : "a newer one");
@@ -495,7 +517,7 @@ void FrameStart() {
     if (newer) g_shown.kind = Kind::Count;
     if (pick != g_shown.kind) {
         if (g_shown.kind != Kind::Count) {
-            bool const keptHere = nowhere == kMainMenu && (g_shown.kind == Kind::Answer || g_shown.kind == Kind::Ended);
+            bool const keptHere = nowhere == kMainMenu && (g_shown.kind == Kind::Answer || g_shown.kind == Kind::Ended || (g_shown.kind == Kind::Info && g_info.lobbySlot));
             char const* why = nowhere && !keptHere                         ? nowhere
                               : screen                                     ? screen
                               : pick != Kind::Count && pick < g_shown.kind ? "a higher one shows"
@@ -544,7 +566,7 @@ void Command(std::string const& arg) {
                    kChurnPanelFrames);
     }
     if (!arg.empty() && arg != "status") return Log("usage: notice [status|churn <seconds> [text <ms>|clock]|off]");
-    flash::Movie const movie = g_panel && flash::IsOpen(g_panel) ? flash::Movie::Of(g_panel) : flash::Movie();
+    flash::Movie const movie = Ours(g_panel, kTag) ? flash::Movie::Of(g_panel) : flash::Movie();
     double const width = movie ? movie.Number("noticeWidth", 0) : 0;
     UBioSFPanel* focus = flash::FocusPanel();
     char const* focusTag = focus ? focus->nmTag.GetName() : nullptr;
@@ -552,9 +574,9 @@ void Command(std::string const& arg) {
     Log("notice: now %s \"%s\" line \"%s\" hint \"%s\" icon %s %s width %.0f px; active %s; here %s; panel %s z %d; focus %s; ui %s; clips made %.0f",
         NameOf(g_shown.kind), names::Plain(g_shown.heading).c_str(), ShownLine().c_str(), names::Plain(g_shown.hint).c_str(),
         *g_shown.icon ? g_shown.icon : "none", g_shown.centre ? "centre" : "corner", width, ActiveList(g_isActive).c_str(), *g_where ? g_where : "shown",
-        g_panel && flash::IsOpen(g_panel) ? (g_panel->IsVisible ? "open" : "open hidden") : "closed", kZ, focusTag ? focusTag : "none",
+        Ours(g_panel, kTag) ? (g_panel->IsVisible ? "open" : "open hidden") : "closed", kZ, focusTag ? focusTag : "none",
         g_hidden ? "hidden" : "shown", builds);
-    Log("notice: device %s; icons put %.0f; the hint's field: %s", padicon::Pad(g_panel && flash::IsOpen(g_panel) ? g_panel : nullptr) ? "pad" : "keyboard",
+    Log("notice: device %s; icons put %.0f; the hint's field: %s", padicon::Pad(Ours(g_panel, kTag)) ? "pad" : "keyboard",
         movie ? movie.Number("iconsPuts", 0) : 0, movie ? movie.Text("_root.noticeMC.s30.tf.htmlText").c_str() : "");
     if (g_shown.kind != Kind::Count && width > kBudgetPx)
         Log("notice: WARNING the %s line \"%s\" is %.0f px wide, over the budget of %.0f px: reword it", NameOf(g_shown.kind),
@@ -572,7 +594,7 @@ bool UiHidden() {
 }
 
 void Uninstall() {
-    if (g_churnPanel && flash::IsOpen(g_churnPanel)) flash::ClosePanel(g_churnPanel);
+    if (Ours(g_churnPanel, kChurnTag)) flash::ClosePanel(g_churnPanel);
     g_churnPanel = nullptr;
     ClosePanel();
 }

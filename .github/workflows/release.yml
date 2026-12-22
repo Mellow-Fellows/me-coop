@@ -81,15 +81,33 @@ jobs:
           echo "version=$version" >>"$GITHUB_OUTPUT"
           [[ "$version" == *-* ]] && echo "prerelease=true" >>"$GITHUB_OUTPUT" || echo "prerelease=false" >>"$GITHUB_OUTPUT"
           echo "image=me-coop-build:$(git rev-parse --short=12 HEAD:ci)" >>"$GITHUB_OUTPUT"
+          echo "key=build-image-$(git rev-parse HEAD:ci)" >>"$GITHUB_OUTPUT"
 
-      # The image is built here from ci/ each time (about ten minutes). It can't be published (Microsoft's runtime and SDK), and
-      # it isn't cached: a cache saved by a tag's run is that tag's alone (GitHub scopes caches to the ref, and every release is a
-      # new tag), and a cache this repository's default branch saved could be restored by a pull request's workflow and handed
-      # out as an artifact.
-      - name: Build the build image
+      # The build image: the one image.yml saved from main for this ci/ tree, if it's in the cache; else built here from ci/, as
+      # before. Either way it's built from this repository's ci/ by its own workflows, and what decides is the comparison below:
+      # an image that built anything else couldn't give the export's bytes. Nothing is saved from here (a cache a tag's run saves
+      # is that tag's alone: GitHub scopes caches to the ref, and every release is a new tag).
+      - name: Restore the build image
+        id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: image.tar
+          key: ${{ steps.version.outputs.key }}
+
+      - name: Load or build the build image
         env:
           IMAGE: ${{ steps.version.outputs.image }}
-        run: docker build -t "$IMAGE" ci/
+          KEY: ${{ steps.version.outputs.key }}
+          HIT: ${{ steps.restore.outputs.cache-hit }}
+        run: |
+          if [[ "$HIT" == true ]]; then
+            docker load -i image.tar && rm image.tar
+            docker image inspect "$IMAGE" >/dev/null || { echo "::error::the cached image isn't $IMAGE"; exit 1; }
+            echo "### The build image: $KEY, from the cache" >>"$GITHUB_STEP_SUMMARY"
+          else
+            docker build -t "$IMAGE" ci/
+            echo "### The build image: built here (not in the cache)" >>"$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Build
         env:
