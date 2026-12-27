@@ -9,9 +9,9 @@
 #include <string>
 
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "flash.hpp"
-#include "lockstep.hpp"
+#include "core/base/log.hpp"
+#include "core/ui/biosf.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "net.hpp"
 #include "text.hpp"
 
@@ -24,7 +24,7 @@ namespace menu_lock {
 namespace {
 
 char const* Label() {
-    static std::string const label = text::U(text::Id::PartnerCommands);
+    static std::string const label = text::U(text::GameId::PartnerCommands);
     return label.c_str();
 }
 constexpr char kBlank[] = " ";

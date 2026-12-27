@@ -20,14 +20,14 @@
 #include "LESDK/Headers.hpp"
 #include "casts.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "common/wire.hpp"
-#include "counters.hpp"
-#include "lockstep.hpp"
+#include "core/base/log.hpp"
+#include "core/base/objref.hpp"
+#include "core/base/wire.hpp"
+#include "core/base/counters.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "notice.hpp"
 #include "net.hpp"
-#include "recorder.hpp"
+#include "core/lockstep/recorder.hpp"
 
 using namespace mecoop;
 

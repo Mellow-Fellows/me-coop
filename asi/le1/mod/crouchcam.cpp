@@ -10,9 +10,9 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/loader_guard.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
+#include "core/base/loader_guard.hpp"
+#include "core/base/log.hpp"
+#include "core/base/objref.hpp"
 #include "net.hpp"
 
 using namespace mecoop;

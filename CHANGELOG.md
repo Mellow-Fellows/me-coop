@@ -2,6 +2,45 @@
 
 What changed in each ME-Coop release, for players, newest first. Each release's notes on GitHub are its section here.
 
+## 1.0.2 (2026-12-27)
+
+Every player can now start conversations, disarm the bombs on Eden Prime and set off mines, plus fixes for a crash and a freeze. **Everyone you play with needs to
+update to 1.0.2.** Players on an older version can't join a 1.0.2 game, or the other way round.
+
+**New for every player**
+
+- Every player can now start conversations. Shepard does the talking and has to be close by. You need a squadmate of your own for this, so it doesn't work while you
+  only watch Shepard.
+- Every player can now disarm the bombs on Eden Prime, and only the player doing it sees the display.
+- The minefield on Asteroid X57 (Bring Down the Sky) now works for every player: you see your own distance to the mines, and each of you can set them off.
+  Known issue: the warning beep still comes from Shepard, so you may not hear it if you're far away from them.
+- When someone else has paused the game or is away, you can now leave the session with the menu key.
+- Entrances and exits that lead to a loading screen now need Shepard close by, so nobody pulls the others away by accident. Normal doors and lifts work as before.
+
+**Crashes and freezes**
+
+- Fixed a crash that could happen when joining from the main menu if you had already finished the game with one of your characters.
+- With three players, the game no longer gets stuck when two of you fall behind at the same time.
+- On Linux, fixed a rare case of the game hanging while it starts.
+
+**Fixes while playing**
+
+- Fixed your games sometimes going out of sync when the story kills Shepard, for example in a minefield.
+- Fixed your games briefly going out of sync near the end of the story.
+- If your games go out of sync and everything matches again once you reach the next area, the message now usually goes away
+  there, without another loading screen.
+- Fixed the story sometimes stopping for the other players right after a new area loaded.
+- Characters in cutscenes now stay in the right place on every player's screen.
+- Fixed the Mako's crosshair staying hidden for the whole ride if you were sprinting when another player got in.
+- You no longer see a crosshair while you only watch Shepard.
+- If your own credits finish before the host's, the game now tells you who it's waiting for.
+
+**Menus**
+
+- You can now type a ":" in the address when joining over a LAN, for example to add a port.
+- Fixed a few small problems in the co-op menus, such as an old error message staying on the join page.
+- If ME-Coop can't start, for example after a game update, a message now tells you.
+
 ## 1.0.1 (2026-12-22)
 
 Fixes for problems found in the first days after release. **Everyone you play with needs to update to 1.0.1.** Players on

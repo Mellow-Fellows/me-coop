@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <string>
 
-#include "common/record.hpp"
+#include "core/lockstep/record.hpp"
 
 class ABioArtPlaceable;
 class UObject;

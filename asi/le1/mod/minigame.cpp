@@ -10,13 +10,13 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/loader_guard.hpp"
-#include "common/log.hpp"
+#include "core/base/loader_guard.hpp"
+#include "core/base/log.hpp"
 #include "common/protocol.hpp"
-#include "counters.hpp"
-#include "flash.hpp"
-#include "lockstep.hpp"
-#include "recorder.hpp"
+#include "core/base/counters.hpp"
+#include "core/ui/biosf.hpp"
+#include "core/lockstep/lockstep.hpp"
+#include "core/lockstep/recorder.hpp"
 
 using namespace mecoop;
 
@@ -48,7 +48,7 @@ struct Counts {
 struct RefText {
     uint32_t ref = 0;
     bool have = false;
-    std::string text;
+    std::string text{};
 };
 RefText g_refs[2] = {{kStartMixing}, {kFinishMixing}};
 

@@ -11,15 +11,15 @@
 #include <string>
 
 #include "LESDK/Headers.hpp"
-#include "common/log.hpp"
+#include "core/base/log.hpp"
+#include "core/session/names.hpp"
 #include "common/protocol.hpp"
-#include "flash.hpp"
+#include "core/ui/biosf.hpp"
 #include "hud_slots.hpp"
 #include "menu_lock.hpp"
-#include "moviedraw.hpp"
-#include "names.hpp"
+#include "core/ui/moviedraw.hpp"
 #include "net.hpp"
-#include "wheellook.hpp"
+#include "core/ui/wheellook.hpp"
 #include "text.hpp"
 
 using namespace mecoop;
@@ -39,7 +39,7 @@ constexpr char kGameStatus[] = "_root.targetMC.healthFlash.healthMode.statusText
 constexpr double kAnchorX = 84, kAnchorY = 69;
 constexpr double kRotation = 2.5;
 constexpr double kSize = 11, kSpacing = 1.6;
-constexpr double kBackdropMinW = 140, kBackdropH = 28, kBackdropInner = 16, kBackdropTop = -6, kBackdropPad = 60, kBackdropAlpha = 55;
+constexpr double kBackdropMinW = 140, kBackdropH = 28, kBackdropInner = 16, kBackdropTop = -6, kBackdropPad = 60, kBackdropAlpha = 55, kBackdropDrawn = 100;
 constexpr int kIdleAlpha = 55;
 constexpr unsigned kDotStepMs = 300;
 
@@ -66,6 +66,10 @@ struct Want {
 };
 
 std::string g_testWord;
+ULONGLONG g_churnUntil = 0;
+unsigned g_churnMs = 50;
+unsigned g_churned = 0;
+bool g_churnOff = false;
 unsigned g_lines = 0;
 
 std::string ClipPath(int role) {
@@ -78,8 +82,8 @@ void Remove(flash::Movie const& m, int role) {
     if (m.Defined(clip.c_str())) m.Invoke((clip + ".removeMovieClip").c_str(), nullptr);
 }
 
-void Backdrop(flash::Movie const& m, std::string const& bg, double x, double w) {
-    m.Invoke((bg + ".clear").c_str(), nullptr);
+void Backdrop(flash::Movie const& m, std::string const& bg) {
+    double const x = 0, w = kBackdropDrawn;
     flash::Value colors, alphas, ratios, box;
     flash::Value c2[2] = {flash::Value(0.0), flash::Value(0.0)}, a2[2] = {flash::Value(kBackdropAlpha), flash::Value(0.0)},
                  r2[2] = {flash::Value(0.0), flash::Value(255.0)};
@@ -142,6 +146,7 @@ bool Make(flash::Movie const& m, int role) {
     flash::Value fieldValue;
     if (m.Get(field.c_str(), &fieldValue)) m.Invoke("_root.SetShadowed", nullptr, &fieldValue, 1);
     moviedraw::NoHit(m, clip);
+    Backdrop(m, clip + ".bg");
     return true;
 }
 
@@ -159,7 +164,9 @@ void Write(flash::Movie const& m, int role, std::string const& text, uint32_t rg
 void Fit(flash::Movie const& m, int role, std::string const& widest, uint32_t rgb) {
     Write(m, role, widest, rgb, 100);
     double const w = std::max(kBackdropMinW, m.Number((ClipPath(role) + ".t.textWidth").c_str()) + kBackdropPad);
-    Backdrop(m, ClipPath(role) + ".bg", role == 1 ? kBackdropInner - w : -kBackdropInner, w);
+    std::string const bg = ClipPath(role) + ".bg";
+    m.Set((bg + "._x").c_str(), flash::Value(role == 1 ? kBackdropInner - w : -kBackdropInner));
+    m.Set((bg + "._xscale").c_str(), flash::Value(w / kBackdropDrawn * 100));
 }
 
 void Wants(Want (&w)[3]) {
@@ -179,8 +186,8 @@ void Wants(Want (&w)[3]) {
 
 void Say(Want const& want, std::string* base, std::string* text, int* alpha) {
     proto::PartnerActivity const a = want.activity;
-    std::string const word = !g_testWord.empty() ? g_testWord : a == proto::PartnerActivity::Hacking ? text::U(text::Id::StatusHacking)
-                             : a == proto::PartnerActivity::Looting                ? text::U(text::Id::StatusLooting)
+    std::string const word = !g_testWord.empty() ? g_testWord : a == proto::PartnerActivity::Hacking ? text::U(text::GameId::StatusHacking)
+                             : a == proto::PartnerActivity::Looting                ? text::U(text::GameId::StatusLooting)
                                                                                    : std::string();
     if (!word.empty()) {
         *base = word, *alpha = 100;
@@ -203,10 +210,11 @@ void Apply(flash::Movie const& m, int role, Want const& want) {
     Line& l = g_state.lines[role];
     if (want.who < 0) {
         l.failed = false;
-        if (!l.made) return;
-        Remove(m, role);
+        if (!l.made || l.who < 0) return;
+        m.Set((ClipPath(role) + "._visible").c_str(), flash::Value(false));
         l = {};
-        if (g_lines++ < 40) Log("partner status: our line under the %s slot removed", SideText(role));
+        l.made = true;
+        if (g_lines++ < 40) Log("partner status: our line under the %s slot hidden", SideText(role));
         return;
     }
     if (!l.made) {
@@ -219,6 +227,7 @@ void Apply(flash::Movie const& m, int role, Want const& want) {
         l.made = true;
         if (g_lines++ < 40) Log("partner status: our line made under the %s slot (%s)", SideText(role), WhoText(want.who));
     }
+    if (l.who < 0) m.Set((ClipPath(role) + "._visible").c_str(), flash::Value(true));
     std::string base, text;
     int alpha = 100;
     Say(want, &base, &text, &alpha);
@@ -242,7 +251,18 @@ void FrameStart() {
     }
     Want want[3];
     Wants(want);
-    if (want[1].who < 0 && want[2].who < 0 && !g_state.lines[1].made && !g_state.lines[2].made) {
+    if (g_churnUntil) {
+        ULONGLONG const now = GetTickCount64();
+        bool const off = (now / g_churnMs) % 2 != 0;
+        if (off != g_churnOff) g_churnOff = off, ++g_churned;
+        g_testWord = g_churned % 4 < 2 ? "Churn" : "Churning along";
+        if (off) want[1].who = want[2].who = -1;
+        if (now >= g_churnUntil) {
+            Log("partner status: churn ended (its time is up): %u turns", g_churned);
+            g_churnUntil = 0, g_testWord.clear();
+        }
+    }
+    if (want[1].who < 0 && want[2].who < 0 && g_state.lines[1].who < 0 && g_state.lines[2].who < 0) {
         g_state.lines[1].failed = g_state.lines[2].failed = false;
         return;
     }
@@ -277,13 +297,20 @@ void Uninstall() {
 }
 
 void Command(std::string const& arg) {
+    unsigned churnFor = 0, churnMs = 50;
+    if (sscanf(arg.c_str(), "churn %u %u", &churnFor, &churnMs) >= 1) {
+        g_churnUntil = churnFor ? GetTickCount64() + churnFor * 1000ull : 0, g_churnMs = churnMs ? churnMs : 1, g_churned = 0;
+        if (!churnFor) g_testWord.clear();
+        Log("partner status: churn for %u s, a turn each %u ms", churnFor, g_churnMs);
+        return;
+    }
     if (arg.rfind("test word ", 0) == 0) {
         g_testWord = arg.substr(10);
         if (g_testWord == "off") g_testWord.clear();
         Log("partner status: test word %s", g_testWord.empty() ? "off" : g_testWord.c_str());
         return;
     }
-    if (!arg.empty() && arg != "status") return Log("partner status: usage: partnerstatus [status] | partnerstatus test word <text>|off");
+    if (!arg.empty() && arg != "status") return Log("partner status: usage: partnerstatus [status] | partnerstatus test word <text>|off | partnerstatus churn <s> [ms]");
     flash::Movie const m = menu_lock::HudMovie();
     UBioSFPanel* panel = flash::FindPanel("HUD");
     bool const ours = m && m.Raw() == g_state.movie && m.Number(kToken, -1) == g_token;
@@ -292,16 +319,17 @@ void Command(std::string const& arg) {
     bool any = false;
     for (int role = 1; role <= 2; ++role) {
         Line const& l = g_state.lines[role];
-        if (want[role].who < 0 && !l.made) continue;
+        bool const up = l.made && l.who >= 0;
+        if (want[role].who < 0 && !up) continue;
         any = true;
         std::string const slot = kSlots[role];
-        std::string const shown = ours && l.made ? m.Text((ClipPath(role) + ".t.text").c_str()) : std::string();
-        int const who = l.made ? l.who : want[role].who;
+        std::string const shown = ours && up ? m.Text((ClipPath(role) + ".t.text").c_str()) : std::string();
+        int const who = up ? l.who : want[role].who;
         Log("partnerstatus: status role %d slot %s text \"%s\" busy %d movie %d made %d visible %d teambg %d panel %d who %s rgb %06X", role,
-            l.made ? slot.c_str() : "-", shown.c_str(), l.alpha == 100 && l.made ? 1 : 0, ours ? 1 : 0,
-            ours && l.made && m.Defined(ClipPath(role).c_str()) ? 1 : 0, m && l.made ? (m.Bool((slot + "._visible").c_str()) ? 1 : 0) : -1,
+            up ? slot.c_str() : "-", shown.c_str(), l.alpha == 100 && up ? 1 : 0, ours ? 1 : 0,
+            ours && up && m.Defined(ClipPath(role).c_str()) ? 1 : 0, m && up ? (m.Bool((slot + "._visible").c_str()) ? 1 : 0) : -1,
             m ? (m.Bool("_root.TeamBG._visible") ? 1 : 0) : -1, panel ? (panel->IsVisible ? 1 : 0) : -1,
-            who == 0 ? "host" : who == 1 ? "slot1" : who == 2 ? "slot2" : "-", l.made ? l.rgb : want[role].rgb);
+            who == 0 ? "host" : who == 1 ? "slot1" : who == 2 ? "slot2" : "-", up ? l.rgb : want[role].rgb);
     }
     if (!any)
         Log("partnerstatus: status role %d slot %s text \"%s\" busy %d movie %d made %d visible %d teambg %d panel %d who %s rgb %06X", 0, "-", "", 0, ours ? 1 : 0, 0, -1,

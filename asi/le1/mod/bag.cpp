@@ -9,7 +9,7 @@
 #include <cstring>
 
 #include "common/engine.hpp"
-#include "common/log.hpp"
+#include "core/base/log.hpp"
 
 using namespace mecoop;
 

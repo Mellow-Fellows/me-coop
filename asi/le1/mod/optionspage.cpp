@@ -6,10 +6,10 @@
 #include <string>
 
 #include "LESDK/Headers.hpp"
-#include "common/log.hpp"
-#include "flash.hpp"
+#include "core/base/log.hpp"
+#include "core/session/names.hpp"
+#include "core/ui/biosf.hpp"
 #include "net.hpp"
-#include "names.hpp"
 #include "text.hpp"
 
 using namespace mecoop;
@@ -47,7 +47,7 @@ UBioSFHandler_PCOptions* Handler(UBioSFPanel* panel) {
 }
 
 std::string HelpText() {
-    return text::U(text::Id::OptionSetByHost, {names::Plain(names::Host())});
+    return text::U(text::GameId::OptionSetByHost, {names::Plain(names::Host())});
 }
 
 void PageToProfile(flash::Movie const& movie, UBioSFHandler_PCOptions* h, char const* whose) {

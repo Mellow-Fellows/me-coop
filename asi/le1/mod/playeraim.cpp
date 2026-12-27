@@ -7,12 +7,12 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "common/reflect.hpp"
+#include "core/base/log.hpp"
+#include "core/base/objref.hpp"
+#include "core/base/reflect.hpp"
 #include "companion_input.hpp"
-#include "counters.hpp"
-#include "kismet.hpp"
+#include "core/base/counters.hpp"
+#include "core/lockstep/kismet.hpp"
 
 using namespace mecoop;
 

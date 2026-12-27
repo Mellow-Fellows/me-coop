@@ -11,16 +11,16 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/loader_guard.hpp"
-#include "counters.hpp"
-#include "common/log.hpp"
+#include "core/base/loader_guard.hpp"
+#include "core/session/names.hpp"
+#include "core/base/counters.hpp"
+#include "core/base/log.hpp"
 #include "common/module_api.hpp"
-#include "common/reflect.hpp"
-#include "lockstep.hpp"
-#include "names.hpp"
+#include "core/base/reflect.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "notice.hpp"
 #include "net.hpp"
-#include "recorder.hpp"
+#include "core/lockstep/recorder.hpp"
 
 using namespace mecoop;
 

@@ -7,9 +7,6 @@ namespace menu {
 
 void FrameStart();
 
-void Command(std::string const& arg);
-void CodeCommand(std::string const& arg);
-
 bool InviteOpen();
 bool InviteUp();
 

@@ -11,16 +11,17 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "common/reflect.hpp"
-#include "counters.hpp"
-#include "flash.hpp"
-#include "kismet.hpp"
-#include "lockstep.hpp"
+#include "core/base/log.hpp"
+#include "core/base/objref.hpp"
+#include "core/base/reflect.hpp"
+#include "core/base/counters.hpp"
+#include "core/ui/biosf.hpp"
+#include "core/lockstep/kismet.hpp"
+#include "kismet_reach.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "net.hpp"
 #include "notice.hpp"
-#include "recorder.hpp"
+#include "recorder_items.hpp"
 
 using namespace mecoop;
 using kismet::PathOf;

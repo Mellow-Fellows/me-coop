@@ -40,7 +40,7 @@ endif()
 if(MECOOP_CCACHE_MAXSIZE)
   set(_cc_max "${MECOOP_CCACHE_MAXSIZE}")
 else()
-  set(_cc_max "5G")
+  set(_cc_max "20G")
 endif()
 
 get_property(_cc_options DIRECTORY PROPERTY COMPILE_OPTIONS)

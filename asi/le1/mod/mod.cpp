@@ -14,32 +14,42 @@
 #include "agree.hpp"
 #include "areamap.hpp"
 #include "focus.hpp"
-#include "wheellook.hpp"
-#include "boxlook.hpp"
-#include "common/makename.hpp"
+#include "core/session/inbox.hpp"
+#include "core/ui/wheellook.hpp"
+#include "core/ui/boxlook.hpp"
+#include "core/base/makename.hpp"
+#include "core/ui/gfx.hpp"
+#include "core/ui/lobby.hpp"
+#include "core/lockstep/engine_check.hpp"
+#include "core/ui/padicon.hpp"
+#include "core/ui/pointers.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
+#include "core/base/log.hpp"
+#include "core/session/names.hpp"
+#include "core/ui/text.hpp"
 #include "common/module_api.hpp"
-#include "common/reflect.hpp"
+#include "core/base/reflect.hpp"
 #include "companion_input.hpp"
 #include "blockbox.hpp"
-#include "collect.hpp"
+#include "core/lockstep/collect.hpp"
 #include "conversation.hpp"
 #include "crash.hpp"
-#include "matinee.hpp"
+#include "core/lockstep/matinee.hpp"
 #include "placeable.hpp"
 #include "doorfollow.hpp"
+#include "ownsteps.hpp"
 #include "pointing.hpp"
 #include "travel.hpp"
 #include "galaxy.hpp"
 #include "journal.hpp"
 #include "codex.hpp"
-#include "counters.hpp"
+#include "core/base/counters.hpp"
 #include "mako.hpp"
 #include "physobj.hpp"
 #include "uilock.hpp"
 #include "movie.hpp"
-#include "kismet.hpp"
+#include "core/lockstep/kismet.hpp"
+#include "kismet_reach.hpp"
 #include "kismetbox.hpp"
 #include "profileread.hpp"
 #include "tutorial.hpp"
@@ -49,7 +59,6 @@
 #include "partyselect.hpp"
 #include "loadscreen.hpp"
 #include "hotbar.hpp"
-#include "names.hpp"
 #include "shots.hpp"
 #include "casts.hpp"
 #include "statuses.hpp"
@@ -57,6 +66,9 @@
 #include "cover.hpp"
 #include "playeraim.hpp"
 #include "medigel.hpp"
+#include "heldleave.hpp"
+#include "menukey.hpp"
+#include "savescan.hpp"
 #include "menusound.hpp"
 #include "soundprobe.hpp"
 #include "probes.hpp"
@@ -77,19 +89,19 @@
 #include "hackwatch.hpp"
 #include "hud_slots.hpp"
 #include "partnerstatus.hpp"
-#include "levelstate.hpp"
-#include "lockstep.hpp"
+#include "core/lockstep/levelstate.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "menu.hpp"
 #include "mirror.hpp"
 #include "net.hpp"
+#include "core/lockstep/stephooks.hpp"
 #include "notice.hpp"
-#include "text.hpp"
 #include "optionspage.hpp"
 #include "gameoverlay.hpp"
 #include "overlay.hpp"
-#include "recorder.hpp"
-#include "version.hpp"
-#include "wrap.hpp"
+#include "recorder_items.hpp"
+#include "core/session/version.hpp"
+#include "core/base/wrap.hpp"
 
 using namespace mecoop;
 
@@ -338,7 +350,7 @@ void CmdNet(std::string const& arg) {
     else if (verb == "resync") net::Resync();
     else if (verb == "players" && sscanf(arg.c_str(), "%*s %d", &a) == 1) net::SetPlayersAdmitted(a);
     else if (verb == "lag" && sscanf(arg.c_str(), "%*s %d %d", &a, &b) == 2) net::SetConditions(a, b);
-    else if (verb == "delay") net::SetReceiveConditions(arg.substr(arg.find("delay") + 5));
+    else if (verb == "delay") inbox::DelayCommand(arg.substr(arg.find("delay") + 5));
     else if (verb == "test" && arg.find("keepais") != std::string::npos) net::SetTestKeepAis(arg.find("release") == std::string::npos, arg.find("release") != std::string::npos);
     else if (verb == "test" && arg.find("useoff") != std::string::npos) net::SetTestUseOff(true);
     else if (verb == "test" && arg.find("possessfail") != std::string::npos) net::SetTestPossessFail(true);
@@ -356,6 +368,10 @@ void CmdNet(std::string const& arg) {
         net::SetTestModVersion(address);
     else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %63s", tag, address) == 2 && std::string(tag) == "protocol")
         net::SetTestProtocol(std::string(address) == "off" ? 0u : static_cast<unsigned>(strtoul(address, nullptr, 10)));
+    else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %63s", tag, address) == 2 && std::string(tag) == "game")
+        net::SetTestGame(std::string(address) == "off" ? 0u : static_cast<unsigned>(strtoul(address, nullptr, 10)));
+    else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %63s", tag, address) == 2 && std::string(tag) == "gameprotocol")
+        net::SetTestGameProtocol(std::string(address) == "off" ? 0u : static_cast<unsigned>(strtoul(address, nullptr, 10)));
     else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "red" && a >= 0)
         net::SetTestRed(static_cast<unsigned>(a));
     else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "nobase" && a >= 0)
@@ -392,7 +408,7 @@ void CmdNet(std::string const& arg) {
         net::SetTestHostWait(static_cast<unsigned>(a));
     else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s", tag) == 1 && std::string(tag) == "vanish") net::TestVanish();
     else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s", tag) == 1 && std::string(tag) == "format") net::TestFormat();
-    else if (verb == "test" && arg.find("off") != std::string::npos) net::SetTestHostWait(0), net::SetTestUseOff(false), net::SetTestPossessFail(false), net::SetTestNoEquipReplay(false), net::SetTestCut(false), net::SetTestBleedOutStays(false), net::SetTestSaveCharacterUnblocked(false), net::SetTestKeepAis(false), net::SetTestRed(0), net::SetTestNoBase(0), net::SetTestNoClear(0), net::SetTestPauseSkip(0), rec::SetTestStartRefuse(0), net::SetTestLoadFail(false), net::SetTestNoTravel(false), net::SetTestNoPawn(false), net::SetTestStartDelay(0), net::SetTestModVersion("off"), mirror::SetTestNoCareer(false), rec::SetTestLoadCollection(false);
+    else if (verb == "test" && arg.find("off") != std::string::npos) net::SetTestHostWait(0), net::SetTestUseOff(false), net::SetTestPossessFail(false), net::SetTestNoEquipReplay(false), net::SetTestCut(false), net::SetTestBleedOutStays(false), net::SetTestSaveCharacterUnblocked(false), net::SetTestKeepAis(false), net::SetTestRed(0), net::SetTestNoBase(0), net::SetTestNoClear(0), net::SetTestPauseSkip(0), rec::SetTestStartRefuse(0), net::SetTestLoadFail(false), net::SetTestNoTravel(false), net::SetTestNoPawn(false), net::SetTestStartDelay(0), net::SetTestModVersion("off"), net::SetTestGame(0), net::SetTestGameProtocol(0), mirror::SetTestNoCareer(false), rec::SetTestLoadCollection(false);
     else if (verb == "hold" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) >= 1 && std::string(tag) == "off")
         net::SetSceneHold(0), net::SetOrderedHold(0);
     else if (verb == "hold" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "scene" && a > 0)
@@ -636,13 +652,13 @@ bool RunCommand(std::string const& line) {
     else if (verb == "overlay") overlay::Command(arg);
     else if (verb == "notice") notice::Command(arg);
     else if (verb == "text") text::Command(arg);
-    else if (verb == "menu") menu::Command(arg);
-    else if (verb == "code") menu::CodeCommand(arg);
+    else if (verb == "menu") lobby::StatusCommand(arg);
+    else if (verb == "code") lobby::CodeCommand(arg);
     else if (verb == "ui") notice::UiCommand(arg);
     else if (verb == "camera" && arg == "reset") { if (!conversation::RepairCamera(true)) Log("camera: already in the game mode's camera"); }
     else if (verb == "focuspause") gameoverlay::FocusPause(arg);
     else if (verb == "gameoverlay") gameoverlay::Command(arg);
-    else if (verb == "kismet") kismet::Command(arg);
+    else if (verb == "kismet") kismet::ReachCommand(arg) ? void() : kismet::Command(arg);
     else if (verb == "plot" && arg.rfind("audit", 0) == 0) net::PlotAudit(arg.size() > 6 ? arg.substr(6) : "stats");
     else if (verb == "plot" && arg.rfind("get ", 0) == 0) net::PlotGet(arg.substr(4));
     else if (verb == "sync" && arg == "items") CmdSyncItems();
@@ -708,6 +724,7 @@ std::string InstallHooks() {
     need(conversation::Install(), "conversations");
     need(placeable::Install(), "placeables");
     need(doorfollow::Install(), "the doors that open for Shepard alone");
+    need(ownsteps::Install(), "a mine field and a timed task for every player");
     need(hud_slots::Install(), "the HUD's roles and pages");
     need(hotbar::Install(), "the power bar's drop");
     need(progression::Install(), "player 2's own talent, resource, item and gear writers off");
@@ -724,6 +741,8 @@ std::string InstallHooks() {
     need(animbranch::InstallStormChoice(), "a sprint's pose (the posture switches' Storm choice)");
     need(movie::Install(), "the movie skip");
     need(companion_input::Install(), "player 2's input");
+    need(menukey::Install(), "the menu key while another player holds us (BioPlayerInput.InputKey)");
+    need(savescan::Install(), "the save list's scan over a finished character (the memory reader's Serialize)");
     need(casts::Install(), "the powers' slots (an active power's end, cancel and release, a power's impact picture)");
     need(medigel::Install(), "player 2's medi-gel (the orders' apply)");
     probes::Install();
@@ -818,6 +837,7 @@ MECOOP_MODULE_EXPORT void MECoopModuleClientTick(float, bool after) {
     playeraim::FrameStart();
     crouchcam::FrameStart();
     mako::FrameStart();
+    ownsteps::FrameStart();
     doorfollow::FrameStart();
     physobj::FrameStart();
     aicosmetics::FrameStart();
@@ -841,6 +861,8 @@ MECOOP_MODULE_EXPORT void MECoopModuleClientTick(float, bool after) {
     minigame::FrameStart();
     movie::FrameStart();
     menu::FrameStart();
+    heldleave::FrameStart();
+    notice::PlayOwedSounds();
     notice::FrameStart();
     mirror::FrameStart();
     loadscreen::FrameStart();
@@ -855,6 +877,7 @@ MECOOP_MODULE_EXPORT void MECoopModuleClientTick(float, bool after) {
 MECOOP_MODULE_EXPORT void MECoopModuleFrameEnd(float) {
     FrameTimesEnd();
     rec::FrameEnd();
+    matinee::FrameEnd();
     net::OnFrameEnd();
     screens::FrameEnd();
 }
@@ -1018,8 +1041,20 @@ MECOOP_MODULE_EXPORT bool MECoopModuleLoad(ISharedProxyInterface* spi) {
     Log("MECoopMod %s build %s loaded, pid=%lu, %04u-%02u-%02u (this log's times are this PC's local clock)", mecoop::kModVersion, mecoop::BuildIdText(),
         GetCurrentProcessId(),
         local.wYear, local.wMonth, local.wDay);
+    if (!text::Ready() || !names::Ready()) {
+        LogClose();
+        return false;
+    }
     if (!ResolveEngine(spi)) {
         Log("engine resolve failed");
+        LogClose();
+        return false;
+    }
+    if (!engine::SyncTableHolds()) {
+        LogClose();
+        return false;
+    }
+    if (!flash::GfxSet() || !pointers::Ready() || !padicon::Ready() || !notice::Ready() || !lobby::Ready()) {
         LogClose();
         return false;
     }
@@ -1058,7 +1093,7 @@ MECOOP_MODULE_EXPORT UObject* MECoopModulePlayerVariable(UObject* variable, UObj
 
 MECOOP_MODULE_EXPORT bool MECoopModuleSequenceUpdate(UObject* sequence, float deltaSeconds, uint32_t depth, MECoopSequenceUpdateFn* original,
                                                      uint32_t* done) {
-    net::AdmitSequence(sequence);
+    steps::Admit(sequence);
     if (lockstep::Drives(sequence, depth)) return lockstep::OnWorldKismet(sequence, deltaSeconds, original, done), true;
     rec::SequenceUpdate scope(sequence, deltaSeconds, depth);
     if (!net::OnSequenceUpdate(sequence, deltaSeconds, depth, original, done)) *done = original(sequence, deltaSeconds);
@@ -1110,6 +1145,9 @@ MECOOP_MODULE_EXPORT void MECoopModuleUnload() {
     playeraim::Uninstall();
     grenades::Uninstall();
     shots::Uninstall();
+    heldleave::Uninstall();
+    savescan::Uninstall();
+    menukey::Uninstall();
     casts::Uninstall();
     net::Stop();
     loot::Uninstall();

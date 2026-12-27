@@ -9,7 +9,7 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
+#include "core/base/log.hpp"
 
 using namespace mecoop;
 

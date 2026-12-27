@@ -9,10 +9,10 @@
 #include <utility>
 
 #include "common/engine.hpp"
-#include "common/loader_guard.hpp"
-#include "common/log.hpp"
-#include "flash.hpp"
-#include "lockstep.hpp"
+#include "core/base/loader_guard.hpp"
+#include "core/base/log.hpp"
+#include "core/ui/biosf.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "net.hpp"
 #include "screens.hpp"
 

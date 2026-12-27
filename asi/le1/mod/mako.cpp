@@ -14,23 +14,24 @@
 #include <vector>
 
 #include "common/engine.hpp"
-#include "common/loader_guard.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
+#include "core/base/loader_guard.hpp"
+#include "core/base/log.hpp"
+#include "core/session/names.hpp"
+#include "core/base/objref.hpp"
 #include "common/protocol.hpp"
-#include "common/reflect.hpp"
-#include "counters.hpp"
-#include "flash.hpp"
+#include "core/base/reflect.hpp"
+#include "core/base/counters.hpp"
+#include "core/ui/biosf.hpp"
 #include "menusound.hpp"
-#include "names.hpp"
 #include "text.hpp"
 #include "net.hpp"
 #include "shots.hpp"
+#include "core/lockstep/stephooks.hpp"
 #include "notice.hpp"
-#include "recorder.hpp"
-#include "common/record.hpp"
-#include "moviedraw.hpp"
-#include "padicon.hpp"
+#include "recorder_items.hpp"
+#include "core/lockstep/record.hpp"
+#include "core/ui/moviedraw.hpp"
+#include "core/ui/padicon.hpp"
 
 using namespace mecoop;
 
@@ -197,6 +198,20 @@ uint32_t HostCall(uint32_t kind, uint32_t result, uint32_t force, APawn* car, ui
     return result;
 }
 
+constexpr uintptr_t kSprintUpdateRva = 0xc7a460;
+using SprintUpdateFn = void (*)(ABioPlayerController* pc, float deltaTime);
+unsigned g_sprintLines = 0;
+
+void EndSprintForSeat(UObject* controller) {
+    if (!controller->IsA(ABioPlayerController::StaticClass())) return;
+    auto* const pc = static_cast<ABioPlayerController*>(controller);
+    pc->bWantsToStorm = 0;
+    if (!pc->bStorming) return;
+    reinterpret_cast<SprintUpdateFn>(Base() + kSprintUpdateRva)(pc, 0.0f);
+    counters::Add("mako: our sprint ended for the seat:", pc->bStorming ? "still on" : "off");
+    if (g_sprintLines++ < 20) Log("mako: our sprint ended for the seat%s", pc->bStorming ? ": WARNING still on, no reticle in the car" : "");
+}
+
 uint32_t EnterHook(UObject* controller, UObject* vehicle) {
     loaderguard::Frame frame;
     uintptr_t const rva = reinterpret_cast<uintptr_t>(_ReturnAddress()) - Base();
@@ -217,6 +232,7 @@ uint32_t EnterHook(UObject* controller, UObject* vehicle) {
                 static_cast<unsigned long long>(rva), PathOf(car).c_str());
             net::Diverged("a seat change of our own (enter), not the host's");
         }
+        EndSprintForSeat(controller);
         net::HandOverForSeat();
         ++g_slotDepth;
         result = g_enter(controller, vehicle);
@@ -243,6 +259,7 @@ uint32_t EnterHook(UObject* controller, UObject* vehicle) {
         return result;
     }
     bool const partner = g_useRun.running && g_useRun.action == mecoop::proto::CarAction::Enter;
+    EndSprintForSeat(controller);
     ++g_slotDepth;
     result = g_enter(controller, vehicle);
     --g_slotDepth;
@@ -448,14 +465,14 @@ int RiderSlot() {
 }
 
 std::wstring DrivingHeading() {
-    return text::W(text::Id::DrivingHeading, {SeatName(DriverSlot())});
+    return text::W(text::GameId::DrivingHeading, {SeatName(DriverSlot())});
 }
 std::wstring GunsHeading() {
-    return text::W(text::Id::PlayerHasTheGuns, {SeatName(GunnerSlot())});
+    return text::W(text::GameId::PlayerHasTheGuns, {SeatName(GunnerSlot())});
 }
 std::wstring OurLine() {
     Role const role = OurRole();
-    return text::W(role == Role::Driver ? text::Id::YoureDriving : role == Role::Gunner ? text::Id::OnTheGuns : text::Id::RidingAlong);
+    return text::W(role == Role::Driver ? text::GameId::YoureDriving : role == Role::Gunner ? text::GameId::OnTheGuns : text::GameId::RidingAlong);
 }
 
 void RecordSeats();
@@ -466,7 +483,7 @@ void SetSeats(APawn* car, int driver, int gunner, bool handover, int from, char 
     g_seatsDue.push_back({mecoop::record::CarSeatsValue(driver, gunner, handover, from), id});
     counters::Add("mako: seats: the host's change:", why);
     if (g_lines++ < 200) Log("mako: seats: %s: driver slot %d, gunner slot %d (the car id %u)", why, driver, gunner, id);
-    if (handover && gunner == 0) notice::Info(text::W(text::Id::HandedYouTheGuns, {SeatName(from)}), text::W(text::Id::OnTheGuns), notice::kShortMs, {}, "mako", true);
+    if (handover && gunner == 0) notice::Info(text::W(text::GameId::HandedYouTheGuns, {SeatName(from)}), text::W(text::GameId::OnTheGuns), notice::kShortMs, {}, "mako", true);
     RecordSeats();
 }
 
@@ -569,7 +586,7 @@ bool MakeGunsHint(flash::Movie const& m, std::wstring const& name, bool pad) {
         moviedraw::TextIn(m, hint, "k", 2, html, &kw, &kh);
     }
     snprintf(html, sizeof html, "<font face='$AeroLight' size='%.0f' color='#CFE8F2'>", kHintFont);
-    moviedraw::TextIn(m, hint, "t", 3, std::string(html) + moviedraw::Html(text::W(text::Id::HandGunsTo, {names::Strip(name)})) + "</font>", &w, &h);
+    moviedraw::TextIn(m, hint, "t", 3, std::string(html) + moviedraw::Html(text::W(text::GameId::HandGunsTo, {names::Strip(name)})) + "</font>", &w, &h);
     if (!pad) moviedraw::Rect(m, hint, 0, 0, kHintKey, kHintKey, 1, 0x6FB8DC, 100, 0x143C55, 85);
     m.Set((hint + ".k._x").c_str(), flash::Value((kHintKey - kw) / 2 - 2)), m.Set((hint + ".k._y").c_str(), flash::Value((kHintKey - kh) / 2 - 2));
     m.Set((hint + ".t._x").c_str(), flash::Value(kHintKey + kHintKeyGap - 2)), m.Set((hint + ".t._y").c_str(), flash::Value((kHintKey - h) / 2 - 2));
@@ -1302,7 +1319,7 @@ void RunPartnerEnter(APlayerController* pc, uint32_t id, Refuse const& refuse) {
         if (!g_handlerEntry.ops.empty()) return refuse(R::Busy, "an entry through the car's Kismet handler is in flight");
         if (ops.empty()) return refuse(R::PlayerOnly, "the car's Kismet handler reaches no EnterVehicle by its own output (not built: none in LE1)");
         for (ObjRef<UObject> const& o : ops)
-            if (!net::OpHooksCover(static_cast<USequenceObject*>(o.Get())))
+            if (!steps::Cover(static_cast<USequenceObject*>(o.Get())))
                 return refuse(R::PlayerOnly, "the EnterVehicle op's start isn't hooked (net's steps' starts)");
         AActor_execTriggerEventClass_Parms fire;
         fire.InEventClass = UBioSeqEvt_VehicleEnter::StaticClass();
@@ -1740,8 +1757,9 @@ void WatcherApply(APawn* car) {
     counters::Add("mako: watcher: a host body applied to our car");
 }
 
-void DriverCrosshair(Role role) {
-    bool const hide = role == Role::Driver;
+void HideIdleCrosshair(Role role) {
+    bool const spectating = role == Role::None && net::Spectating();
+    bool const hide = role == Role::Driver || spectating;
     if (!hide && !g_crosshairHidden) return;
     flash::Movie const movie = flash::Movie::Of(flash::FindPanel("Reticule"));
     if (!movie) return;
@@ -1752,10 +1770,45 @@ void DriverCrosshair(Role role) {
     }
     movie.Set("_root._visible", flash::Value(!hide));
     g_crosshairHidden = hide;
-    counters::Add("mako: crosshair:", hide ? "the driver's hidden" : "shown again");
+    counters::Add("mako: crosshair:", spectating ? "the spectator's hidden" : hide ? "the driver's hidden" : "shown again");
     if (g_crosshairLines++ < 20)
-        Log("mako: crosshair: %s (our role %s)", hide ? "the driver's reticle hidden: the gunner aims the turret" : "our reticle shown again",
+        Log("mako: crosshair: %s (our role %s)",
+            spectating ? "the spectator's reticle hidden: it aims nothing"
+            : hide     ? "the driver's reticle hidden: the gunner aims the turret"
+                       : "our reticle shown again",
             role == Role::Driver ? "the driver" : role == Role::Gunner ? "the gunner" : role == Role::Rider ? "the rider" : "none");
+}
+
+constexpr double kReticleLineMs = 1000;
+double g_reticleDueMs = 0;
+unsigned g_reticleLines = 0;
+
+void NoteGunnersReticle() {
+    if (!g_reticleDueMs || QpcMs() < g_reticleDueMs) return;
+    g_reticleDueMs = 0;
+    auto* pc = LocalPlayerController();
+    if (!pc || !pc->IsA(ABioPlayerController::StaticClass())) return;
+    auto* const bpc = static_cast<ABioPlayerController*>(pc);
+    USFXGameModeManager* const modes = bpc->GameModeManager;
+    auto const mode = [&](unsigned i) { return modes && i < modes->GameModes.Count() ? modes->GameModes.GetData()[i] : nullptr; };
+    USFXGameModeBase* const vehicle = mode(1);
+    USFXGameModeBase* const current = modes ? mode(modes->CurrentMode) : nullptr;
+    UBioSFPanel* const panel = flash::FindPanel("Reticule");
+    flash::Movie const movie = flash::Movie::Of(panel);
+    UBioSFHandler* const h = panel ? panel->m_DefaultHandler : nullptr;
+    auto* const reticle = h && h->IsA(UBioSFHandler_Reticule::StaticClass()) ? static_cast<UBioSFHandler_Reticule*>(h) : nullptr;
+    unsigned const shape = reticle ? reticle->m_Reticule.m_eMode : 0;
+    bool const visible = movie && movie.Bool("_root._visible");
+    bool const drawn = visible && (shape == 6 || shape == 7);
+    counters::Add("mako: the gunner's reticle at its start:", drawn ? "drawn" : "missing");
+    if (g_reticleLines++ >= 30) return;
+    Log("mako: gunner: our reticle a second after the seat: %s (movie %s, shape %s; vehicle controls %s, current controls %s, their reticle %s; "
+        "sprinting %s, sprint key wanted %s; the reticle's car %s, its input %s)",
+        drawn ? "drawn" : "MISSING", !movie ? "not found" : visible ? "visible" : "hidden",
+        !reticle ? "unknown" : shape == 0 ? "off" : shape == 6 ? "the car's" : shape == 7 ? "the car's zoom" : "on foot",
+        !vehicle ? "not found" : vehicle->bIsActive ? "active" : "not active", current ? current->Class->Name.GetName() : "none",
+        !current ? "unknown" : current->bShowReticles && current->bShowHUD ? "on" : "off", bpc->bStorming ? "yes" : "no", bpc->bWantsToStorm ? "yes" : "no",
+        reticle && reticle->m_oPlayerBehavior ? "set" : "empty", reticle && reticle->m_oPlayerInput ? "set" : "empty");
 }
 
 void FrameStart() {
@@ -1794,8 +1847,10 @@ void FrameStart() {
         if (g_gun.lines++ < 60)
             Log("mako: gunner: our role %s -> %s (our car %s)", names[static_cast<int>(g_gun.role0)], names[static_cast<int>(role)], PathOf(car).c_str());
         g_gun.role0 = role;
+        g_reticleDueMs = role == Role::Gunner ? QpcMs() + kReticleLineMs : 0;
     }
-    DriverCrosshair(role);
+    HideIdleCrosshair(role);
+    NoteGunnersReticle();
     GunsPrompt(role);
     if (role == Role::Driver && car) SendDrive(car);
     if ((role != Role::Gunner && role != Role::Rider) || !car) return;
@@ -1844,7 +1899,7 @@ void OnHostSeats(uint8_t value, uint32_t carId, uint32_t gap) {
     counters::Add("mako: seats: the host's change taken:", handover ? "a handover" : "a leave");
     if (g_lines++ < 200) Log("mako: seats: the host's at gap %u: driver slot %d, gunner slot %d%s", gap, driver, gunner, handover ? " (a handover)" : "");
     if (handover && gunner == net::OwnSlot())
-        notice::Info(text::W(text::Id::HandedYouTheGuns, {SeatName(from)}), text::W(text::Id::OnTheGuns), notice::kShortMs, {}, "mako", true);
+        notice::Info(text::W(text::GameId::HandedYouTheGuns, {SeatName(from)}), text::W(text::GameId::OnTheGuns), notice::kShortMs, {}, "mako", true);
 }
 
 std::wstring DriverName() {

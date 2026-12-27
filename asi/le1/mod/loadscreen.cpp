@@ -12,12 +12,12 @@
 #include <utility>
 
 #include "common/engine.hpp"
-#include "common/log.hpp"
+#include "core/base/log.hpp"
 #include "common/module_api.hpp"
-#include "flash.hpp"
-#include "moviedraw.hpp"
+#include "core/ui/gfx.hpp"
+#include "core/ui/moviedraw.hpp"
 #include "net.hpp"
-#include "ui/movies.hpp"
+#include "ui/mark.hpp"
 #include "text.hpp"
 
 using namespace mecoop;
@@ -131,7 +131,7 @@ void Draw(Movie const& movie) {
 
     double w1 = Text(movie, "title", 10, 0, 0, "<font face='$BioMass' size='40' color='#EEF8FB' letterspacing='6'>ME-COOP</font>");
     double w2 = Text(movie, "who", 11, 0, 0,
-                     "<font face='$Myriad' size='18' color='#A9D2E3'>" + moviedraw::Html(text::W(text::Id::LoadCredit)) + "</font>");
+                     "<font face='$Myriad' size='18' color='#A9D2E3'>" + moviedraw::Html(text::W(text::GameId::LoadCredit)) + "</font>");
     double w3 = Text(movie, "site", 12, 0, 0, "<font face='$Myriad' size='34' color='#FBEBCD'><b>mellow-fellows.eu</b></font>");
     double width = kLogo + kGap + std::max(w1, std::max(w2, w3));
     double x0 = 640 - width / 2, tx = x0 + kLogo + kGap;

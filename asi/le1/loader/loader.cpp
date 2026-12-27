@@ -18,9 +18,12 @@
 #include "LESDK/Headers.hpp"
 #include "SPI.h"
 #include "common/engine.hpp"
-#include "common/log.hpp"
+#include "core/base/log.hpp"
 #include "common/module_api.hpp"
-#include "log_writer.hpp"
+#include "core/loader/log_writer.hpp"
+#include "core/loader/main_thread.hpp"
+#include "core/loader/modules.hpp"
+#include "core/loader/story_hooks.hpp"
 
 SPI_PLUGINSIDE_SUPPORT(L"MECoopLoader", L"me-coop", L"0.1.0", SPI_GAME_LE1, SPI_VERSION_ANY);
 SPI_PLUGINSIDE_POSTLOAD;
@@ -30,40 +33,17 @@ using namespace mecoop;
 
 namespace {
 
-struct Module {
-    std::wstring name;
-    FILETIME writeTime{};
-    HMODULE handle = nullptr;
-    std::wstring loadedPath;
-    MECoopModuleUnloadFn* unload = nullptr;
-    MECoopModuleProcessEventFn* processEvent = nullptr;
-    MECoopModuleProcessInternalFn* processInternal = nullptr;
+struct Module : modules::ModuleFile {
+    story::Callbacks story;
     MECoopModuleScriptOverrideFn* scriptOverride = nullptr;
-    MECoopModuleProcessInternalEndFn* processInternalEnd = nullptr;
-    MECoopModuleActivateEventFn* activateEvent = nullptr;
-    MECoopModuleConversationFn* conversation = nullptr;
-    MECoopModuleConversationTargetFn* conversationTarget = nullptr;
-    MECoopModulePlayerVariableFn* playerVariable = nullptr;
-    MECoopModuleFindByTagFn* findByTag = nullptr;
-    MECoopModuleRandomVariableFn* randomVariable = nullptr;
-    MECoopModuleRandFn* rand = nullptr;
     MECoopModuleAimNodeFn* aimNode = nullptr;
-    MECoopModuleClientTickFn* clientTick = nullptr;
-    MECoopModuleFrameEndFn* frameEnd = nullptr;
     MECoopModuleLoadGameFn* loadGame = nullptr;
     MECoopModuleLoadingMovieFn* loadingMovie = nullptr;
     MECoopModuleMovieEventFn* movieEvent = nullptr;
     MECoopModuleClipEventFn* clipEvent = nullptr;
-    MECoopModuleSequenceUpdateFn* sequenceUpdate = nullptr;
-    MECoopModuleMapLoadFn* mapLoad = nullptr;
-    MECoopModuleLevelVisibilityFn* levelVisibility = nullptr;
-    MECoopModuleGarbageCollectFn* garbageCollect = nullptr;
-    MECoopModuleAllowCollectFn* allowCollect = nullptr;
     MECoopModuleInPlaceLoadFn* inPlaceLoad = nullptr;
     MECoopModuleResurrectFn* resurrect = nullptr;
     MECoopModuleAllowResurrectFn* allowResurrect = nullptr;
-    MECoopModuleConversationTestFn* conversationTest = nullptr;
-    MECoopModuleStartCheckFn* startCheck = nullptr;
     MECoopModulePortArmsLeaderFn* portArmsLeader = nullptr;
     MECoopModuleSquadLoopFn* squadLoop = nullptr;
     MECoopModuleProfileSaveFn* profileSave = nullptr;
@@ -71,39 +51,17 @@ struct Module {
     MECoopModuleLoadGameReturnFn* loadGameReturn = nullptr;
     MECoopModuleGrenadeTargetFn* grenadeTarget = nullptr;
     MECoopModulePropertyAddFn* propertyAdd = nullptr;
-    MECoopModuleAllowDestroyFn* allowDestroy = nullptr;
     MECoopModuleGameStoppedFn* gameStopped = nullptr;
     MECoopModuleGameExitFn* gameExit = nullptr;
-    bool seen = false;
-    bool loadFailed = false;
 };
 
 ISharedProxyInterface* g_spi = nullptr;
 ProcessEventFn* g_processEventOrig = nullptr;
 ProcessInternalFn* g_processInternalOrig = nullptr;
-std::wstring g_modulesDir;
-std::wstring g_loadedDir;
 std::vector<Module> g_modules;
 extern "C" IMAGE_DOS_HEADER __ImageBase;
-unsigned g_generation = 0;
 int g_depth = 0;
 
-using ActivateEventFn = void(UObject* self, UObject* originator, UObject* instigator, void* indices, unsigned long pushTop,
-                             unsigned long fromQueued);
-ActivateEventFn* g_activateEventOrig = nullptr;
-constexpr uintptr_t kActivateEventRva = 0x510f30;
-MECoopSequenceUpdateFn* g_sequenceUpdateOrig = nullptr;
-constexpr uintptr_t kSequenceUpdateRva = 0x547ac0;
-uint32_t g_sequenceDepth = 0;
-using StartConversationFn = unsigned(UObject* self, UObject* conversation, UObject* owner, UObject* target);
-StartConversationFn* g_startConversationOrig = nullptr;
-using EndConversationFn = void(UObject* self);
-EndConversationFn* g_endConversationOrig = nullptr;
-using PlayerVariableFn = UObject**(UObject* self, int index);
-PlayerVariableFn* g_playerVariableOrig = nullptr;
-using RandomVariableFn = void*(UObject* self);
-RandomVariableFn* g_randomIntOrig = nullptr;
-RandomVariableFn* g_randomFloatOrig = nullptr;
 using TickAnimFn = void(UObject* self, float deltaSeconds, float totalWeight);
 TickAnimFn* g_aimNodeTickOrig = nullptr;
 using ClientTickFn = void(UObject* self, float deltaSeconds);
@@ -130,31 +88,9 @@ ClipEventFn* g_clipEventOrig = nullptr;
 constexpr uintptr_t kClipEventRva = 0xe02e30, kClipEventSlotRvas[] = {0x144d330, 0x144fdc0, 0x1452948}, kClipEventNameCallRva = 0xe02f7d,
                     kEventNameRva = 0xdf9490;
 bool g_clipEventHooked = false;
-using GetTimeSecondsFn = float(UObject* world);
-GetTimeSecondsFn* g_getTimeSecondsOrig = nullptr;
-constexpr uintptr_t kGetTimeSecondsRva = 0x617b40;
-constexpr uintptr_t kKismetClockReturnRvas[] = {0x510f68, 0x516e74, 0x51adb2, 0x521798, 0x5217c1, 0x5477c7};
-uintptr_t g_kismetClockSites[std::size(kKismetClockReturnRvas)] = {};
-using AddToWorldFn = uintptr_t(uintptr_t world, uintptr_t level, uintptr_t offset, uintptr_t noTimeLimit, uintptr_t timeSpent);
-using RemoveFromWorldFn = uintptr_t(uintptr_t world, uintptr_t level, uintptr_t a3, uintptr_t a4);
-AddToWorldFn* g_addToWorldOrig = nullptr;
-RemoveFromWorldFn* g_removeFromWorldOrig = nullptr;
-constexpr uintptr_t kAddToWorldRva = 0x611a40, kRemoveFromWorldRva = 0x61c5b0;
-constexpr uintptr_t kAddToWorldCallRvas[] = {0x621c54, 0x621c7c}, kRemoveFromWorldCallRvas[] = {0x6217cf, 0x621f87};
-using CollectGarbageFn = uintptr_t(uintptr_t keepFlags, uintptr_t fullPurge, uintptr_t a3, uintptr_t a4);
-CollectGarbageFn* g_collectGarbageOrig = nullptr;
 using LoadPackageFn = uintptr_t(uintptr_t outer, wchar_t const* package, uintptr_t flags);
 LoadPackageFn* g_loadPackageOrig = nullptr;
 using ResurrectFn = uintptr_t(UObject* pawn, float percent, uint32_t instantaneous);
-using ConversationTestFn = uintptr_t(UObject* conversation, int32_t isEntry, int32_t index);
-ConversationTestFn* g_conversationTestOrig = nullptr;
-constexpr uintptr_t kConversationTestRva = 0xc7d830;
-constexpr uintptr_t kConversationTestCallRvas[] = {0xc86e23, 0xc7f3b0, 0xc7c8c2, 0xc7d24f};
-using ReleaseActiveFn = uintptr_t(UObject* behavior);
-ReleaseActiveFn* g_releaseActiveOrig = nullptr;
-constexpr uintptr_t kReleaseActiveRva = 0xbfbca0;
-constexpr uintptr_t kStartCheckCallRva = 0xc96bb7, kStartCheckReturnRva = 0xc96bbd;
-constexpr uintptr_t kReleaseActiveVtableRvas[] = {0x1251e50, 0x1252420, 0x1252b90};
 using PortArmsUpdateFn = void(UObject* pawn, float deltaSeconds);
 using SquadLeaderFn = UObject*(UObject* squad);
 PortArmsUpdateFn* g_portArmsUpdateOrig = nullptr;
@@ -183,384 +119,69 @@ constexpr uintptr_t kSquadConversationLoopCallRvas[] = {0xc7e980, 0xc7e1bc};
 constexpr uintptr_t kSquadConversationLoopEndReturnRva = 0xc7e985;
 constexpr uintptr_t kProfileSaveRva = 0xa08eb0;
 constexpr uintptr_t kProfileSaveCallRvas[] = {0xa8c9b8, 0xa8b004};
-constexpr uintptr_t kCollectGarbageRva = 0x172820, kCollectGarbagePeriodicCallRva = 0x414e13;
 constexpr uintptr_t kLoadPackageRva = 0x166650, kLoadPackageInPlaceCallRva = 0x621510, kLoadPackageInPlaceReturnRva = 0x621515;
-std::atomic<bool> g_kismetClockOn{false};
-float g_kismetClock = 0;
 bool g_nativeHooksTried = false;
 ULONGLONG g_nextScan = 0;
 
 std::atomic<bool> g_movieSkipBlock{false};
 std::atomic<uint32_t> g_movieSkipsBlocked{0}, g_movieSkipsPassed{0};
 
-void Unload(Module& m) {
-    if (!m.handle) return;
-    g_kismetClockOn.store(false, std::memory_order_relaxed);
+void BeforeUnload() {
+    story::BeforeUnload();
     g_movieSkipBlock.store(false, std::memory_order_relaxed);
-    if (m.unload) m.unload();
-    FreeLibrary(m.handle);
-    DeleteFileW(m.loadedPath.c_str());
-    Log("unloaded %s", ToUtf8(m.name).c_str());
-    m.handle = nullptr;
-    m.unload = nullptr;
-    m.processEvent = nullptr;
-    m.processInternal = nullptr;
+}
+
+void ResolveCallbacks(modules::ModuleFile& file, HMODULE h) {
+    Module& m = static_cast<Module&>(file);
+    m.story = story::Resolve(h);
+    m.scriptOverride = reinterpret_cast<MECoopModuleScriptOverrideFn*>(GetProcAddress(h, MECOOP_MODULE_SCRIPTOVERRIDE));
+    m.aimNode = reinterpret_cast<MECoopModuleAimNodeFn*>(GetProcAddress(h, MECOOP_MODULE_AIMNODE));
+    m.loadGame = reinterpret_cast<MECoopModuleLoadGameFn*>(GetProcAddress(h, MECOOP_MODULE_LOADGAME));
+    m.loadingMovie = reinterpret_cast<MECoopModuleLoadingMovieFn*>(GetProcAddress(h, MECOOP_MODULE_LOADINGMOVIE));
+    m.movieEvent = reinterpret_cast<MECoopModuleMovieEventFn*>(GetProcAddress(h, MECOOP_MODULE_MOVIEEVENT));
+    m.clipEvent = reinterpret_cast<MECoopModuleClipEventFn*>(GetProcAddress(h, MECOOP_MODULE_CLIPEVENT));
+    m.inPlaceLoad = reinterpret_cast<MECoopModuleInPlaceLoadFn*>(GetProcAddress(h, MECOOP_MODULE_INPLACELOAD));
+    m.resurrect = reinterpret_cast<MECoopModuleResurrectFn*>(GetProcAddress(h, MECOOP_MODULE_RESURRECT));
+    m.allowResurrect = reinterpret_cast<MECoopModuleAllowResurrectFn*>(GetProcAddress(h, MECOOP_MODULE_ALLOWRESURRECT));
+    m.portArmsLeader = reinterpret_cast<MECoopModulePortArmsLeaderFn*>(GetProcAddress(h, MECOOP_MODULE_PORTARMSLEADER));
+    m.squadLoop = reinterpret_cast<MECoopModuleSquadLoopFn*>(GetProcAddress(h, MECOOP_MODULE_SQUADLOOP));
+    m.profileSave = reinterpret_cast<MECoopModuleProfileSaveFn*>(GetProcAddress(h, MECOOP_MODULE_PROFILESAVE));
+    m.actorHidden = reinterpret_cast<MECoopModuleActorHiddenFn*>(GetProcAddress(h, MECOOP_MODULE_ACTORHIDDEN));
+    m.loadGameReturn = reinterpret_cast<MECoopModuleLoadGameReturnFn*>(GetProcAddress(h, MECOOP_MODULE_LOADGAMERETURN));
+    m.grenadeTarget = reinterpret_cast<MECoopModuleGrenadeTargetFn*>(GetProcAddress(h, MECOOP_MODULE_GRENADETARGET));
+    m.propertyAdd = reinterpret_cast<MECoopModulePropertyAddFn*>(GetProcAddress(h, MECOOP_MODULE_PROPERTYADD));
+    m.gameStopped = reinterpret_cast<MECoopModuleGameStoppedFn*>(GetProcAddress(h, MECOOP_MODULE_GAMESTOPPED));
+    m.gameExit = reinterpret_cast<MECoopModuleGameExitFn*>(GetProcAddress(h, MECOOP_MODULE_GAMEEXIT));
+}
+
+void ClearCallbacks(modules::ModuleFile& file) {
+    Module& m = static_cast<Module&>(file);
+    m.story = {};
     m.scriptOverride = nullptr;
-    m.processInternalEnd = nullptr;
-    m.activateEvent = nullptr;
-    m.conversation = nullptr;
-    m.conversationTarget = nullptr;
-    m.playerVariable = nullptr;
-    m.findByTag = nullptr;
-    m.randomVariable = nullptr;
-    m.rand = nullptr;
     m.aimNode = nullptr;
-    m.clientTick = nullptr;
-    m.frameEnd = nullptr;
     m.loadGame = nullptr;
     m.loadingMovie = nullptr;
     m.movieEvent = nullptr;
     m.clipEvent = nullptr;
-    m.sequenceUpdate = nullptr;
-    m.mapLoad = nullptr;
-    m.levelVisibility = nullptr;
-    m.garbageCollect = nullptr;
-    m.allowCollect = nullptr;
     m.inPlaceLoad = nullptr;
     m.resurrect = nullptr;
+    m.allowResurrect = nullptr;
+    m.portArmsLeader = nullptr;
     m.squadLoop = nullptr;
     m.profileSave = nullptr;
-    m.allowResurrect = nullptr;
-    m.conversationTest = nullptr;
-    m.startCheck = nullptr;
-    m.portArmsLeader = nullptr;
     m.actorHidden = nullptr;
     m.loadGameReturn = nullptr;
     m.grenadeTarget = nullptr;
     m.propertyAdd = nullptr;
-    m.allowDestroy = nullptr;
     m.gameStopped = nullptr;
     m.gameExit = nullptr;
 }
 
-void Load(Module& m) {
-    std::wstring src = g_modulesDir + m.name;
-    m.loadedPath = g_loadedDir + std::to_wstring(++g_generation) + L"_" + m.name;
-    if (!CopyFileW(src.c_str(), m.loadedPath.c_str(), FALSE)) {
-        Log("load %s: copy failed (%lu)", ToUtf8(m.name).c_str(), GetLastError());
-        return;
-    }
-    HMODULE h = LoadLibraryW(m.loadedPath.c_str());
-    if (!h) {
-        Log("load %s: LoadLibrary failed (%lu)", ToUtf8(m.name).c_str(), GetLastError());
-        DeleteFileW(m.loadedPath.c_str());
-        return;
-    }
-    auto* load = reinterpret_cast<MECoopModuleLoadFn*>(GetProcAddress(h, MECOOP_MODULE_LOAD));
-    auto* unload = reinterpret_cast<MECoopModuleUnloadFn*>(GetProcAddress(h, MECOOP_MODULE_UNLOAD));
-    auto* processEvent = reinterpret_cast<MECoopModuleProcessEventFn*>(GetProcAddress(h, MECOOP_MODULE_PROCESSEVENT));
-    auto* processInternal =
-        reinterpret_cast<MECoopModuleProcessInternalFn*>(GetProcAddress(h, MECOOP_MODULE_PROCESSINTERNAL));
-    auto* activateEvent = reinterpret_cast<MECoopModuleActivateEventFn*>(GetProcAddress(h, MECOOP_MODULE_ACTIVATEEVENT));
-    auto* scriptOverride = reinterpret_cast<MECoopModuleScriptOverrideFn*>(GetProcAddress(h, MECOOP_MODULE_SCRIPTOVERRIDE));
-    auto* processInternalEnd =
-        reinterpret_cast<MECoopModuleProcessInternalEndFn*>(GetProcAddress(h, MECOOP_MODULE_PROCESSINTERNALEND));
-    auto* conversation = reinterpret_cast<MECoopModuleConversationFn*>(GetProcAddress(h, MECOOP_MODULE_CONVERSATION));
-    auto* conversationTarget =
-        reinterpret_cast<MECoopModuleConversationTargetFn*>(GetProcAddress(h, MECOOP_MODULE_CONVERSATIONTARGET));
-    auto* playerVariable =
-        reinterpret_cast<MECoopModulePlayerVariableFn*>(GetProcAddress(h, MECOOP_MODULE_PLAYERVARIABLE));
-    auto* findByTag = reinterpret_cast<MECoopModuleFindByTagFn*>(GetProcAddress(h, MECOOP_MODULE_FINDBYTAG));
-    auto* randomVariable =
-        reinterpret_cast<MECoopModuleRandomVariableFn*>(GetProcAddress(h, MECOOP_MODULE_RANDOMVARIABLE));
-    auto* rand = reinterpret_cast<MECoopModuleRandFn*>(GetProcAddress(h, MECOOP_MODULE_RAND));
-    auto* aimNode = reinterpret_cast<MECoopModuleAimNodeFn*>(GetProcAddress(h, MECOOP_MODULE_AIMNODE));
-    auto* clientTick = reinterpret_cast<MECoopModuleClientTickFn*>(GetProcAddress(h, MECOOP_MODULE_CLIENTTICK));
-    auto* frameEnd = reinterpret_cast<MECoopModuleFrameEndFn*>(GetProcAddress(h, MECOOP_MODULE_FRAMEEND));
-    auto* loadGame = reinterpret_cast<MECoopModuleLoadGameFn*>(GetProcAddress(h, MECOOP_MODULE_LOADGAME));
-    auto* loadingMovie = reinterpret_cast<MECoopModuleLoadingMovieFn*>(GetProcAddress(h, MECOOP_MODULE_LOADINGMOVIE));
-    auto* movieEvent = reinterpret_cast<MECoopModuleMovieEventFn*>(GetProcAddress(h, MECOOP_MODULE_MOVIEEVENT));
-    auto* clipEvent = reinterpret_cast<MECoopModuleClipEventFn*>(GetProcAddress(h, MECOOP_MODULE_CLIPEVENT));
-    auto* sequenceUpdate = reinterpret_cast<MECoopModuleSequenceUpdateFn*>(GetProcAddress(h, MECOOP_MODULE_SEQUENCEUPDATE));
-    auto* mapLoad = reinterpret_cast<MECoopModuleMapLoadFn*>(GetProcAddress(h, MECOOP_MODULE_MAPLOAD));
-    auto* levelVisibility = reinterpret_cast<MECoopModuleLevelVisibilityFn*>(GetProcAddress(h, MECOOP_MODULE_LEVELVISIBILITY));
-    auto* garbageCollect = reinterpret_cast<MECoopModuleGarbageCollectFn*>(GetProcAddress(h, MECOOP_MODULE_GARBAGECOLLECT));
-    auto* allowCollect = reinterpret_cast<MECoopModuleAllowCollectFn*>(GetProcAddress(h, MECOOP_MODULE_ALLOWCOLLECT));
-    auto* inPlaceLoad = reinterpret_cast<MECoopModuleInPlaceLoadFn*>(GetProcAddress(h, MECOOP_MODULE_INPLACELOAD));
-    auto* resurrect = reinterpret_cast<MECoopModuleResurrectFn*>(GetProcAddress(h, MECOOP_MODULE_RESURRECT));
-    auto* allowResurrect = reinterpret_cast<MECoopModuleAllowResurrectFn*>(GetProcAddress(h, MECOOP_MODULE_ALLOWRESURRECT));
-    auto* conversationTest = reinterpret_cast<MECoopModuleConversationTestFn*>(GetProcAddress(h, MECOOP_MODULE_CONVERSATIONTEST));
-    auto* startCheck = reinterpret_cast<MECoopModuleStartCheckFn*>(GetProcAddress(h, MECOOP_MODULE_STARTCHECK));
-    auto* portArmsLeader = reinterpret_cast<MECoopModulePortArmsLeaderFn*>(GetProcAddress(h, MECOOP_MODULE_PORTARMSLEADER));
-    auto* squadLoop = reinterpret_cast<MECoopModuleSquadLoopFn*>(GetProcAddress(h, MECOOP_MODULE_SQUADLOOP));
-    auto* profileSave = reinterpret_cast<MECoopModuleProfileSaveFn*>(GetProcAddress(h, MECOOP_MODULE_PROFILESAVE));
-    auto* actorHidden = reinterpret_cast<MECoopModuleActorHiddenFn*>(GetProcAddress(h, MECOOP_MODULE_ACTORHIDDEN));
-    auto* loadGameReturn = reinterpret_cast<MECoopModuleLoadGameReturnFn*>(GetProcAddress(h, MECOOP_MODULE_LOADGAMERETURN));
-    auto* grenadeTarget = reinterpret_cast<MECoopModuleGrenadeTargetFn*>(GetProcAddress(h, MECOOP_MODULE_GRENADETARGET));
-    auto* propertyAdd = reinterpret_cast<MECoopModulePropertyAddFn*>(GetProcAddress(h, MECOOP_MODULE_PROPERTYADD));
-    auto* allowDestroy = reinterpret_cast<MECoopModuleAllowDestroyFn*>(GetProcAddress(h, MECOOP_MODULE_ALLOWDESTROY));
-    auto* gameStopped = reinterpret_cast<MECoopModuleGameStoppedFn*>(GetProcAddress(h, MECOOP_MODULE_GAMESTOPPED));
-    auto* gameExit = reinterpret_cast<MECoopModuleGameExitFn*>(GetProcAddress(h, MECOOP_MODULE_GAMEEXIT));
-    if (!load || !unload) {
-        Log("load %s: missing %s/%s exports", ToUtf8(m.name).c_str(), MECOOP_MODULE_LOAD, MECOOP_MODULE_UNLOAD);
-        FreeLibrary(h);
-        DeleteFileW(m.loadedPath.c_str());
-        return;
-    }
-    if (!load(g_spi)) {
-        Log("load %s: module Load returned false", ToUtf8(m.name).c_str());
-        FreeLibrary(h);
-        DeleteFileW(m.loadedPath.c_str());
-        return;
-    }
-    m.handle = h;
-    m.unload = unload;
-    m.processEvent = processEvent;
-    m.processInternal = processInternal;
-    m.scriptOverride = scriptOverride;
-    m.processInternalEnd = processInternalEnd;
-    m.activateEvent = activateEvent;
-    m.conversation = conversation;
-    m.conversationTarget = conversationTarget;
-    m.playerVariable = playerVariable;
-    m.findByTag = findByTag;
-    m.randomVariable = randomVariable;
-    m.rand = rand;
-    m.aimNode = aimNode;
-    m.clientTick = clientTick;
-    m.frameEnd = frameEnd;
-    m.loadGame = loadGame;
-    m.loadingMovie = loadingMovie;
-    m.movieEvent = movieEvent;
-    m.clipEvent = clipEvent;
-    m.sequenceUpdate = sequenceUpdate;
-    m.mapLoad = mapLoad;
-    m.levelVisibility = levelVisibility;
-    m.garbageCollect = garbageCollect;
-    m.allowCollect = allowCollect;
-    m.inPlaceLoad = inPlaceLoad;
-    m.resurrect = resurrect;
-    m.allowResurrect = allowResurrect;
-    m.conversationTest = conversationTest;
-    m.startCheck = startCheck;
-    m.portArmsLeader = portArmsLeader;
-    m.squadLoop = squadLoop;
-    m.profileSave = profileSave;
-    m.actorHidden = actorHidden;
-    m.loadGameReturn = loadGameReturn;
-    m.grenadeTarget = grenadeTarget;
-    m.propertyAdd = propertyAdd;
-    m.allowDestroy = allowDestroy;
-    m.gameStopped = gameStopped;
-    m.gameExit = gameExit;
-    Log("loaded %s (generation %u)", ToUtf8(m.name).c_str(), g_generation);
-}
-
-void ScanModules() {
-    for (Module& m : g_modules) m.seen = false;
-
-    WIN32_FIND_DATAW fd;
-    HANDLE find = FindFirstFileW((g_modulesDir + L"*.dll").c_str(), &fd);
-    if (find != INVALID_HANDLE_VALUE) {
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            std::wstring name = fd.cFileName;
-            Module* m = nullptr;
-            for (Module& existing : g_modules)
-                if (_wcsicmp(existing.name.c_str(), name.c_str()) == 0) m = &existing;
-            if (!m) {
-                m = &g_modules.emplace_back();
-                m->name = name;
-            }
-            m->seen = true;
-            bool const changed = CompareFileTime(&m->writeTime, &fd.ftLastWriteTime) != 0;
-            if ((!m->handle && !m->loadFailed) || changed) {
-                if (m->handle) Log("reloading %s", ToUtf8(name).c_str());
-                Unload(*m);
-                m->writeTime = fd.ftLastWriteTime;
-                Load(*m);
-                m->loadFailed = !m->handle;
-                if (m->loadFailed) Log("load %s: failed; tried again when its file changes", ToUtf8(name).c_str());
-            }
-        } while (FindNextFileW(find, &fd));
-        FindClose(find);
-    }
-
-    for (Module& m : g_modules)
-        if (!m.seen) {
-            if (m.handle) Unload(m);
-            m.loadFailed = false;
-        }
-}
-
-void ActivateEventHook(UObject* self, UObject* originator, UObject* instigator, void* indices, unsigned long pushTop,
-                       unsigned long fromQueued) {
-    ++g_depth;
-    bool allow = true;
-    for (size_t i = 0; i < g_modules.size(); ++i)
-        if (g_modules[i].activateEvent && !g_modules[i].activateEvent(self, originator, instigator, indices, pushTop != 0, fromQueued != 0))
-            allow = false;
-    if (allow) g_activateEventOrig(self, originator, instigator, indices, pushTop, fromQueued);
-    --g_depth;
-}
-
-uint32_t SequenceUpdateHook(UObject* self, float deltaSeconds) {
-    ++g_depth;
-    uint32_t depth = g_sequenceDepth++;
-    uint32_t done = 0;
-    bool handled = false;
-    for (size_t i = 0; i < g_modules.size() && !handled; ++i)
-        handled = g_modules[i].sequenceUpdate && g_modules[i].sequenceUpdate(self, deltaSeconds, depth, g_sequenceUpdateOrig, &done);
-    if (!handled) done = g_sequenceUpdateOrig(self, deltaSeconds);
-    --g_sequenceDepth;
-    --g_depth;
-    return done;
-}
-
-bool NotifyConversation(UObject* world, UObject* conversation, UObject* owner, UObject* target, MECoopConversationPhase phase) {
-    bool allow = true;
-    for (size_t i = 0; i < g_modules.size(); ++i)
-        if (g_modules[i].conversation && !g_modules[i].conversation(world, conversation, owner, target, phase)) allow = false;
-    return allow;
-}
-
-unsigned StartConversationHook(UObject* self, UObject* conversation, UObject* owner, UObject* target) {
-    ++g_depth;
-    for (size_t i = 0; i < g_modules.size(); ++i)
-        if (g_modules[i].conversationTarget) target = g_modules[i].conversationTarget(self, conversation, owner, target);
-    unsigned started = 0;
-    if (NotifyConversation(self, conversation, owner, target, MECoopConversationPhase::BeforeStart)) {
-        started = g_startConversationOrig(self, conversation, owner, target);
-        NotifyConversation(self, conversation, owner, target, MECoopConversationPhase::AfterStart);
-    }
-    --g_depth;
-    return started;
-}
-
-void EndConversationHook(UObject* self) {
-    ++g_depth;
-    if (NotifyConversation(self, nullptr, nullptr, nullptr, MECoopConversationPhase::BeforeEnd)) {
-        g_endConversationOrig(self);
-        NotifyConversation(self, nullptr, nullptr, nullptr, MECoopConversationPhase::AfterEnd);
-    }
-    --g_depth;
-}
-
-std::map<std::pair<void const*, int>, UObject*> g_playerSlots;
-
-using FindByTagFn = UObject**(UObject* self, int index);
-FindByTagFn* g_findByTagOrig = nullptr;
-FindByTagFn* g_findByTagListOrig = nullptr;
-UObject** ReadFindByTag(FindByTagFn* original, UObject* self, int index) {
-    ++g_depth;
-    UObject** ref = nullptr;
-    bool answered = false;
-    for (size_t i = 0; i < g_modules.size() && !answered; ++i)
-        if (g_modules[i].findByTag) answered = g_modules[i].findByTag(self, index, &ref);
-    if (!answered) {
-        ref = original(self, index);
-        for (size_t i = 0; i < g_modules.size(); ++i)
-            if (g_modules[i].findByTag) g_modules[i].findByTag(self, index, nullptr);
-    }
-    --g_depth;
-    return ref;
-}
-UObject** FindByTagHook(UObject* self, int index) {
-    return ReadFindByTag(g_findByTagOrig, self, index);
-}
-UObject** FindByTagListHook(UObject* self, int index) {
-    return ReadFindByTag(g_findByTagListOrig, self, index);
-}
-
-UObject** PlayerVariableHook(UObject* self, int index) {
-    ++g_depth;
-    UObject** ref = g_playerVariableOrig(self, index);
-    if (ref && *ref) {
-        UObject* value = *ref;
-        for (size_t i = 0; i < g_modules.size(); ++i)
-            if (g_modules[i].playerVariable) value = g_modules[i].playerVariable(self, value);
-        if (value != *ref) {
-            ref = &g_playerSlots[{self, static_cast<int>(index)}];
-            *ref = value;
-        }
-    }
-    --g_depth;
-    return ref;
-}
-
-void* RandomVariable(RandomVariableFn* original, UObject* self) {
-    ++g_depth;
-    void* value = original(self);
-    if (value)
-        for (size_t i = 0; i < g_modules.size(); ++i)
-            if (g_modules[i].randomVariable) g_modules[i].randomVariable(self, value);
-    --g_depth;
-    return value;
-}
-void* RandomIntHook(UObject* self) { return RandomVariable(g_randomIntOrig, self); }
-
-void* RandomFloatHook(UObject* self) { return RandomVariable(g_randomFloatOrig, self); }
+void ScanModules() { modules::Scan(g_modules); }
 
 uint32_t g_hooks = 0;
 
-using RandFn = int (*)();
-RandFn g_randOrig = nullptr;
-DWORD g_gameThread = 0;
 uintptr_t g_imageBase = 0;
-
-int RandHook() {
-    if (GetCurrentThreadId() == g_gameThread) {
-        uintptr_t site = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - g_imageBase;
-        int value;
-        ++g_depth;
-        for (size_t i = 0; i < g_modules.size(); ++i)
-            if (g_modules[i].rand && g_modules[i].rand(site, &value)) return --g_depth, value;
-        --g_depth;
-    }
-    return g_randOrig();
-}
-
-void** RandSlot() {
-    HMODULE crt = GetModuleHandleW(L"ucrtbase.dll");
-    void* rand = crt ? reinterpret_cast<void*>(GetProcAddress(crt, "rand")) : nullptr;
-    if (!rand) return nullptr;
-    auto* base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
-    BYTE* end = base + nt->OptionalHeader.SizeOfImage;
-    void** found = nullptr;
-    unsigned hits = 0;
-    MEMORY_BASIC_INFORMATION mbi;
-    for (BYTE* at = base; at < end && VirtualQuery(at, &mbi, sizeof mbi); at = static_cast<BYTE*>(mbi.BaseAddress) + mbi.RegionSize) {
-        DWORD p = mbi.Protect & 0xff;
-        bool readable = p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY || p == PAGE_EXECUTE_READ ||
-                        p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
-        if (mbi.State != MEM_COMMIT || !readable || (mbi.Protect & PAGE_GUARD)) continue;
-        auto* words = static_cast<void**>(mbi.BaseAddress);
-        size_t count = std::min<size_t>(mbi.RegionSize, end - static_cast<BYTE*>(mbi.BaseAddress)) / sizeof(void*);
-        for (size_t i = 0; i < count; ++i)
-            if (words[i] == rand) found = &words[i], ++hits;
-    }
-    if (hits != 1) {
-        Log("MECoopLoader_Rand: ucrtbase!rand's address is in %u places of the image (expected 1)", hits);
-        return nullptr;
-    }
-    Log("MECoopLoader_Rand: ucrtbase!rand's slot at rva 0x%llx", static_cast<unsigned long long>(reinterpret_cast<BYTE*>(found) - base));
-    return found;
-}
-
-void HookRand() {
-    if (g_randOrig) return;
-    g_imageBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    void** slot = RandSlot();
-    if (!slot) return Log("MECoopLoader_Rand: WARNING no slot of rand found; not hooked");
-    DWORD old;
-    if (!VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &old)) return Log("MECoopLoader_Rand: WARNING the import slot can't be written");
-    g_randOrig = reinterpret_cast<RandFn>(*slot);
-    *slot = reinterpret_cast<void*>(&RandHook);
-    VirtualProtect(slot, sizeof *slot, old, &old);
-    g_hooks |= MECOOP_HOOK_RAND;
-    Log("MECoopLoader_Rand: the import slot answered by the modules on the game thread");
-}
 
 void AimNodeTickHook(UObject* self, float deltaSeconds, float totalWeight) {
     ++g_depth;
@@ -1205,7 +826,7 @@ unsigned LoadMapHook(UObject* self, FURL const* url, UObject* pending, void* err
     --g_depth;
     unsigned loaded = g_loadMapOrig(self, url, pending, error);
     ++g_depth;
-    if (loaded) g_playerSlots.clear();
+    if (loaded) story::MapLoaded();
     for (size_t i = 0; i < g_modules.size(); ++i)
         if (g_modules[i].mapLoad) g_modules[i].mapLoad(url, true, loaded != 0);
     --g_depth;
@@ -1299,39 +920,6 @@ void HookLoadGame() {
         rc == SPIReturn::Success ? "ok" : "WARNING FAILED");
 }
 
-float GetTimeSecondsHook(UObject* world) {
-    if (g_kismetClockOn.load(std::memory_order_relaxed)) {
-        auto site = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-        for (uintptr_t kismet : g_kismetClockSites)
-            if (site == kismet) return g_kismetClock;
-    }
-    return g_getTimeSecondsOrig(world);
-}
-
-void NotifyLevelVisibility(uintptr_t world, uintptr_t level, bool add, bool after) {
-    for (size_t i = 0; i < g_modules.size(); ++i)
-        if (g_modules[i].levelVisibility)
-            g_modules[i].levelVisibility(reinterpret_cast<UObject*>(world), reinterpret_cast<UObject*>(level), add, after);
-}
-
-uintptr_t AddToWorldHook(uintptr_t world, uintptr_t level, uintptr_t offset, uintptr_t noTimeLimit, uintptr_t timeSpent) {
-    ++g_depth;
-    NotifyLevelVisibility(world, level, true, false);
-    uintptr_t r = g_addToWorldOrig(world, level, offset, noTimeLimit, timeSpent);
-    NotifyLevelVisibility(world, level, true, true);
-    --g_depth;
-    return r;
-}
-
-uintptr_t RemoveFromWorldHook(uintptr_t world, uintptr_t level, uintptr_t a3, uintptr_t a4) {
-    ++g_depth;
-    NotifyLevelVisibility(world, level, false, false);
-    uintptr_t r = g_removeFromWorldOrig(world, level, a3, a4);
-    NotifyLevelVisibility(world, level, false, true);
-    --g_depth;
-    return r;
-}
-
 void NotifySquadLoop(MECoopSquadLoop loop, UObject* conversation, bool before) {
     for (size_t i = 0; i < g_modules.size(); ++i)
         if (g_modules[i].squadLoop) g_modules[i].squadLoop(loop, conversation, before);
@@ -1355,35 +943,6 @@ uintptr_t SquadConversationLoopHook(UObject* conversation) {
     NotifySquadLoop(loop, conversation, true);
     uintptr_t r = g_squadConversationLoopOrig(conversation);
     NotifySquadLoop(loop, conversation, false);
-    --g_depth;
-    return r;
-}
-
-uintptr_t ConversationTestHook(UObject* conversation, int32_t isEntry, int32_t index) {
-    ++g_depth;
-    uintptr_t const r = g_conversationTestOrig(conversation, isEntry, index);
-    uint32_t answer = static_cast<uint32_t>(r & 0xff);
-    bool replaced = false;
-    for (size_t i = 0; i < g_modules.size(); ++i)
-        if (g_modules[i].conversationTest && g_modules[i].conversationTest(conversation, isEntry, index, static_cast<uint32_t>(r & 0xff), &answer)) replaced = true;
-    --g_depth;
-    return replaced ? (r & ~uintptr_t{0xff}) | (answer ? 1 : 0) : r;
-}
-
-uintptr_t ReleaseActiveHook(UObject* behavior) {
-    uintptr_t const caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - g_imageBase;
-    if (caller != kStartCheckReturnRva) return g_releaseActiveOrig(behavior);
-    ++g_depth;
-    uint32_t answer = 0;
-    for (size_t i = 0; i < g_modules.size(); ++i)
-        if (g_modules[i].startCheck && g_modules[i].startCheck(behavior, true, &answer)) {
-            --g_depth;
-            return answer ? 1 : 0;
-        }
-    uintptr_t const r = g_releaseActiveOrig(behavior);
-    answer = static_cast<uint32_t>(r & 0xffffffff) ? 1 : 0;
-    for (size_t i = 0; i < g_modules.size(); ++i)
-        if (g_modules[i].startCheck) g_modules[i].startCheck(behavior, false, &answer);
     --g_depth;
     return r;
 }
@@ -1416,23 +975,6 @@ uintptr_t LoadPackageHook(uintptr_t outer, wchar_t const* package, uintptr_t fla
     return r;
 }
 
-uintptr_t CollectGarbageHook(uintptr_t keepFlags, uintptr_t fullPurge, uintptr_t a3, uintptr_t a4) {
-    uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - g_imageBase;
-    ++g_depth;
-    for (size_t i = 0; i < g_modules.size(); ++i)
-        if (g_modules[i].allowCollect && !g_modules[i].allowCollect(caller, (fullPurge & 0xffffffff) != 0)) {
-            --g_depth;
-            return 0;
-        }
-    for (size_t i = 0; i < g_modules.size(); ++i)
-        if (g_modules[i].garbageCollect) g_modules[i].garbageCollect(caller, (fullPurge & 0xffffffff) != 0, false);
-    uintptr_t r = g_collectGarbageOrig(keepFlags, fullPurge, a3, a4);
-    for (size_t i = 0; i < g_modules.size(); ++i)
-        if (g_modules[i].garbageCollect) g_modules[i].garbageCollect(caller, (fullPurge & 0xffffffff) != 0, true);
-    --g_depth;
-    return r;
-}
-
 void* g_profileSaveSelf = nullptr;
 
 int ProfileSaveHook(void* self, int argument) {
@@ -1457,30 +999,6 @@ bool CallsAt(BYTE* base, uintptr_t const* rvas, size_t count, uintptr_t target, 
         }
     }
     return true;
-}
-
-void HookLevelVisibility() {
-    auto* base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
-    if (!CallsAt(base, kAddToWorldCallRvas, std::size(kAddToWorldCallRvas), kAddToWorldRva, "MECoopLoader_LevelVisibility") ||
-        !CallsAt(base, kRemoveFromWorldCallRvas, std::size(kRemoveFromWorldCallRvas), kRemoveFromWorldRva, "MECoopLoader_LevelVisibility"))
-        return;
-    SPIReturn add = g_spi->InstallHook("MECoopLoader_AddToWorld", base + kAddToWorldRva, reinterpret_cast<void*>(&AddToWorldHook),
-                                       reinterpret_cast<void**>(&g_addToWorldOrig));
-    SPIReturn remove = g_spi->InstallHook("MECoopLoader_RemoveFromWorld", base + kRemoveFromWorldRva, reinterpret_cast<void*>(&RemoveFromWorldHook),
-                                          reinterpret_cast<void**>(&g_removeFromWorldOrig));
-    if (add == SPIReturn::Success && remove == SPIReturn::Success) g_hooks |= MECOOP_HOOK_LEVELVISIBILITY;
-    Log("MECoopLoader_LevelVisibility hooks at rva 0x%llx and 0x%llx: %s", static_cast<unsigned long long>(kAddToWorldRva),
-        static_cast<unsigned long long>(kRemoveFromWorldRva), add == SPIReturn::Success && remove == SPIReturn::Success ? "ok" : "WARNING FAILED");
-}
-
-void HookConversationTest() {
-    auto* base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
-    if (!CallsAt(base, kConversationTestCallRvas, std::size(kConversationTestCallRvas), kConversationTestRva, "MECoopLoader_ConversationTest")) return;
-    SPIReturn rc = g_spi->InstallHook("MECoopLoader_ConversationTest", base + kConversationTestRva, reinterpret_cast<void*>(&ConversationTestHook),
-                                      reinterpret_cast<void**>(&g_conversationTestOrig));
-    if (rc == SPIReturn::Success) g_hooks |= MECOOP_HOOK_CONVERSATIONTEST;
-    Log("MECoopLoader_ConversationTest hook at rva 0x%llx: %s", static_cast<unsigned long long>(kConversationTestRva),
-        rc == SPIReturn::Success ? "ok" : "WARNING FAILED");
 }
 
 void PortArmsUpdateHook(UObject* pawn, float deltaSeconds) {
@@ -1677,33 +1195,6 @@ void PropertyRemoveHook(UObject* manager, UObject* property, UObject* target) {
     PropertyChange(g_propertyRemoveOrig, true, manager, property, target, reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_exeBase);
 }
 
-using DestroyActorFn = uint32_t(void* world, UObject* actor, uint32_t netForce, uint32_t modifyLevel);
-DestroyActorFn* g_destroyActorOrig = nullptr;
-constexpr uintptr_t kDestroyActorRva = 0x3facd0;
-constexpr uintptr_t kDestroyActorCallRvas[] = {0x503f84, 0xb488c7, 0xb584d1};
-bool g_destroyActorHooked = false;
-uintptr_t g_destroyExeBase = 0;
-
-uint32_t DestroyActorHook(void* world, UObject* actor, uint32_t netForce, uint32_t modifyLevel) {
-    uintptr_t const caller = reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_destroyExeBase;
-    ++g_depth;
-    bool allow = true;
-    for (size_t i = 0; i < g_modules.size() && allow; ++i)
-        if (g_modules[i].allowDestroy) allow = g_modules[i].allowDestroy(actor, caller);
-    --g_depth;
-    return allow ? g_destroyActorOrig(world, actor, netForce, modifyLevel) : 0;
-}
-
-void HookDestroyActor() {
-    auto* base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
-    g_destroyExeBase = reinterpret_cast<uintptr_t>(base);
-    if (!CallsAt(base, kDestroyActorCallRvas, std::size(kDestroyActorCallRvas), kDestroyActorRva, "MECoopLoader_DestroyActor")) return;
-    SPIReturn rc = g_spi->InstallHook("MECoopLoader_DestroyActor", base + kDestroyActorRva, reinterpret_cast<void*>(&DestroyActorHook),
-                                      reinterpret_cast<void**>(&g_destroyActorOrig));
-    g_destroyActorHooked = rc == SPIReturn::Success;
-    Log("MECoopLoader_DestroyActor hook at rva 0x%llx: %s", static_cast<unsigned long long>(kDestroyActorRva), g_destroyActorHooked ? "ok" : "WARNING FAILED");
-}
-
 void HookPropertyAdd() {
     auto* base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
     g_exeBase = reinterpret_cast<uintptr_t>(base);
@@ -1718,25 +1209,6 @@ void HookPropertyAdd() {
     g_propertyRemoveHooked = rc == SPIReturn::Success;
     Log("MECoopLoader_PropertyRemove hook at rva 0x%llx: %s", static_cast<unsigned long long>(kPropertyRemoveRva),
         g_propertyRemoveHooked ? "ok" : "WARNING FAILED");
-}
-
-void HookStartCheck() {
-    auto* base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
-    static BYTE const kCall[] = {0xff, 0x90, 0x10, 0x04, 0x00, 0x00};
-    bool ok = memcmp(base + kStartCheckCallRva, kCall, sizeof kCall) == 0 && kStartCheckCallRva + sizeof kCall == kStartCheckReturnRva;
-    for (uintptr_t vt : kReleaseActiveVtableRvas) {
-        uintptr_t slot = 0;
-        memcpy(&slot, base + vt + 0x410, sizeof slot);
-        ok = ok && slot == reinterpret_cast<uintptr_t>(base + kReleaseActiveRva);
-    }
-    if (!ok) {
-        Log("MECoopLoader_StartCheck: WARNING the start step's call or the behaviours' slot isn't where expected (another build?): not hooked");
-        return;
-    }
-    SPIReturn rc = g_spi->InstallHook("MECoopLoader_StartCheck", base + kReleaseActiveRva, reinterpret_cast<void*>(&ReleaseActiveHook),
-                                      reinterpret_cast<void**>(&g_releaseActiveOrig));
-    if (rc == SPIReturn::Success) g_hooks |= MECOOP_HOOK_STARTCHECK;
-    Log("MECoopLoader_StartCheck hook at rva 0x%llx: %s", static_cast<unsigned long long>(kReleaseActiveRva), rc == SPIReturn::Success ? "ok" : "WARNING FAILED");
 }
 
 using ReviveCopyFn = uintptr_t(UObject* pawn);
@@ -1875,17 +1347,6 @@ void HookLoadPackage() {
         rc == SPIReturn::Success ? "ok" : "WARNING FAILED");
 }
 
-void HookGarbageCollect() {
-    auto* base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
-    g_imageBase = reinterpret_cast<uintptr_t>(base);
-    if (!CallsAt(base, &kCollectGarbagePeriodicCallRva, 1, kCollectGarbageRva, "MECoopLoader_GarbageCollect")) return;
-    SPIReturn rc = g_spi->InstallHook("MECoopLoader_GarbageCollect", base + kCollectGarbageRva, reinterpret_cast<void*>(&CollectGarbageHook),
-                                      reinterpret_cast<void**>(&g_collectGarbageOrig));
-    if (rc == SPIReturn::Success) g_hooks |= MECOOP_HOOK_GARBAGECOLLECT;
-    Log("MECoopLoader_GarbageCollect hook at rva 0x%llx: %s", static_cast<unsigned long long>(kCollectGarbageRva),
-        rc == SPIReturn::Success ? "ok" : "WARNING FAILED");
-}
-
 void HookProfileSave() {
     auto* base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
     if (!CallsAt(base, kProfileSaveCallRvas, std::size(kProfileSaveCallRvas), kProfileSaveRva, "MECoopLoader_ProfileSave")) return;
@@ -1926,24 +1387,6 @@ void HookGameExit() {
                                       reinterpret_cast<void**>(&g_engineLoopExitOrig));
     Log("MECoopLoader_GameExit hook at rva 0x%llx: %s", static_cast<unsigned long long>(kEngineLoopExitRva),
         rc == SPIReturn::Success ? "ok" : "WARNING FAILED");
-}
-
-void HookKismetClock() {
-    auto* base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
-    for (size_t i = 0; i < std::size(kKismetClockReturnRvas); ++i) {
-        BYTE* call = base + kKismetClockReturnRvas[i] - 5;
-        int32_t rel = 0;
-        memcpy(&rel, call + 1, sizeof rel);
-        if (call[0] != 0xE8 || call + 5 + rel != base + kGetTimeSecondsRva)
-            return Log("MECoopLoader_KismetClock: WARNING the call before rva 0x%llx isn't where expected (another build?): not hooked",
-                       static_cast<unsigned long long>(kKismetClockReturnRvas[i]));
-        g_kismetClockSites[i] = reinterpret_cast<uintptr_t>(base + kKismetClockReturnRvas[i]);
-    }
-    SPIReturn rc = g_spi->InstallHook("MECoopLoader_KismetClock", base + kGetTimeSecondsRva, reinterpret_cast<void*>(&GetTimeSecondsHook),
-                                      reinterpret_cast<void**>(&g_getTimeSecondsOrig));
-    if (rc == SPIReturn::Success) g_hooks |= MECOOP_HOOK_KISMETCLOCK;
-    Log("MECoopLoader_KismetClock hook at rva 0x%llx (%zu Kismet sites): %s", static_cast<unsigned long long>(kGetTimeSecondsRva),
-        std::size(kKismetClockReturnRvas), rc == SPIReturn::Success ? "ok" : "WARNING FAILED");
 }
 
 void HookLoadingMovie() {
@@ -1987,54 +1430,32 @@ void HookNatives() {
         g_nativeHooksTried = false;
         return;
     }
-    HookVtableSlot("MECoopLoader_ActivateEvent", MECOOP_HOOK_ACTIVATEEVENT, event, 0x488, reinterpret_cast<void*>(&ActivateEventHook),
-                   reinterpret_cast<void**>(&g_activateEventOrig), kActivateEventRva);
-    HookVtableSlot("MECoopLoader_SequenceUpdate", MECOOP_HOOK_SEQUENCEUPDATE, UObject::FindObject<UObject>(L"Sequence Engine.Default__Sequence"),
-                   0x400, reinterpret_cast<void*>(&SequenceUpdateHook), reinterpret_cast<void**>(&g_sequenceUpdateOrig), kSequenceUpdateRva);
-    HookVtableSlot("MECoopLoader_StartConversation", MECOOP_HOOK_STARTCONVERSATION, world, 0x9d8, reinterpret_cast<void*>(&StartConversationHook),
-                   reinterpret_cast<void**>(&g_startConversationOrig));
-    HookVtableSlot("MECoopLoader_EndConversation", MECOOP_HOOK_ENDCONVERSATION, world, 0x9e0, reinterpret_cast<void*>(&EndConversationHook),
-                   reinterpret_cast<void**>(&g_endConversationOrig));
-    HookVtableSlot("MECoopLoader_PlayerVariable", MECOOP_HOOK_PLAYERVARIABLE,
-                   UObject::FindObject<UObject>(L"SeqVar_Player Engine.Default__SeqVar_Player"), 0x3b8,
-                   reinterpret_cast<void*>(&PlayerVariableHook), reinterpret_cast<void**>(&g_playerVariableOrig));
-    HookVtableSlot("MECoopLoader_FindByTag", MECOOP_HOOK_FINDBYTAG,
-                   UObject::FindObject<UObject>(L"BioSeqVar_ObjectFindByTag SFXGame.Default__BioSeqVar_ObjectFindByTag"), 0x3b8,
-                   reinterpret_cast<void*>(&FindByTagHook), reinterpret_cast<void**>(&g_findByTagOrig), 0xaf2100);
-    HookVtableSlot("MECoopLoader_FindByTagList", MECOOP_HOOK_FINDBYTAGLIST,
-                   UObject::FindObject<UObject>(L"BioSeqVar_ObjectListFindByTag SFXGame.Default__BioSeqVar_ObjectListFindByTag"), 0x3b8,
-                   reinterpret_cast<void*>(&FindByTagListHook), reinterpret_cast<void**>(&g_findByTagListOrig), 0xaf25a0);
-    HookVtableSlot("MECoopLoader_RandomInt", MECOOP_HOOK_RANDOMINT, UObject::FindObject<UObject>(L"SeqVar_RandomInt Engine.Default__SeqVar_RandomInt"),
-                   0x400, reinterpret_cast<void*>(&RandomIntHook), reinterpret_cast<void**>(&g_randomIntOrig));
-    HookVtableSlot("MECoopLoader_RandomFloat", MECOOP_HOOK_RANDOMFLOAT,
-                   UObject::FindObject<UObject>(L"SeqVar_RandomFloat Engine.Default__SeqVar_RandomFloat"), 0x400,
-                   reinterpret_cast<void*>(&RandomFloatHook), reinterpret_cast<void**>(&g_randomFloatOrig));
+    story::Install({g_spi, [](size_t i) -> story::Callbacks const* { return i < g_modules.size() ? &g_modules[i].story : nullptr; }, &g_depth, &g_hooks,
+                    {.activateEvent = MECOOP_HOOK_ACTIVATEEVENT, .sequenceUpdate = MECOOP_HOOK_SEQUENCEUPDATE, .levelVisibility = MECOOP_HOOK_LEVELVISIBILITY,
+                     .garbageCollect = MECOOP_HOOK_GARBAGECOLLECT, .randomInt = MECOOP_HOOK_RANDOMINT, .randomFloat = MECOOP_HOOK_RANDOMFLOAT, .rand = MECOOP_HOOK_RAND,
+                     .kismetClock = MECOOP_HOOK_KISMETCLOCK, .startConversation = MECOOP_HOOK_STARTCONVERSATION, .endConversation = MECOOP_HOOK_ENDCONVERSATION,
+                     .conversationTest = MECOOP_HOOK_CONVERSATIONTEST, .startCheck = MECOOP_HOOK_STARTCHECK, .playerVariable = MECOOP_HOOK_PLAYERVARIABLE,
+                     .findByTag = MECOOP_HOOK_FINDBYTAG, .findByTagList = MECOOP_HOOK_FINDBYTAGLIST, .conversationTransition = 0, .destroyActor = 0,
+                     .startReady = 0}});
     HookVtableSlot("MECoopLoader_AimNodeTick", MECOOP_HOOK_AIMNODE,
                    UObject::FindObject<UObject>(L"BioAnimNodeBlendByAim SFXGame.Default__BioAnimNodeBlendByAim"), 0x318,
                    reinterpret_cast<void*>(&AimNodeTickHook), reinterpret_cast<void**>(&g_aimNodeTickOrig));
     HookLoadGame();
-    HookKismetClock();
-    HookLevelVisibility();
-    HookGarbageCollect();
     HookLoadPackage();
     HookResurrect();
     HookReviveCopy();
     HookActorHidden();
     HookMovieSkip();
-    HookConversationTest();
-    HookStartCheck();
     HookPortArms();
     HookGrenadeTarget();
     HookMotionBlurScale();
     HookPropertyAdd();
-    HookDestroyActor();
     HookSquadLoops();
     HookProfileSave();
     HookGameExit();
     HookLoadingMovie();
     HookMovieEvent();
     HookClipEvent();
-    HookRand();
 }
 
 void HookFrame() {
@@ -2050,7 +1471,6 @@ void HookFrame() {
 
 void ProcessEventHook(UObject* self, UFunction* function, void* parms, void* result) {
     ++g_depth;
-    if (!g_gameThread) g_gameThread = GetCurrentThreadId();
     if (g_depth == 1 && !g_nativeHooksTried && EngineReady()) HookNatives();
     if (g_depth == 1 && !g_frameHooksTried && g_nativeHooksTried) HookFrame();
     for (size_t i = 0; i < g_modules.size(); ++i)
@@ -2068,7 +1488,7 @@ void ProcessInternalHook(UObject* self, FFrame* stack, void* result) {
         handled = g_modules[i].scriptOverride && g_modules[i].scriptOverride(self, stack, result);
     if (!handled) g_processInternalOrig(self, stack, result);
     for (size_t i = 0; i < g_modules.size(); ++i)
-        if (g_modules[i].processInternalEnd) g_modules[i].processInternalEnd(self, stack);
+        if (g_modules[i].story.processInternalEnd) g_modules[i].story.processInternalEnd(self, stack);
     --g_depth;
 }
 
@@ -2077,16 +1497,10 @@ void ProcessInternalHook(UObject* self, FFrame* stack, void* result) {
 MECOOP_MODULE_EXPORT void MECoopLoaderEnter() { ++g_depth; }
 MECOOP_MODULE_EXPORT void MECoopLoaderLeave() { --g_depth; }
 MECOOP_MODULE_EXPORT uint32_t MECoopLoaderHooks() { return g_hooks; }
-MECOOP_MODULE_EXPORT uint32_t MECoopLoaderCollectGate() { return 1; }
 MECOOP_MODULE_EXPORT bool MECoopLoaderClipEventHooked() { return g_clipEventHooked; }
-MECOOP_MODULE_EXPORT uint32_t MECoopLoaderDestroyGate() { return g_destroyActorHooked ? 1u : 0u; }
 MECOOP_MODULE_EXPORT uint32_t MECoopLoaderPropertyAdd() { return g_propertyAddHooked && g_propertyRemoveHooked ? 2u : 0u; }
 MECOOP_MODULE_EXPORT uint32_t MECoopLoaderGrenadeTarget() { return g_grenadeTargetHooked ? 1u : 0u; }
 MECOOP_MODULE_EXPORT uint32_t MECoopLoaderMotionBlurScale() { return g_motionBlurScaleHooked ? 1u : 0u; }
-MECOOP_MODULE_EXPORT void MECoopLoaderSetKismetClock(bool on, float timeSeconds) {
-    g_kismetClock = timeSeconds;
-    g_kismetClockOn.store(on, std::memory_order_relaxed);
-}
 MECOOP_MODULE_EXPORT void MECoopLoaderSetMovieSkipBlock(bool block) {
     g_movieSkipBlock.store(block, std::memory_order_relaxed);
 }
@@ -2094,29 +1508,30 @@ MECOOP_MODULE_EXPORT void MECoopLoaderMovieSkips(uint32_t* blocked, uint32_t* pa
     if (blocked) *blocked = g_movieSkipsBlocked.load(std::memory_order_relaxed);
     if (passed) *passed = g_movieSkipsPassed.load(std::memory_order_relaxed);
 }
-MECOOP_MODULE_EXPORT MECoopLogFile* MECoopLoaderLogOpen(wchar_t const* path) {
-    return logwriter::Open(path);
-}
-MECOOP_MODULE_EXPORT void MECoopLoaderLogText(MECoopLogFile* file, char const* text, size_t size, size_t stampSize) {
-    logwriter::Line(file, text, size, stampSize);
-}
-MECOOP_MODULE_EXPORT void MECoopLoaderLogCrash() {
-    logwriter::Crash();
-}
-MECOOP_MODULE_EXPORT void MECoopLoaderLogHold(MECoopLogFile* file, uint32_t ms, uint32_t mode) {
-    logwriter::Hold(file, ms, mode);
-}
-MECOOP_MODULE_EXPORT void MECoopLoaderLogLimit(MECoopLogFile* file, uint32_t bytes) {
-    logwriter::Limit(file, bytes);
-}
-MECOOP_MODULE_EXPORT bool MECoopLoaderLogStats(MECoopLogFile* file, MECoopLogStats* stats) {
-    return logwriter::Stats(file, stats);
-}
 MECOOP_MODULE_EXPORT bool MECoopLoaderSaveProfile() {
     if (!g_profileSaveOrig || !g_profileSaveSelf) return false;
     int result = g_profileSaveOrig(g_profileSaveSelf, 0);
     Log("MECoopLoader_ProfileSave: a module's owed save: %s", result ? "done" : "WARNING it failed");
     return result != 0;
+}
+
+static void CantHook() {
+    g_hooks &= ~uint32_t{MECOOP_HOOK_SCRIPTEND};
+    modules::TellCantStart();
+}
+
+template <class Fn>
+static bool InstallFirst(char const* name, void* target, Fn* hook, Fn** original) {
+    SPIReturn const rc = g_spi->InstallHook(name, target, reinterpret_cast<void*>(hook), reinterpret_cast<void**>(original));
+    if (rc != SPIReturn::Success) Log("%s hook failed rc=%d", name, static_cast<int>(rc));
+    return rc == SPIReturn::Success;
+}
+
+static void InstallFirstHooks() {
+    if (!InstallFirst("MECoopLoader_ProcessEvent", reinterpret_cast<void*>(ProcessEventTarget()), &ProcessEventHook, &g_processEventOrig) ||
+        !InstallFirst("MECoopLoader_ProcessInternal", reinterpret_cast<void*>(ProcessInternalTarget()), &ProcessInternalHook, &g_processInternalOrig))
+        return CantHook();
+    Log("ProcessEvent + ProcessInternal hooked; watching %s", ToUtf8(modules::Folder()).c_str());
 }
 
 SPI_IMPLEMENT_ATTACH {
@@ -2126,44 +1541,19 @@ SPI_IMPLEMENT_ATTACH {
     GetLocalTime(&local);
     Log("MECoopLoader attached, pid=%lu instance=%s, %04u-%02u-%02u", GetCurrentProcessId(), ToUtf8(InstanceName()).c_str(), local.wYear, local.wMonth, local.wDay);
 
-    g_modulesDir = ExeDir() + L"MECoop\\modules\\";
-    g_loadedDir = g_modulesDir + L".loaded\\";
-    CreateDirectoryW((ExeDir() + L"MECoop\\").c_str(), nullptr);
-    CreateDirectoryW(g_modulesDir.c_str(), nullptr);
-    CreateDirectoryW(g_loadedDir.c_str(), nullptr);
-
-    WIN32_FIND_DATAW fd;
-    HANDLE find = FindFirstFileW((g_loadedDir + L"*").c_str(), &fd);
-    if (find != INVALID_HANDLE_VALUE) {
-        do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW((g_loadedDir + fd.cFileName).c_str());
-        } while (FindNextFileW(find, &fd));
-        FindClose(find);
-    }
+    modules::Open(ExeDir(), InterfacePtr, {&BeforeUnload, &ResolveCallbacks, &ClearCallbacks});
 
     if (!ResolveEngine(InterfacePtr)) {
         Log("engine resolve failed; not hooking");
+        modules::TellCantStart();
         return false;
     }
     g_hooks |= MECOOP_HOOK_SCRIPTEND;
     ScanModules();
-    SPIReturn rc = InterfacePtr->InstallHook("MECoopLoader_ProcessEvent", reinterpret_cast<void*>(ProcessEventTarget()),
-                                             reinterpret_cast<void*>(&ProcessEventHook),
-                                             reinterpret_cast<void**>(&g_processEventOrig));
-    if (rc != SPIReturn::Success) {
-        Log("ProcessEvent hook failed rc=%d", static_cast<int>(rc));
-        g_hooks &= ~uint32_t{MECOOP_HOOK_SCRIPTEND};
+    if (!mainthread::Once(&InstallFirstHooks, &CantHook)) {
+        CantHook();
         return false;
     }
-    rc = InterfacePtr->InstallHook("MECoopLoader_ProcessInternal", reinterpret_cast<void*>(ProcessInternalTarget()),
-                                   reinterpret_cast<void*>(&ProcessInternalHook),
-                                   reinterpret_cast<void**>(&g_processInternalOrig));
-    if (rc != SPIReturn::Success) {
-        Log("ProcessInternal hook failed rc=%d", static_cast<int>(rc));
-        g_hooks &= ~uint32_t{MECOOP_HOOK_SCRIPTEND};
-        return false;
-    }
-    Log("ProcessEvent + ProcessInternal hooked; watching %s", ToUtf8(g_modulesDir).c_str());
     return true;
 }
 

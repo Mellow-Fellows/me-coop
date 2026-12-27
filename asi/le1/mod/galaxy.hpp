@@ -7,7 +7,7 @@
 #include <string>
 
 #include "common/protocol.hpp"
-#include "common/record.hpp"
+#include "core/lockstep/record.hpp"
 
 class AActor;
 class UBioSFPanel;
@@ -32,7 +32,7 @@ Close CloseHostsMap();
 void OnHostClose(uint32_t gap);
 void OnHostConfirm(mecoop::record::UiClose const& answer, uint32_t gap);
 void OnHostCommand(mecoop::record::ScreenCommand const& command, uint8_t world, uint32_t gap, uint32_t item);
-std::string HoldFor(mecoop::record::ScreenCommand const& command);
+std::string HoldFor(mecoop::record::ScreenCommand const& command, bool first);
 
 void OnProcessEvent(UObject* self, UFunction* function, void* parms);
 

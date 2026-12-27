@@ -8,7 +8,7 @@
 #include <cstring>
 
 #include "LESDK/Headers.hpp"
-#include "common/log.hpp"
+#include "core/base/log.hpp"
 #include "net.hpp"
 
 using namespace mecoop;

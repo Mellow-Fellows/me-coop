@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <string>
 
-#include "wheellook.hpp"
+#include "core/ui/wheellook.hpp"
 
 class UBioSFPanel;
 
@@ -27,8 +27,6 @@ void OnPartner(int slot, mecoop::proto::ClientPointer const& m);
 void PlayerGone(int slot);
 bool PartnerWheel(int slot, wheellook::Arrow* arrow);
 bool OtherPlayerWheel(wheellook::Arrow* arrow, uint32_t* rgb);
-
-void CanvasOrigin(float clipX, float clipY, float* x, float* y);
 
 uint32_t HostMapOpening();
 struct CrosshairMark {

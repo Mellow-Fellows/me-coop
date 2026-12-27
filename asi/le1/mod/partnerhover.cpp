@@ -10,13 +10,12 @@
 #include <vector>
 
 #include "LESDK/Headers.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
+#include "core/base/log.hpp"
 #include "common/protocol.hpp"
-#include "flash.hpp"
-#include "hoverglow.hpp"
+#include "core/ui/biosf.hpp"
+#include "core/ui/hoverglow.hpp"
 #include "inventory.hpp"
-#include "padicon.hpp"
+#include "core/ui/padicon.hpp"
 #include "shop.hpp"
 
 using namespace mecoop;
@@ -26,7 +25,6 @@ namespace partnerhover {
 
 namespace {
 
-ObjRef<UBioSFPanel> g_last[hoverglow::kChannels];
 unsigned g_lines = 0;
 uint8_t g_mismatch[hoverglow::kChannels] = {proto::kNoHover, proto::kNoHover};
 
@@ -263,8 +261,7 @@ void Own(UBioSFPanel* panel, uint8_t* kind, R::ScreenRow* row) {
 
 void Partner(int channel, UBioSFPanel* panel, uint8_t kind, R::ScreenRow const& row, uint32_t rgb) {
     if (channel < 0 || channel >= hoverglow::kChannels) return;
-    if (UBioSFPanel* last = g_last[channel].Held(); last && last != panel && flash::IsOpen(last)) hoverglow::Remove(last, channel);
-    g_last[channel] = panel;
+    hoverglow::Turn(channel, panel);
     flash::Movie const m = flash::Movie::Of(panel);
     if (!m) return;
     hoverglow::Look l;
@@ -354,15 +351,7 @@ constexpr int kCreationMaxRows = 12;
 char const* const kCreationRowParts[] = {"sliderNew", "propertyDetails", "TextHilight"};
 char const* const kCreationButtonParts[] = {"Text"};
 
-bool Visible(flash::Movie const& m, std::string const& path) {
-    return m.Defined(path.c_str()) && m.Bool((path + "._visible").c_str());
-}
-
-bool Hit(flash::Movie const& m, std::string const& path, float x, float y) {
-    if (!Visible(m, path)) return false;
-    flash::Value result, args[3] = {flash::Value(static_cast<double>(x)), flash::Value(static_cast<double>(y)), flash::Value(true)};
-    return m.Invoke((path + ".hitTest").c_str(), &result, args, 3) && result.AsBool();
-}
+using hoverglow::Hit, hoverglow::Visible;
 
 bool CreationLook(flash::Movie const& m, float x, float y, hoverglow::Look* l) {
     int const mode = Int(m, "_root.guiMode", -1);
@@ -424,8 +413,7 @@ bool OptionsLook(flash::Movie const& m, float x, float y, hoverglow::Look* l) {
 
 void Creation(int channel, UBioSFPanel* panel, float stageX, float stageY, uint32_t rgb) {
     if (channel < 0 || channel >= hoverglow::kChannels) return;
-    if (UBioSFPanel* last = g_last[channel].Held(); last && last != panel && flash::IsOpen(last)) hoverglow::Remove(last, channel);
-    g_last[channel] = panel;
+    hoverglow::Turn(channel, panel);
     flash::Movie const m = flash::Movie::Of(panel);
     if (!m) return;
     hoverglow::Look l;
@@ -434,10 +422,7 @@ void Creation(int channel, UBioSFPanel* panel, float stageX, float stageY, uint3
 }
 
 void Uninstall() {
-    for (int c = 0; c < hoverglow::kChannels; ++c) {
-        if (UBioSFPanel* last = g_last[c].Held(); last && flash::IsOpen(last)) hoverglow::Remove(last, c);
-        g_last[c] = nullptr;
-    }
+    hoverglow::Uninstall();
 }
 
 }

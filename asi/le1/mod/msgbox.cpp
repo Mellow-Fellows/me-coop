@@ -8,8 +8,8 @@
 #include <vector>
 
 #include "LESDK/Headers.hpp"
-#include "common/log.hpp"
-#include "flash.hpp"
+#include "core/base/log.hpp"
+#include "core/ui/biosf.hpp"
 
 namespace msgbox {
 

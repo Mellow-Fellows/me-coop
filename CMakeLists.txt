@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.27)
 if(NOT DEFINED CMAKE_BUILD_TYPE AND NOT DEFINED ENV{CMAKE_BUILD_TYPE})
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "")
 endif()
-project(MECoop VERSION 1.0.1 LANGUAGES C CXX RC)
+project(MECoop VERSION 1.0.2 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,6 +16,9 @@ if(NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
 endif()
 include(cmake/reproducible.cmake)
 include(cmake/compiler-cache.cmake)
+if(EXISTS "${CMAKE_SOURCE_DIR}/tools/compile-gate.cmake")
+  include("${CMAKE_SOURCE_DIR}/tools/compile-gate.cmake")
+endif()
 
 set(MECOOP_MOD_VERSION "${MECOOP_VERSION}")
 unset(MECOOP_VERSION CACHE)
@@ -31,37 +34,6 @@ message(STATUS "MECoopMod version ${MECOOP_MOD_VERSION}")
 
 set(LESDK_ROOT "${CMAKE_SOURCE_DIR}/third_party/LExSDKv2")
 set(LESDK_SRC "${LESDK_ROOT}/Src/LESDK")
-
-file(GLOB LESDK_LE1_SOURCES "${LESDK_SRC}/LE1/*.cpp")
-list(FILTER LESDK_LE1_SOURCES EXCLUDE REGEX "PlotManagerDLC_")
-
-add_library(LESDK-LE1 STATIC
-  ${LESDK_LE1_SOURCES}
-  "${LESDK_SRC}/Common/Common.cpp"
-  "${LESDK_SRC}/Init.cpp")
-target_compile_definitions(LESDK-LE1
-  PUBLIC SDK_TARGET_LE1
-  PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
-include(cmake/lesdk-clang-overlay.cmake)
-set(LESDK_OVERLAY "${CMAKE_BINARY_DIR}/lesdk-overlay")
-lesdk_make_clang_overlay("${LESDK_ROOT}/Src" "${LESDK_OVERLAY}")
-
-target_include_directories(LESDK-LE1 SYSTEM PUBLIC
-  "${LESDK_OVERLAY}" "${LESDK_ROOT}/Src" "${LESDK_ROOT}/External")
-target_compile_options(LESDK-LE1
-  PUBLIC /permissive /Zc:__cplusplus -fdelayed-template-parsing -Wno-delayed-template-parsing-in-cxx20
-  PRIVATE /bigobj /utf-8 -w)
-set(pch_forward "${CMAKE_BINARY_DIR}/pch-forward")
-file(RELATIVE_PATH lesdk_src_rel "${CMAKE_SOURCE_DIR}" "${LESDK_SRC}")
-file(CONFIGURE OUTPUT "${pch_forward}/mecoop-pch/sdk_check.hpp" @ONLY
-  CONTENT "// Written by CMakeLists.txt: the precompiled header's first part, by a checkout-independent path.\n#include \"../../mecoop-src/asi/le1/common/sdk_check.hpp\"\n")
-file(CONFIGURE OUTPUT "${pch_forward}/mecoop-pch/_Global.pch.hpp" @ONLY
-  CONTENT "// Written by CMakeLists.txt: the precompiled header's second part, by a checkout-independent path.\n#include \"../../mecoop-src/${lesdk_src_rel}/_Global.pch.hpp\"\n")
-target_include_directories(LESDK-LE1 SYSTEM PUBLIC "${pch_forward}")
-foreach(map "pch-forward/mecoop-pch/../../mecoop-src=/mecoop" "${pch_forward}/mecoop-pch/../../mecoop-src=/mecoop")
-  target_compile_options(LESDK-LE1 PUBLIC "SHELL:-Xclang -fdebug-prefix-map=${map}" "SHELL:-Xclang -fmacro-prefix-map=${map}")
-endforeach()
-target_precompile_headers(LESDK-LE1 PUBLIC "<mecoop-pch/sdk_check.hpp>" "<mecoop-pch/_Global.pch.hpp>")
 
 set(ENET_ROOT "${CMAKE_SOURCE_DIR}/third_party/enet")
 add_library(enet STATIC

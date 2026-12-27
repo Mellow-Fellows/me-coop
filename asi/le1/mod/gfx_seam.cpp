@@ -1,0 +1,56 @@
+// Copyright © 2026 Konstantin Köppe and Dominik König (Mellow Fellows) and contributors (see CONTRIBUTORS)
+// SPDX-License-Identifier: LicenseRef-MellowFellows-Noncommercial-1.0
+// See LICENSE.md.
+#include <windows.h>
+
+#include <cstdint>
+#include <string>
+
+#include "LESDK/Headers.hpp"
+#include "common/construct.hpp"
+#include "common/engine.hpp"
+#include "core/base/reflect.hpp"
+#include "core/ui/gfx.hpp"
+#include "core/ui/padicon.hpp"
+#include "core/ui/pointers.hpp"
+
+namespace {
+
+constexpr uintptr_t kValueReleaseRva = 0xdb81e0;
+
+void ReleaseValue(void* iface, flash::Value* value, void* data) {
+    using ReleaseFn = void (*)(void* iface, flash::Value* value, void* data);
+    auto release = reinterpret_cast<ReleaseFn>(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + kValueReleaseRva);
+    release(iface, value, data);
+}
+
+UObject* Construct(UClass* cls, UObject* outer, std::string const& name) { return mecoop::ConstructObject(cls, outer, name); }
+
+bool Call(UObject* object, wchar_t const* function, void* parms) { return mecoop::CallFunction(object, function, parms, true); }
+
+[[maybe_unused]] bool const g_gfxSet =
+    (flash::SetGfx({ReleaseValue, Construct, mecoop::EngineFindObject, Call, flash::Gfx::Fontlib::Yes}), true);
+
+[[maybe_unused]] bool const g_pointersSet = (pointers::SetGame({0x16862e0, 0x1b9bc30, mecoop::FindFunction, mecoop::ProcessEventAny}), true);
+
+[[maybe_unused]] bool const g_iconsSet = (padicon::SetTextures({
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I4",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I1",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_IC",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I9",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I21",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I24",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I27",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I2A",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I1B",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I1E",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I3C",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I3F",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I33",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I39",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I36",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I42",
+    "GUI_SF_SharedAssets.XBox_ControllerIcons_I45",
+}), true);
+
+}

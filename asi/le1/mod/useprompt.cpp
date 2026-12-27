@@ -7,14 +7,18 @@
 
 #include <cstring>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "flash.hpp"
-#include "kismet.hpp"
+#include "core/base/log.hpp"
+#include "core/base/objref.hpp"
+#include "core/ui/biosf.hpp"
+#include "core/lockstep/kismet.hpp"
+#include "kismet_reach.hpp"
 #include "menu_lock.hpp"
 #include "net.hpp"
+#include "ownsteps.hpp"
 #include "text.hpp"
 
 using namespace mecoop;
@@ -100,6 +104,8 @@ bool Install(Movie const& movie) {
     return true;
 }
 
+}
+
 bool Talks(ABioPlayerController* pc, AActor* selection) {
     if (!selection->IsA(APawn::StaticClass()) || !selection->oBioComponent || !selection->oBioComponent->IsA(UBioActorBehavior::StaticClass())) return false;
     UBioActorBehavior_execIsCombatSelectable_Parms combat;
@@ -125,6 +131,8 @@ bool Talks(ABioPlayerController* pc, AActor* selection) {
     return false;
 }
 
+namespace {
+
 struct {
     ObjRef<> object;
     ObjRef<> minigame;
@@ -143,7 +151,7 @@ UObject* Minigame(ABioArtPlaceable* placeable, bool cached) {
 
 UObject* ShepardsUse(ABioArtPlaceable* placeable, bool cached) {
     if (!placeable) return nullptr;
-    if (UObject* minigame = Minigame(placeable, cached)) return minigame;
+    if (UObject* minigame = Minigame(placeable, cached); minigame && !ownsteps::IsTimedTask(minigame)) return minigame;
     for (unsigned i = 0; i < placeable->GeneratedEvents.Count(); ++i)
         if (USequenceEvent* e = placeable->GeneratedEvents.GetData()[i];
             e && e->IsA(UBioSeqEvt_ArtPlaceableUsed::StaticClass()) && e->WhoTriggers == 0)
@@ -170,7 +178,7 @@ bool ObjectShepardOnly(ABioPlayerController* pc, ABioArtPlaceable* placeable) {
 bool ShepardOnly(ABioPlayerController* pc, AActor* selection) {
     if (!pc || !pc->Pawn || !selection) return false;
     if (selection->IsA(ABioArtPlaceable::StaticClass())) return ObjectShepardOnly(pc, static_cast<ABioArtPlaceable*>(selection));
-    return Talks(pc, selection);
+    return false;
 }
 
 void FrameStart() {

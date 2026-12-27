@@ -35,7 +35,7 @@ We built ME-Coop to feel as native and polished as possible. Everyone plays in t
 > [!NOTE]
 > **Where it stands (December 2026)**
 >
-> Mass Effect 1 is fully playable from start to finish. Expect the odd hiccup: it's a fan mod, and we fix what you report. For Mass Effect 2 the groundwork is under way, but nothing is playable yet. Mass Effect 3 comes after that. Each game gets the same native feel and polish as the first: a true labor of love, and that takes time.
+> Mass Effect 1 is fully playable from start to finish. Expect the odd hiccup: it's a fan mod, and we fix what you report. Mass Effect 2 is in the works and we're already playtesting it ourselves, but there's nothing to download yet. Mass Effect 3 comes after that. Each game gets the same native feel and polish as the first: a true labor of love, and that takes time. You can follow our progress in the devlog on our Discord.
 
 ## How it plays
 
@@ -50,7 +50,7 @@ We built ME-Coop to feel as native and polished as possible. Everyone plays in t
   </tr>
   <tr>
     <td width="50%"><img src="media/hip-dialogue-wheel.avif" alt="Choosing a reply on the dialogue wheel together" width="100%"></td>
-    <td><b>Story moments are shared</b><br><br>Conversations and cutscenes play for everyone at the same time. You pick the reply together: with two of you, both picks must match; with three, the majority decides. Skipping a line takes everyone's press.</td>
+    <td><b>Story moments are shared</b><br><br>Conversations and cutscenes play for everyone at the same time. Anyone with a squadmate can start a conversation, as long as Shepard is close by. You pick the reply together: with two of you, both picks must match; with three, the majority decides. Skipping a line takes everyone's press.</td>
   </tr>
   <tr>
     <td width="50%"><img src="media/hip-story-moment.avif" alt="The host runs into a cutscene trigger: the scene starts on both screens at once" width="100%"></td>
@@ -105,7 +105,7 @@ We built ME-Coop to feel as native and polished as possible. Everyone plays in t
 
 ### And the little things
 
-- **Pause for everyone:** anyone's pause holds every game. Quick menus (squad commands, power and weapon wheels) pause only when everyone has one open, and you can all be in the options at once.
+- **Pause for everyone:** anyone's pause holds every game. Quick menus (squad commands, power and weapon wheels) pause only when everyone has one open, and you can all be in the options at once. If someone else has paused or is away, you can leave the session with the menu key.
 - **Ready checks:** story boxes, tutorial boxes, the squad screen and the galaxy jump wait until everyone confirms.
 - **Your own language:** every ME-Coop message comes in all 8 of the game's languages.
 - **Encrypted connection:** every packet between your games is sealed, and a remembered friend is authenticated too.
@@ -113,7 +113,6 @@ We built ME-Coop to feel as native and polished as possible. Everyone plays in t
 - **Shepard talks to your squadmate:** banter and all, as in single player.
 - **Area autosaves in co-op**, so a crash never costs much.
 - **A stalled connection pauses with a countdown**, and the Steam or EA overlay pauses everyone.
-- **The game's own "no" sounds**, never our pop-ups.
 - **The credits roll for everyone**, then the session ends with "The story is complete".
 - **Names in the lobby**, with everyone's ping.
 
@@ -172,15 +171,27 @@ ME-Coop only adds files. The ASI loader it needs renames one game file, as it do
 ## Good to know
 
 - In conversations, cutscenes, on the Normandy and in Shepard-only moments, your friends watch from their own game and take their squadmate back afterwards.
+- Starting a conversation, or using a door that leads to a loading screen, needs Shepard close by.
 - If Shepard or a friend's squadmate dies, or the mission fails, everyone reloads together.
 - Saving and loading are the host's. Friends' own saves stay untouched. Photo mode is off in co-op.
 - Pausing, or switching away from the game, pauses everyone.
 - The box at the top right shows the connection.
 - ME-Coop keeps checking that every game agrees. That works very well, but now and then the games can still drift apart. ME-Coop notices and re-syncs everyone on its own, through a quick save and load as soon as the game allows saving. If you see it happen, please open an issue (see below), so we can fix the cause.
-- Everyone needs the same game version (Steam and EA app match) and the same ME-Coop release.
-- Up to 3 players: the host and one friend per squadmate slot.
 - Something went wrong? Open a GitHub issue with our template, attach the folder `Game\ME1\Binaries\Win64\MECoop\A` (the logs) and `Game\ME1\Binaries\Win64\Logs\bink2w64_proxy.log`, ideally a savegame from right before it happened, and tell us roughly what happened and when.
 - Looking for people to play with? Come say hi on our <a href="https://discord.gg/sKvhjmZVBW">Discord</a>.
+
+## Other mods
+
+Does ME-Coop work together with other mods? The honest answer is maybe, but it's currently untested. We're building and testing ME-Coop with the unmodded games for now, to get a solid foundation.
+
+We sync what the game engine does, not specific content, so we suspect that quite a few mods might just work. Two things to know:
+
+- **Everyone in your session needs the exact same mods installed**, down to their version. ME-Coop doesn't check that for you.
+- Mods with their own menus and other ASI mods will most likely cause trouble.
+
+Better mod support is on our list, probably once Mass Effect 2 is out. We'd rather make ME-Coop work with more mods in general than build specific patches for other mods. This way, other mod authors don't have to do anything special to make their mods work with ours.
+
+If you try it with mods, please tell us how it went on our <a href="https://discord.gg/sKvhjmZVBW">Discord</a>.
 
 ## Source available
 
@@ -199,19 +210,17 @@ ME-Coop only adds files. The ASI loader it needs renames one game file, as it do
 
 The `LICENSE.md` file is binding; this is only a summary. Builds contain the compiled code of LExSDKv2, which has no license: shipping it is the practice of the Mass Effect Legendary Edition modding community, not a permission from anyone (see `THIRD-PARTY-NOTICES.txt`). Rebuilding uses Microsoft's build tools under [Microsoft's terms](https://visualstudio.microsoft.com/license-terms/); a company may need a paid Visual Studio license.
 
-**Our tooling stays private.** We publish the mod's own code: what ships in the release. Our development tools (the test suite, debugging and research tools) and our internal notes aren't part of it, and the published code has its comments stripped. We'd rather say that up front than pretend otherwise.
+**Our tooling stays private.** We publish the mod's own code: what ships in the release. Our development tools (the test suite, debugging and research tools) and our internal notes aren't part of it, and the published code has its comments stripped.
 
 **Builds are reproducible.** Every release is built by GitHub Actions in this repository, from the tagged source, and anyone can rebuild it and get byte-identical files, so a release can't contain anything the source doesn't. Each release lists its files' SHA-256 hashes, and [`ci/reproduce.sh`](ci/reproduce.sh) rebuilds one and compares its files for you (it needs Docker or Podman).
-
-**Bug reports are appreciated.** Found a bug? Open an issue using our issue template, and attach your logs and, ideally, a savegame from right before it happened.
 
 ## Who made this
 
 <img src="media/mellow-fellows-monogram.svg" alt="Mellow Fellows logo" width="96" align="left">
 
-We're the <a href="https://www.mellow-fellows.eu">Mellow Fellows</a>: Konstantin and Dominik, two friends with 15+ years in software who simply wanted to play Mass Effect together. If ME-Coop gave you and your friends a great evening, an endorsement on <a href="https://www.nexusmods.com/masseffectlegendaryedition/mods/3695">Nexus Mods</a> helps a lot. And if you'd like to say thanks, our <a href="https://www.patreon.com/cw/MellowFellows">Patreon</a> is simply a tip jar for the fellows. Follow along on <a href="https://www.youtube.com/@MellowFellowsOfficial">YouTube</a>, or hang out with us on <a href="https://discord.gg/sKvhjmZVBW">Discord</a>.
+We're the <a href="https://www.mellow-fellows.eu">Mellow Fellows</a>: Konstantin and Dominik, two friends who simply wanted to play Mass Effect together. If ME-Coop gave you and your friends a great evening, an endorsement on <a href="https://www.nexusmods.com/masseffectlegendaryedition/mods/3695">Nexus Mods</a> helps a lot. And if you'd like to say thanks, our <a href="https://www.patreon.com/cw/MellowFellows">Patreon</a> is a completely optional tip jar. Follow along on <a href="https://www.youtube.com/@MellowFellowsOfficial">YouTube</a>, or hang out with us on <a href="https://discord.gg/sKvhjmZVBW">Discord</a>.
 
-**And yes, we use AI.** It's one of our tools, like an engine or a code editor. It doesn't do the thinking for us: the ideas, the decisions and the care that goes into everything we make are ours. It simply lets two people do more with the time we have. (Also on <a href="https://www.mellow-fellows.eu/#about-title">our website</a>.)
+We're both software engineers by trade and have been building software for over 15 years. ME-Coop is our own project, so here every call is ours: what it should be, how it's built and when it's good enough to ship. AI is one of the tools we use for it, just like in our regular jobs: we write very little code by hand these days, and our work has shifted from writing code to architecting it. For two people working in their free time, a project of this size wouldn't be feasible without it.
 
 <br clear="left">
 

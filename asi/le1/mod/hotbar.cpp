@@ -13,9 +13,9 @@
 #include <string>
 
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/reflect.hpp"
-#include "lockstep.hpp"
+#include "core/base/log.hpp"
+#include "core/base/reflect.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "net.hpp"
 
 using namespace mecoop;
@@ -74,7 +74,9 @@ void Load() {
         }
         g.store[tag] = layout;
     }
+    g.unreadable = ferror(f) != 0;
     fclose(f);
+    if (g.unreadable) Log("hotbar: WARNING the store %s was read in part only: it isn't overwritten", ToUtf8(StorePath()).c_str());
     Log("hotbar: the store read: %zu companions' layouts", g.store.size());
 }
 

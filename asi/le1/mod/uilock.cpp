@@ -13,13 +13,13 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/loader_guard.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "common/record.hpp"
-#include "flash.hpp"
+#include "core/base/loader_guard.hpp"
+#include "core/base/log.hpp"
+#include "core/base/objref.hpp"
+#include "core/lockstep/record.hpp"
+#include "core/ui/gfx.hpp"
 #include "net.hpp"
-#include "recorder.hpp"
+#include "recorder_items.hpp"
 #include "screens.hpp"
 
 using namespace mecoop;
@@ -199,14 +199,6 @@ char const* EndName(End end) {
         case End::Unowned: return "Unowned (no decision of the host's, no closer of ours)";
     }
     return "?";
-}
-
-Owned::Owned(char const* what) {
-    if (!g_owned++) g_ownedWhat = what;
-}
-
-Owned::~Owned() {
-    if (!--g_owned) g_ownedWhat = nullptr;
 }
 
 bool TakeEnd(UBioSFPanel const* panel, End* end) {
@@ -421,6 +413,12 @@ bool Wait(UBioSFPanel* panel, wchar_t const* note, bool passInput) {
     return false;
 }
 
+unsigned KeyUps(UBioSFPanel const* panel) {
+    for (Marked const& m : g_marks)
+        if (m.panel.Is(panel)) return m.events[6];
+    return 0;
+}
+
 bool IsWaiting(UBioSFPanel const* panel) {
     for (Marked const& m : g_marks)
         if (UBioSFPanel* p = m.panel.Held(); p && p == panel && m.waiting) return true;
@@ -472,4 +470,12 @@ UBioSFPanel* MarkedPanel(char const* tag) {
     return nullptr;
 }
 
+}
+
+storygame::HostsClosing::HostsClosing(char const* what) {
+    if (!uilock::g_owned++) uilock::g_ownedWhat = what;
+}
+
+storygame::HostsClosing::~HostsClosing() {
+    if (!--uilock::g_owned) uilock::g_ownedWhat = nullptr;
 }

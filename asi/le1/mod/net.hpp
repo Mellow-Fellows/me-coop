@@ -3,6 +3,11 @@
 // See LICENSE.md.
 #pragma once
 
+#include "core/session/handshake.hpp"
+#include "core/lockstep/game.hpp"
+#include "core/session/lobby.hpp"
+#include "core/session/way_out.hpp"
+
 #include <functional>
 #include <string>
 #include <variant>
@@ -12,6 +17,9 @@
 #include <vector>
 
 typedef struct _ENetHost ENetHost;
+namespace notice {
+struct Words;
+}
 
 class AActor;
 class ABioArtPlaceable;
@@ -33,46 +41,11 @@ constexpr int kSnapshotIntervalMs = 33;
 
 bool StartHost(bool anyInterface = false, uint16_t port = mecoop::proto::kDefaultPort);
 
-enum class StartError : unsigned char {
-    None,
-    LoaderOld,
-    UnsupportedBuild,
-    HooksMissing,
-    BadAddress,
-    NoSocket,
-};
-StartError LastStartError();
+mecoop::session::StartError LastStartError();
 
-struct RefusedJoin {
-    enum class Kind : unsigned char { None, Release, GameVersion, UnsupportedBuild, SessionFull } kind = Kind::None;
-    std::string theirs, ours;
-    std::string name;
-    std::string theirVersion;
-    bool theirsOlder = false;
-    int order = 0;
-};
+using RefusedJoin = mecoop::handshake::RefusedJoin;
 
-struct LobbyInfo {
-    bool hosting = false, joining = false;
-    bool partner = false;
-    int players = 0;
-    int admitted = 1;
-    bool waitingForLoad = false;
-    bool waitingForSave = false;
-    int pingMs = -1;
-    struct Player {
-        int slot = 0;
-        std::wstring name;
-        int pingMs = -1;
-    };
-    std::vector<Player> others;
-    unsigned short port = 0;
-    enum class Link { Connecting, Connected, Accepted, Refused, NoAnswer, Lost } link = Link::Connecting;
-    RefusedJoin refused;
-    std::string address;
-    bool byCode = false;
-};
-LobbyInfo Lobby();
+mecoop::session::LobbyInfo Lobby();
 bool SendMenu(mecoop::proto::MenuStart const& m);
 bool SendMenu(mecoop::proto::MenuInput const& m);
 bool SendMenu(mecoop::proto::MenuCareer const& m);
@@ -80,7 +53,6 @@ bool SendMenu(mecoop::proto::MenuTalents const& m);
 bool SendMenu(mecoop::proto::MenuPointer const& m);
 void HostCareerStartArrived();
 bool SendMenu(mecoop::proto::MenuPartnerInput const& m);
-bool SendPathQuery(mecoop::proto::PathQuery const& m);
 bool SendScreenRequest(mecoop::proto::ScreenRequest const& m);
 bool SendScreenAnswer(mecoop::proto::ScreenAnswer const& m);
 int RequestSlot();
@@ -88,10 +60,12 @@ bool SendMenuSound(mecoop::proto::MenuSound const& m);
 bool SendOwnName();
 bool SendAgree(mecoop::proto::Agree const& m);
 bool SendAgreeState(mecoop::proto::AgreeState const& m);
-uint32_t HostConversationRun();
 bool PartnerInOurWorld();
 bool PartnerResyncHeld();
 bool PlayerInOurWorld(int slot);
+std::vector<APawn*> PlayersCompanions();
+APawn* OurPlayedCompanion();
+void SendTaskKey(uint32_t interaction, uint8_t button);
 bool PlayerFollowsCreation(int slot);
 uint32_t PlayerWorldTag(int slot, uint8_t world);
 uint32_t PlayerEnteredTag(int slot);
@@ -103,10 +77,6 @@ constexpr int kNoCompanion = -1;
 bool StartJoin(std::string const& hostAddress, int squadIndex, std::string const& character = {},
                mecoop::proto::JoinStart start = mecoop::proto::JoinStart::HostSave, uint16_t port = mecoop::proto::kDefaultPort,
                ENetHost* via = nullptr);
-ENetHost* OpenJoinHost(uint16_t port = 0);
-void CloseJoinHost(ENetHost* host);
-std::string CodeRelease();
-uint16_t CodeProtocol();
 std::string RememberedCompanion();
 void Resync();
 void SetPossession(bool (*possessPawn)(APawn* pawn), bool (*release)(APawn* ours));
@@ -121,7 +91,6 @@ bool DesignerNoSave();
 void TestVanish();
 void TestFormat();
 void SetConditions(int latencyMs, int lossPercent);
-void SetReceiveConditions(std::string const& args);
 void SetTestUseOff(bool on);
 void SetTestBleedOutStays(bool on);
 void SetTestSaveCharacterUnblocked(bool on);
@@ -133,6 +102,8 @@ void SetTestNoPawn(bool on);
 void SetTestStartDelay(unsigned ms);
 void SetTestModVersion(std::string const& text);
 void SetTestProtocol(unsigned protocol);
+void SetTestGame(unsigned game);
+void SetTestGameProtocol(unsigned protocol);
 void JoinFromHostSave(char const* why);
 void SetTestRed(unsigned checks);
 void SetTestCoverRefused(unsigned applies);
@@ -159,7 +130,6 @@ bool RemotePausedByPauser();
 bool PartnerPaused();
 bool PartnerPausedByPanel(char const* panel);
 bool HackLinkUp();
-uint32_t OurWorldNumber();
 void PauseReportNow(int* playersOnly, int* sentPaused);
 bool WorldIsLive();
 bool SendHack(mecoop::proto::HackOpen const& m);
@@ -248,13 +218,7 @@ void ChooseCompanion(int slot, std::string const& tag, bool marked);
 bool PartnerPauseNotice(std::wstring* heading, std::wstring* line, bool* away);
 double RelayedCountdownUntilMs();
 bool CatchUpNotice(std::wstring* heading, std::wstring* line, std::wstring* hint);
-struct ConnectionWords {
-    std::wstring heading, line, hint;
-    char const* icon = "link";
-    bool important = false;
-    double countdownUntilMs = 0;
-};
-bool ConnectionNotice(ConnectionWords* words);
+bool ConnectionNotice(notice::Words* words);
 char const* CloseOurMenu(char const* why);
 bool PartnerMenuOpen();
 std::wstring PartnerPageNotice(char const* panel, int slot);
@@ -291,14 +255,7 @@ void WriteWeaponHeat(AActor* weapon, mecoop::proto::WeaponHeat const& in);
 ABioGrenade* GrenadeOf(APawn* holder);
 UObject* WeaponDamageAtPlace(APawn* holder, uint8_t place);
 UObject* PortArmsLeader(UObject* pawn, UObject* leader);
-void FollowHostClear(char const* where);
 void ControlsNow(char const* why);
-struct InputKept {
-    APlayerController* pc = nullptr;
-    unsigned char move = 0, look = 0, shareMove = 0, shareLook = 0;
-};
-InputKept KeepInput();
-void PutBackInput(InputKept const& k);
 bool ScriptOverride(UObject* self, FFrame* stack, void* result);
 void AimNode(UObject* node, bool after);
 
@@ -309,53 +266,24 @@ void OnSquadLoop(MECoopSquadLoop loop, UObject* conversation, bool before);
 UObject* ConversationTarget(UObject* conversation, UObject* owner, UObject* target);
 UObject* OnPlayerVariable(UObject* variable, UObject* value);
 bool OnSequenceUpdate(UObject* sequence, float deltaSeconds, uint32_t depth, MECoopSequenceUpdateFn* original, uint32_t* done);
-void AdmitSequence(UObject* sequence);
+void HostStepStarts(USequenceOp* op);
+void HostStepStarted(USequenceOp* op);
+bool LoadingMovieUp();
 
 void Tick();
 void FrameStart();
 void OnLoadGame(wchar_t const* file);
 void OnLoadGameReturn(wchar_t const* file, int result);
-void LevelStatesOwed();
 void OnMapLoad(FURL const* url, bool after, bool loaded);
 void OnMapLoadEntry(FURL const* url);
-char const* CauseText(mecoop::proto::WorldCause cause);
 
-uint32_t HostActorId(AActor* actor);
-void NoteNamedInNativeSpawn(AActor* actor);
-bool HostDestroyBegun(AActor* actor);
-void HostSendActorPath(uint64_t hash, std::string const& path);
-void HostScanSynced();
-void OnKismetSpawn(AActor* actor);
-bool HitKilled(AActor* target, bool wasDestroyed = false);
-bool ReplayingHostHit();
-void AfterUnitHits();
-void ApplyHostHit(AActor* target, mecoop::record::Hit const& hit, char const* why);
 void OnActorHidden(UObject* actor, bool hidden);
-void BeginHostCall();
-void EndHostCall();
-uint32_t ClientActorId(AActor* actor);
 bool InHostsTable(AActor* actor);
 uint32_t QuietActorId(AActor* actor);
 std::string PlaceKeyOf(AActor* actor, std::string const& ref);
-AActor* ClientSyncedActor(uint32_t id);
 bool AllowDestroy(UObject* actor, uintptr_t callerRva);
-struct OwnRemovalScope {
-    explicit OwnRemovalScope(AActor* actor);
-    ~OwnRemovalScope();
-    OwnRemovalScope(OwnRemovalScope const&) = delete;
-    OwnRemovalScope& operator=(OwnRemovalScope const&) = delete;
-};
-AActor* ClientSyncedNamed(uint32_t id);
-void HeldLevelUnloadAsked(std::string const& package);
-void LevelDeathsEnd(std::string const& package);
-bool PawnInListNow(std::string const& path);
-std::string ClientLevelActorPath(uint32_t id);
 bool WorldHereFor(uint8_t world);
-ABioTriggerStream* CurrentStreamTrigger();
-bool OpHooksCover(USequenceObject* object);
 
-bool ClientInSession();
-int OwnSlot();
 APawn* OtherPlayersCompanion();
 struct OtherPlayer {
     int slot = 0;
@@ -387,51 +315,19 @@ bool ClientOwnHackForm(uint32_t* interaction, bool* paused, bool* mission);
 bool ClientHackClosed(uint32_t interaction);
 bool HostWithPartner();
 bool Hosting(int* free = nullptr);
+mecoop::wayout::Held HeldNow();
+void LeaveWhileHeld();
 int SessionPlayers();
 bool IsHost();
 bool HostPartnerInOurWorld();
 bool HostLootToPending(UBioInventory* loot, char const* what);
 void HostOweHackLoot(ABioArtPlaceable* object, uint32_t interaction, int slot);
 void HandOverForSeat();
-void ApplyHostPlot(int kind, int index, uint32_t raw, bool evaluateAchievement);
-void ApplyHostSquad(uint32_t id, UObject* squad, bool member);
-void ApplyHostCollision(uint32_t id, uint8_t bits);
 void HostActorRemoved(AActor* actor);
-bool ClientPawnHasSquad(uint32_t id);
 bool AllowResurrect(UObject* pawn, uintptr_t callerRva);
-UObject* MakeOwnedSquad(uint32_t id, uint64_t nameHash, char const* className = nullptr);
-UObject* MakeHackedSquad(UObject* source);
-AController* OurCompanionForm(APawn** companion = nullptr);
-UObject* OurPlayerSquad();
-void BeginDrivenUnit();
-void EndDrivenUnit();
-void AfterReplayedPass(uint32_t pass);
-bool StepHeld(UObject* op);
 
-struct Effect {
-    std::variant<mecoop::proto::ActorAnnounce, mecoop::proto::ActorGone, mecoop::proto::ForcedMove, mecoop::proto::SpectateState,
-                 mecoop::proto::ActorDead, mecoop::proto::ConvStart, mecoop::proto::SyncDone,
-                 mecoop::proto::ActorDestroyed, mecoop::proto::ActorRevived, mecoop::proto::GameOver,
-                 mecoop::proto::StateCheck, mecoop::proto::ScriptDetail, mecoop::proto::ScriptFix, mecoop::proto::PlotState,
-                 mecoop::proto::PlaceableState, mecoop::proto::GameOptions, mecoop::proto::CompanionReleased, mecoop::proto::Progression,
-                 mecoop::proto::ControlOffer, mecoop::proto::ActorSpawned, mecoop::proto::ActorPath,
-                 mecoop::proto::CastImpact, mecoop::proto::StatusPut, mecoop::proto::Damage>
-        message;
-    uint8_t world = 0;
-};
-void ApplyEffect(Effect const& effect);
-void HostPassStarts();
 bool HostPlaceableState(mecoop::proto::PlaceableState const& m);
-void ApplyHostTrigger(ABioTriggerStream* trigger, int32_t hostState);
-void TraceMismatch(uint32_t pass, uint64_t place);
-void Diverged(char const* why, uint64_t place = 0);
 bool OurMissionHackOpened();
-bool DivergedHere(char const* why);
-void AfterReplay();
-bool ClientLoading();
-bool OurWorldLive();
-bool ClientAtStartPoint();
-void OnPaired(uint8_t hostWorld);
 
 bool OnProfileSave(int argument);
 
@@ -439,6 +335,5 @@ void GameStopped(char const* why);
 void GameCrashed();
 void GameExit();
 void FlushNow();
-void HostBlocksOnLoad(uint32_t pass);
 
 }

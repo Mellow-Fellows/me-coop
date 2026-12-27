@@ -15,38 +15,38 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/loader_guard.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "common/reflect.hpp"
+#include "core/base/loader_guard.hpp"
+#include "core/base/log.hpp"
+#include "core/session/names.hpp"
+#include "core/base/objref.hpp"
+#include "core/base/reflect.hpp"
 #include "common/protocol.hpp"
 #include "agree.hpp"
 #include "areamap.hpp"
 #include "bag.hpp"
 #include "codex.hpp"
-#include "counters.hpp"
-#include "flash.hpp"
+#include "core/base/counters.hpp"
+#include "core/ui/biosf.hpp"
 #include "hacks.hpp"
 #include "mako.hpp"
 #include "inventory.hpp"
 #include "loot.hpp"
 #include "journal.hpp"
 #include "kismetbox.hpp"
-#include "lockstep.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "menu.hpp"
 #include "msgbox.hpp"
 #include "menusound.hpp"
-#include "names.hpp"
 #include "text.hpp"
 #include "net.hpp"
 #include "notice.hpp"
 #include "readscreen.hpp"
-#include "recorder.hpp"
+#include "recorder_items.hpp"
 #include "shop.hpp"
 #include "slotcatch.hpp"
 #include "specialization.hpp"
 #include "uilock.hpp"
-#include "wrap.hpp"
+#include "core/base/wrap.hpp"
 
 using namespace mecoop;
 namespace R = mecoop::record;
@@ -190,11 +190,11 @@ struct Refusal {
 };
 Refusal const kSaveNote{[] { return text::W(text::Id::CantSaveGame); }, [] { return text::W(text::Id::OnlyHostSaves, {names::Host()}); }};
 Refusal const kLoadNote{[] { return text::W(text::Id::CantLoadSave); }, [] { return text::W(text::Id::OnlyHostLoads, {names::Host()}); }};
-Refusal const kPhotoNote{[] { return text::W(text::Id::CantUsePhotoMode); }, [] { return text::W(text::Id::NotDuringSession); }};
+Refusal const kPhotoNote{[] { return text::W(text::GameId::CantUsePhotoMode); }, [] { return text::W(text::GameId::NotDuringSession); }};
 Refusal const kInviteFullNote{[] { return text::W(text::Id::CantInvitePlayer); }, [] { return text::W(text::Id::SessionFull); }};
 int g_waitedSlot = 0;
-Refusal const kOptionsOnlyNote{[] { return text::W(text::Id::PlayerInOptions, {net::SlotName(g_waitedSlot)}); },
-                               [] { return text::W(text::Id::OptionsTooNothingElse); }};
+Refusal const kOptionsOnlyNote{[] { return text::W(text::GameId::PlayerInOptions, {net::SlotName(g_waitedSlot)}); },
+                               [] { return text::W(text::GameId::OptionsTooNothingElse); }};
 Refusal const* RefusedPage(int page) {
     if (page == kSavePage) return &kSaveNote;
     if (page == kLoadPage) return &kLoadNote;

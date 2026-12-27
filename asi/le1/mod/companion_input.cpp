@@ -8,13 +8,13 @@
 #include <iterator>
 
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/reflect.hpp"
-#include "flash.hpp"
+#include "core/base/log.hpp"
+#include "core/session/names.hpp"
+#include "core/base/reflect.hpp"
+#include "core/ui/biosf.hpp"
 #include "grenades.hpp"
-#include "lockstep.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "medigel.hpp"
-#include "names.hpp"
 #include "text.hpp"
 #include "notice.hpp"
 #include "net.hpp"

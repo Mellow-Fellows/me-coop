@@ -16,9 +16,22 @@ if(NOT ffdec_hash STREQUAL FFDEC_JAR_SHA256)
   message(FATAL_ERROR "${FFDEC_JAR} is not FFDec ${FFDEC_VERSION} (sha256 ${ffdec_hash})")
 endif()
 
+function(mecoop_movie_paths)
+  if(NOT MECOOP_GAME_BUILD_DIR)
+    message(FATAL_ERROR "flash_movie/draw_list outside a game's game.cmake")
+  endif()
+  set(ui "${MECOOP_GAME_BUILD_DIR}/ui" PARENT_SCOPE)
+  set(tool "${MECOOP_CORE_DIR}/ui/overlay/movie.py" PARENT_SCOPE)
+endfunction()
+
 function(flash_movie name script)
-  cmake_parse_arguments(PARSE_ARGV 2 arg "" "" "IMAGES")
-  set(out "${CMAKE_BINARY_DIR}/ui/${name}.inc")
+  cmake_parse_arguments(PARSE_ARGV 2 arg "" "" "FONTS;IMAGES")
+  mecoop_movie_paths()
+  set(out "${ui}/${name}.inc")
+  set(font_args)
+  foreach(font IN LISTS arg_FONTS)
+    list(APPEND font_args --font "${font}")
+  endforeach()
   set(image_args)
   set(image_files)
   foreach(image IN LISTS arg_IMAGES)
@@ -28,22 +41,23 @@ function(flash_movie name script)
   endforeach()
   add_custom_command(
     OUTPUT "${out}"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/ui"
-    COMMAND Python3::Interpreter "${CMAKE_SOURCE_DIR}/asi/le1/mod/ui/movie.py" --ffdec "${FFDEC_JAR}"
-            --script "${script}" --out "${out}" --swf "${CMAKE_BINARY_DIR}/ui/${name}.swf" ${image_args}
-    DEPENDS "${CMAKE_SOURCE_DIR}/asi/le1/mod/ui/movie.py" "${script}" ${image_files}
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${ui}"
+    COMMAND Python3::Interpreter "${tool}" --ffdec "${FFDEC_JAR}"
+            --script "${script}" --palette "${MECOOP_CORE_DIR}/ui/palette.hpp" --game-palette "${MECOOP_GAME_DIR}/game/palette.hpp" --out "${out}" --swf "${ui}/${name}.swf" ${font_args} ${image_args}
+    DEPENDS "${tool}" "${script}" "${MECOOP_CORE_DIR}/ui/palette.hpp" "${MECOOP_GAME_DIR}/game/palette.hpp" ${image_files}
     COMMENT "Flash movie ${name} (FFDec)"
     VERBATIM)
   set_property(GLOBAL APPEND PROPERTY MECOOP_FLASH_MOVIES "${out}")
 endfunction()
 
 function(draw_list name svg)
-  set(out "${CMAKE_BINARY_DIR}/ui/${name}_draw.inc")
+  mecoop_movie_paths()
+  set(out "${ui}/${name}_draw.inc")
   add_custom_command(
     OUTPUT "${out}"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/ui"
-    COMMAND Python3::Interpreter -B "${CMAKE_SOURCE_DIR}/asi/le1/mod/ui/movie.py" --draw-list "${name}=${svg}" --out "${out}"
-    DEPENDS "${CMAKE_SOURCE_DIR}/asi/le1/mod/ui/movie.py" "${svg}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${ui}"
+    COMMAND Python3::Interpreter -B "${tool}" --draw-list "${name}=${svg}" --out "${out}"
+    DEPENDS "${tool}" "${svg}"
     COMMENT "Drawing commands ${name} (${svg})"
     VERBATIM)
 endfunction()

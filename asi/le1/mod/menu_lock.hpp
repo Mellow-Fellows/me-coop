@@ -4,7 +4,7 @@
 #pragma once
 
 #include "LESDK/Headers.hpp"
-#include "flash.hpp"
+#include "core/ui/gfx.hpp"
 
 namespace menu_lock {
 

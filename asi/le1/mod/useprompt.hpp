@@ -7,6 +7,8 @@
 
 namespace useprompt {
 
+bool Talks(ABioPlayerController* pc, AActor* selection);
+
 bool ShepardOnly(ABioPlayerController* pc, AActor* selection);
 
 UObject* ShepardsUse(ABioArtPlaceable* placeable, bool cached);

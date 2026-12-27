@@ -12,15 +12,15 @@
 #include "LESDK/Headers.hpp"
 #include "agree.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "counters.hpp"
-#include "flash.hpp"
-#include "lockstep.hpp"
+#include "core/base/log.hpp"
+#include "core/base/objref.hpp"
+#include "core/base/counters.hpp"
+#include "core/ui/biosf.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "msgbox.hpp"
 #include "pickline.hpp"
 #include "screens.hpp"
-#include "wheellook.hpp"
+#include "core/ui/wheellook.hpp"
 
 using namespace mecoop;
 

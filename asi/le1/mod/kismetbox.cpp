@@ -16,19 +16,19 @@
 #include "LESDK/Headers.hpp"
 #include "agree.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "common/reflect.hpp"
-#include "flash.hpp"
-#include "counters.hpp"
-#include "kismet.hpp"
-#include "lockstep.hpp"
+#include "core/base/log.hpp"
+#include "core/session/names.hpp"
+#include "core/base/objref.hpp"
+#include "core/base/reflect.hpp"
+#include "core/ui/biosf.hpp"
+#include "core/base/counters.hpp"
+#include "core/lockstep/kismet.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "msgbox.hpp"
-#include "names.hpp"
 #include "net.hpp"
 #include "notice.hpp"
 #include "partyselect.hpp"
-#include "recorder.hpp"
+#include "recorder_items.hpp"
 #include "screens.hpp"
 #include "text.hpp"
 #include "uilock.hpp"
@@ -142,6 +142,7 @@ struct Credits {
     uint8_t world = 0;
     bool endHeld = false;
     bool skipPressed = false;
+    uint64_t scrolledUs = 0;
 } g_credits;
 constexpr uint8_t kCreditScrollComplete = 3, kCreditsCancel = 4;
 
@@ -404,6 +405,7 @@ void OnProcessEvent(UObject* self, UFunction* function, void* parms) {
         auto* const p = static_cast<UBioSFHandler_Credits_execHandleEvent_Parms*>(parms);
         if (p->nCommand != kCreditScrollComplete && p->nCommand != kCreditsCancel) return;
         if (p->nCommand == kCreditsCancel) g_credits.skipPressed = true;
+        else if (!g_credits.scrolledUs) g_credits.scrolledUs = rec::ClockUs64();
         if (!std::exchange(g_credits.endHeld, true))
             Log("kismetbox: our credits' own end (%s) held until the host's end", p->nCommand == kCreditsCancel ? "our skip" : "their scroll's end");
         p->nCommand = 0;
@@ -539,8 +541,13 @@ void ClientCreditsTick() {
     uint8_t world = 0;
     uint32_t pass = 0;
     if (!lockstep::ReplayedPass(&world, &pass) || world != g_credits.world) return void(g_credits = {});
-    if (std::exchange(g_credits.skipPressed, false) && CreditsHandler())
-        notice::Answer(text::W(text::Id::WaitingForPlayerToSkip, {names::Host()}), text::W(text::Id::OnlyHostSkipsCredits, {names::Host()}),
+    bool const skip = std::exchange(g_credits.skipPressed, false);
+    if ((!skip && !g_credits.scrolledUs) || !CreditsHandler()) return;
+    constexpr uint64_t kScrolledNoteAfterUs = 1000000;
+    if (g_credits.scrolledUs && rec::ClockUs64() - g_credits.scrolledUs >= kScrolledNoteAfterUs)
+        notice::Answer(text::W(text::Id::WaitingFor, {names::Host()}), text::W(text::GameId::StoryEndsWithTheirCredits), notice::kShortMs, {}, "info");
+    else if (skip)
+        notice::Answer(text::W(text::Id::WaitingForPlayerToSkip, {names::Host()}), text::W(text::GameId::OnlyHostSkipsCredits, {names::Host()}),
                        notice::kShortMs, {}, "info");
 }
 
@@ -682,7 +689,7 @@ bool ClientCopyOtherRule(proto::AgreeBox const& key, proto::AgreeBoxRule hostRul
 }
 
 void NoCopy(uint8_t world, uint32_t pass, char const* why) {
-    agree::StoryBoxMissing(world, pass, why);
+    agree::StoryBoxMissing(proto::AgreeBoxKind::StoryBox, world, pass, why);
 }
 
 bool ApplyUnitRuns(R::UnitRuns const& runs, uint32_t gap) {

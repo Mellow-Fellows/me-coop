@@ -4,7 +4,7 @@
 #include "pickline.hpp"
 
 #include "LESDK/Headers.hpp"
-#include "flash.hpp"
+#include "core/ui/gfx.hpp"
 
 namespace pickline {
 

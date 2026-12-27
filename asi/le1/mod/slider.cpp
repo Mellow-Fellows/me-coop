@@ -6,8 +6,8 @@
 #include <string>
 
 #include "LESDK/Headers.hpp"
-#include "common/log.hpp"
-#include "flash.hpp"
+#include "core/base/log.hpp"
+#include "core/ui/gfx.hpp"
 
 using namespace mecoop;
 

@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <string>
 
-#include "common/log.hpp"
+#include "core/base/log.hpp"
 #include "profileread.hpp"
 
 using namespace mecoop;

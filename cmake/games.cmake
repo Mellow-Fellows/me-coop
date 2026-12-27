@@ -4,15 +4,23 @@
 set(MECOOP_INPUTS_SHARED
   CMakeLists.txt
   asi/CMakeLists.txt
+  asi/core
   cmake
   third_party/LExSDKv2
   third_party/enet
   third_party/miniupnp
   third_party/libsodium)
 
-set(MECOOP_GAMES LE1)
-set(MECOOP_INPUTS_LE1
-  asi/le1)
+get_filename_component(mecoop_repo_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+file(GLOB mecoop_game_files RELATIVE "${mecoop_repo_root}/asi" "${mecoop_repo_root}/asi/*/game.cmake")
+list(SORT mecoop_game_files)
+set(MECOOP_GAMES "")
+foreach(mecoop_game_file IN LISTS mecoop_game_files)
+  get_filename_component(mecoop_game_folder "${mecoop_game_file}" DIRECTORY)
+  string(TOUPPER "${mecoop_game_folder}" mecoop_game)
+  list(APPEND MECOOP_GAMES "${mecoop_game}")
+  set(MECOOP_INPUTS_${mecoop_game} "asi/${mecoop_game_folder}")
+endforeach()
 
 function(mecoop_game_inputs game out)
   if(game STREQUAL "shared")

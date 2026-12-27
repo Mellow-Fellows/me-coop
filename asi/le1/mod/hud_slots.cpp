@@ -14,9 +14,9 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/loader_guard.hpp"
-#include "flash.hpp"
+#include "core/base/log.hpp"
+#include "core/base/loader_guard.hpp"
+#include "core/ui/gfx.hpp"
 #include "medigel.hpp"
 #include "menu_lock.hpp"
 #include "net.hpp"

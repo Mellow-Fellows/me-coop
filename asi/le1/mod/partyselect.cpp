@@ -15,24 +15,24 @@
 #include "LESDK/Headers.hpp"
 #include "agree.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "common/reflect.hpp"
-#include "flash.hpp"
+#include "core/base/log.hpp"
+#include "core/session/names.hpp"
+#include "core/base/objref.hpp"
+#include "core/base/reflect.hpp"
+#include "core/ui/biosf.hpp"
 #include "kismetbox.hpp"
-#include "lockstep.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "menusound.hpp"
 #include "msgbox.hpp"
-#include "names.hpp"
 #include "net.hpp"
 #include "notice.hpp"
-#include "moviedraw.hpp"
-#include "padicon.hpp"
+#include "core/ui/moviedraw.hpp"
+#include "core/ui/padicon.hpp"
 #include "pickline.hpp"
-#include "recorder.hpp"
+#include "recorder_items.hpp"
 #include "screens.hpp"
 #include "uilock.hpp"
-#include "wheellook.hpp"
+#include "core/ui/wheellook.hpp"
 #include "text.hpp"
 
 using namespace mecoop;
@@ -150,7 +150,7 @@ uint8_t InPartyOf(flash::Movie const& movie, unsigned members) {
     return bits;
 }
 
-Picture PictureOf(flash::Movie const& movie, unsigned members) {
+Picture PictureOf(flash::Movie const& movie) {
     Picture p;
     double const h = movie.Number("_root.nSelectedIndex", -1);
     p.highlight = h >= 0 && h < 32 ? static_cast<uint8_t>(h) : 0xFF;
@@ -324,7 +324,7 @@ bool MakeHint(flash::Movie const& m, bool pad) {
         moviedraw::TextIn(m, hint, "k", 2, html, &kw, &kh);
     }
     snprintf(html, sizeof html, "<font face='$AeroLight' size='%.0f' color='#CFE8F2'>", kHintFont);
-    moviedraw::TextIn(m, hint, "t", 3, std::string(html) + moviedraw::Html(text::W(text::Id::ChooseSquadMember)) + "</font>", &w, &h);
+    moviedraw::TextIn(m, hint, "t", 3, std::string(html) + moviedraw::Html(text::W(text::GameId::ChooseSquadMember)) + "</font>", &w, &h);
     if (!pad) moviedraw::Rect(m, hint, 0, 0, kKey, kKey, 1, 0x6FB8DC, 100, 0x143C55, 85);
     m.Set((hint + ".k._x").c_str(), flash::Value((kKey - kw) / 2 - 2)), m.Set((hint + ".k._y").c_str(), flash::Value((kKey - kh) / 2 - 2));
     m.Set((hint + ".t._x").c_str(), flash::Value(kKey + kKeyGap - 2)), m.Set((hint + ".t._y").c_str(), flash::Value((kKey - h) / 2 - 2));
@@ -858,7 +858,7 @@ UBioSFPanel* HostPicture(Picture* out) {
     UBioSFHandler_PartySelection* h = HandlerOf(screen);
     if (!screen || !h || !kismetbox::HostNotedScreen(&pass) || !MovieStarted(screen)) return nullptr;
     flash::Movie const movie = flash::Movie::Of(screen);
-    *out = PictureOf(movie, Members(h));
+    *out = PictureOf(movie);
     MarksShown(h, movie, out->marks);
     return screen;
 }

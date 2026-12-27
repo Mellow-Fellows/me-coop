@@ -9,7 +9,7 @@
 #include <string>
 
 #include "LESDK/Headers.hpp"
-#include "common/makename.hpp"
+#include "core/base/makename.hpp"
 
 namespace mecoop {
 

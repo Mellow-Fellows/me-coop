@@ -12,14 +12,14 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/reflect.hpp"
+#include "core/base/log.hpp"
+#include "core/base/reflect.hpp"
+#include "core/ui/pointers.hpp"
 #include "mirror.hpp"
 #include "net.hpp"
 #include "notice.hpp"
-#include "pointerimage.hpp"
 #include "pointing.hpp"
-#include "wheellook.hpp"
+#include "core/ui/wheellook.hpp"
 
 using namespace mecoop;
 
@@ -166,36 +166,14 @@ constexpr Rgb Of(uint32_t rgb) {
 
 struct CanvasFunctions {
     UClass* cls = nullptr;
-    UFunction* drawTile = nullptr;
     UFunction* project = nullptr;
     UFunction* line = nullptr;
 } g_canvasFunctions;
 
-bool FindCanvasFunctions(UCanvas* canvas) {
+void FindCanvasFunctions(UCanvas* canvas) {
     CanvasFunctions& f = g_canvasFunctions;
     if (f.cls != canvas->Class)
-        f.cls = canvas->Class, f.drawTile = FindFunction(canvas, L"DrawTile"), f.project = FindFunction(canvas, L"Project"),
-        f.line = FindFunction(canvas, L"Draw2DLine");
-    return f.drawTile;
-}
-
-void Pointer(UCanvas* canvas, float x, float y, uint32_t rgb) {
-    LARGE_INTEGER t0, t1, freq;
-    QueryPerformanceCounter(&t0);
-    pointerimage::Image const* im = pointerimage::Tinted(rgb);
-    if (!im) return;
-    float const left = std::round(x) - static_cast<float>(im->hotX), top = std::round(y) - static_cast<float>(im->hotY);
-    UCanvas_execDrawTile_Parms tile;
-    tile.Tex = canvas->DefaultTexture, tile.U = 0, tile.V = 0, tile.UL = 1, tile.VL = 1;
-    for (pointerimage::Rect const& r : im->rects) {
-        canvas->DrawColor.R = r.r, canvas->DrawColor.G = r.g, canvas->DrawColor.B = r.b, canvas->DrawColor.A = r.a;
-        canvas->CurX = left + r.x, canvas->CurY = top + r.y;
-        tile.XL = r.w, tile.YL = r.h;
-        ProcessEventAny(canvas, g_canvasFunctions.drawTile, &tile);
-    }
-    QueryPerformanceCounter(&t1);
-    QueryPerformanceFrequency(&freq);
-    pointerimage::NoteDraw(static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e6 / static_cast<double>(freq.QuadPart), im->rects.size());
+        f.cls = canvas->Class, f.project = FindFunction(canvas, L"Project"), f.line = FindFunction(canvas, L"Draw2DLine");
 }
 
 bool Project(UCanvas* canvas, float const at[3], float* x, float* y) {
@@ -222,7 +200,9 @@ void WideLine(UCanvas* canvas, float x1, float y1, float x2, float y2, Rgb c) {
 
 void PartnerCrosshair(UCanvas* canvas, int channel) {
     pointing::CrosshairMark m;
-    if (!pointing::PartnerCrosshair(channel, &m) || !FindCanvasFunctions(canvas) || !g_canvasFunctions.project || !g_canvasFunctions.line) return;
+    if (!pointing::PartnerCrosshair(channel, &m)) return;
+    FindCanvasFunctions(canvas);
+    if (!g_canvasFunctions.project || !g_canvasFunctions.line) return;
     float cx = 0, cy = 0, ax = 0, ay = 0, bx = 0, by = 0;
     float const alongX[3] = {m.at[0] + m.scale * m.armX[0], m.at[1] + m.scale * m.armX[1], m.at[2] + m.scale * m.armX[2]};
     float const alongY[3] = {m.at[0] + m.scale * m.armY[0], m.at[1] + m.scale * m.armY[1], m.at[2] + m.scale * m.armY[2]};
@@ -256,8 +236,8 @@ void Pointers(UCanvas* canvas, float ox, float oy) {
     float x = 0, y = 0;
     uint32_t rgb = 0;
     for (int c = 0; c < pointing::kChannels; ++c)
-        if (pointing::DrawPlace(c, canvas->ClipX, canvas->ClipY, &x, &y, &rgb) && FindCanvasFunctions(canvas)) Pointer(canvas, x - ox, y - oy, rgb);
-    if (pointing::HackDrawPlace(canvas->ClipX, canvas->ClipY, &x, &y, &rgb) && FindCanvasFunctions(canvas)) Pointer(canvas, x - ox, y - oy, rgb);
+        if (pointing::DrawPlace(c, canvas->ClipX, canvas->ClipY, &x, &y, &rgb)) pointers::Draw(canvas, x - ox, y - oy, rgb);
+    if (pointing::HackDrawPlace(canvas->ClipX, canvas->ClipY, &x, &y, &rgb)) pointers::Draw(canvas, x - ox, y - oy, rgb);
 }
 
 }
@@ -333,12 +313,12 @@ void OnProcessEvent(UObject* self, UFunction* function) {
     if (::notice::UiHidden()) return;
     if (g_stats && !pointing::SharedScreenUp()) Stats(canvas);
     float ox = 0, oy = 0;
-    pointing::CanvasOrigin(canvas->ClipX, canvas->ClipY, &ox, &oy);
+    pointers::CanvasOrigin(canvas->ClipX, canvas->ClipY, &ox, &oy);
     if (mirror::Following() || mirror::Leading()) {
         float x = 0, y = 0;
         uint32_t rgb = 0;
         for (unsigned i = 0; i < 3; ++i)
-            if (pointing::CreationDrawPlace(i, canvas->ClipX, canvas->ClipY, &x, &y, &rgb) && FindCanvasFunctions(canvas)) Pointer(canvas, x - ox, y - oy, rgb);
+            if (pointing::CreationDrawPlace(i, canvas->ClipX, canvas->ClipY, &x, &y, &rgb)) pointers::Draw(canvas, x - ox, y - oy, rgb);
         return;
     }
     for (int c = 0; c < pointing::kChannels; ++c) PartnerCrosshair(canvas, c);

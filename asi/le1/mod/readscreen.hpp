@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "LESDK/Headers.hpp"
-#include "common/record.hpp"
+#include "core/lockstep/record.hpp"
 
 namespace flash {
 class Movie;

@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "core/lockstep/game.hpp"
+
 class UBioSFPanel;
 
 namespace uilock {
@@ -24,6 +26,7 @@ void CatchOwn(UBioSFPanel* panel, Catch const& keep);
 void EndCatch(UBioSFPanel* panel, char const* why);
 bool Wait(UBioSFPanel* panel, wchar_t const* note, bool passInput = false);
 bool IsWaiting(UBioSFPanel const* panel);
+unsigned KeyUps(UBioSFPanel const* panel);
 
 struct Kept {
     std::string element;
@@ -41,13 +44,7 @@ void ReleaseAll(char const* why);
 
 enum class End { Load, Owned, Unowned };
 char const* EndName(End end);
-class Owned {
-public:
-    explicit Owned(char const* what);
-    ~Owned();
-    Owned(Owned const&) = delete;
-    Owned& operator=(Owned const&) = delete;
-};
+using Owned = storygame::HostsClosing;
 bool TakeEnd(UBioSFPanel const* panel, End* end);
 struct SharedMark {
     UBioSFPanel* panel = nullptr;

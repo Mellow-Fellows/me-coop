@@ -13,16 +13,16 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "common/reflect.hpp"
+#include "core/base/log.hpp"
+#include "core/session/names.hpp"
+#include "core/base/objref.hpp"
+#include "core/base/reflect.hpp"
 #include "casts.hpp"
 #include "grenades.hpp"
-#include "names.hpp"
 #include "text.hpp"
 #include "notice.hpp"
 #include "net.hpp"
-#include "wrap.hpp"
+#include "core/base/wrap.hpp"
 
 using namespace mecoop;
 
@@ -31,7 +31,7 @@ namespace {
 
 constexpr uintptr_t kCurrentValueRva = 0xc35ed0;
 constexpr unsigned char kCurrentValueBytes[] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x30, 0x8b, 0x41, 0x64, 0x48, 0x8b, 0xd9, 0xa8, 0x02};
-constexpr uint8_t kCasting = 1, kFinished = 4;
+constexpr uint8_t kFinished = 4;
 constexpr uint8_t kCombat = 1;
 
 enum : unsigned { kRewrite = 1, kRule = 2, kPoll = 4, kOrders = 8, kBorrow = 16, kWait = 32 };
@@ -202,7 +202,7 @@ bool WriteHostCooldown(UBioPower* p, char const* where) {
 }
 
 void SavingNote() {
-    notice::Answer(text::W(text::Id::CantHealDuringSave), text::W(text::Id::PlayerSavingGame, {names::Host()}), notice::kShortMs, text::W(text::Id::TryAgainInAMoment));
+    notice::Answer(text::W(text::GameId::CantHealDuringSave), text::W(text::GameId::PlayerSavingGame, {names::Host()}), notice::kShortMs, text::W(text::GameId::TryAgainInAMoment));
     Log("medigel: note on our screen: the host is saving");
 }
 

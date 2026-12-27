@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "common/record.hpp"
+#include "core/lockstep/record.hpp"
 
 class UBioSFHandler_Shop;
 class UBioSFPanel;

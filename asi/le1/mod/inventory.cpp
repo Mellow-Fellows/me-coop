@@ -10,14 +10,14 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "counters.hpp"
-#include "flash.hpp"
-#include "kismet.hpp"
+#include "core/base/log.hpp"
+#include "core/base/counters.hpp"
+#include "core/ui/biosf.hpp"
+#include "core/lockstep/kismet.hpp"
 #include "msgbox.hpp"
 #include "screens.hpp"
 #include "shop.hpp"
-#include "hoverglow.hpp"
+#include "core/ui/hoverglow.hpp"
 #include "slider.hpp"
 
 using namespace mecoop;

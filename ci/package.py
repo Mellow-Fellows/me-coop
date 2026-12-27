@@ -55,12 +55,12 @@ def pins():
 
 
 def supported_builds(src):
-    """asi/le1/mod/game_build.cpp's kSupported: (exe SHA-256, version) per game build the mod runs on."""
-    text = open(os.path.join(src, 'asi/le1/mod/game_build.cpp')).read()
-    block = re.search(r'kSupported\[\] = \{(.*?)\n\};', text, re.S)
+    """asi/le1/mod/net.cpp's kSupportedBuilds: (exe SHA-256, version) per game build the mod runs on."""
+    text = open(os.path.join(src, 'asi/le1/mod/net.cpp')).read()
+    block = re.search(r'kSupportedBuilds\[\] = \{(.*?)\n\};', text, re.S)
     builds = re.findall(r'\{"([0-9a-f]{64})", "(\d+(?:\.\d+){3})\b', block.group(1)) if block else []
     if len(builds) != 1:
-        die(f'kSupported lists {len(builds)} game builds, ci/pins.env one stock bink2w64.dll: map each build to its own')
+        die(f'kSupportedBuilds lists {len(builds)} game builds, ci/pins.env one stock bink2w64.dll: map each build to its own')
     return builds
 
 
@@ -99,7 +99,7 @@ def main():
 
     installed = {}
     for name, path in INSTALLED.items():
-        data = open(os.path.join(a.build, 'asi', name), 'rb').read()
+        data = open(os.path.join(a.build, 'asi', 'le1', name), 'rb').read()
         if data[:2] != b'MZ':
             die(f'{name} is not a Windows binary')
         installed[path] = data
@@ -160,7 +160,7 @@ def main():
 
     os.makedirs(os.path.join(a.out, 'symbols'))
     for pdb in ('MECoopLoader.pdb', 'MECoopMod.pdb'):
-        shutil.copyfile(os.path.join(a.build, 'asi', pdb), os.path.join(a.out, 'symbols', pdb))
+        shutil.copyfile(os.path.join(a.build, 'asi', 'le1', pdb), os.path.join(a.out, 'symbols', pdb))
 
 
 if __name__ == '__main__':

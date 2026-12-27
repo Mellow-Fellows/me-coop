@@ -7,7 +7,7 @@
 #include <string>
 
 #include "common/protocol.hpp"
-#include "common/record.hpp"
+#include "core/lockstep/record.hpp"
 
 class ABioArtPlaceable;
 class UBioInventory;

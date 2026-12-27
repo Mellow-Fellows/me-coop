@@ -12,18 +12,18 @@
 #include <vector>
 
 #include "LESDK/Headers.hpp"
-#include "common/makename.hpp"
+#include "core/base/makename.hpp"
 #include "common/engine.hpp"
-#include "common/loader_guard.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "common/reflect.hpp"
+#include "core/base/loader_guard.hpp"
+#include "core/base/log.hpp"
+#include "core/base/objref.hpp"
+#include "core/base/reflect.hpp"
 #include "doorfollow.hpp"
-#include "kismet.hpp"
-#include "lockstep.hpp"
+#include "core/lockstep/kismet.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "net.hpp"
-#include "recorder.hpp"
-#include "wrap.hpp"
+#include "recorder_items.hpp"
+#include "core/base/wrap.hpp"
 
 using namespace mecoop;
 

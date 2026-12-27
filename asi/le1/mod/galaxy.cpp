@@ -18,19 +18,19 @@
 #include "LESDK/Headers.hpp"
 #include "agree.hpp"
 #include "common/engine.hpp"
-#include "common/loader_guard.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "common/reflect.hpp"
-#include "counters.hpp"
-#include "flash.hpp"
-#include "lockstep.hpp"
+#include "core/base/loader_guard.hpp"
+#include "core/base/log.hpp"
+#include "core/session/names.hpp"
+#include "core/base/objref.hpp"
+#include "core/base/reflect.hpp"
+#include "core/base/counters.hpp"
+#include "core/ui/biosf.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "msgbox.hpp"
-#include "names.hpp"
 #include "net.hpp"
 #include "notice.hpp"
 #include "pointing.hpp"
-#include "recorder.hpp"
+#include "recorder_items.hpp"
 #include "screens.hpp"
 #include "uilock.hpp"
 
@@ -72,7 +72,6 @@ bool g_applying = false;
 bool g_partnerRun = false;
 uint8_t g_did = 0;
 unsigned g_lines = 0;
-uint32_t g_warned = 0;
 
 constexpr char kPressName[] = "_root.landOnPress";
 constexpr char kPressKept[] = "_root.mecoop_landOnPress";
@@ -557,6 +556,14 @@ void OnHostCommand(R::ScreenCommand const& command, uint8_t world, uint32_t gap,
         Log("galaxy: WARNING the host's galaxy map command %u at gap %u, and our map isn't up", command.command, gap);
         return diverge("the host's galaxy map command came, and our map isn't up");
     }
+    if (!command.command) Observe();
+    if (!command.command && g_map.commits < command.commits) {
+        Log("galaxy: WARNING the host's galaxy map made its level change %u (to level %u), ours %u, and nothing here brings it (level %d, zoom %.3f, "
+            "first half %u, closing planet %u, game mode %d, %u asked of it)",
+            command.commits, command.level, g_map.commits, c->m_nCurrentState, c->m_fZoomTime, c->m_bFirstStage ? 1u : 0u, h->m_bClosingPlanet ? 1u : 0u,
+            CurrentMode(), g_map.due);
+        return diverge("the host's galaxy map changed level, and nothing brings ours there");
+    }
     if (!command.command) {
         Log("galaxy: the host's level change %u (to level %u) at gap %u: ours is made (%u here)", command.commits, command.level, gap, g_map.commits);
         return;
@@ -645,7 +652,7 @@ void OnHostCommand(R::ScreenCommand const& command, uint8_t world, uint32_t gap,
         press ? "; through our movie's Land/Survey press" : "");
 }
 
-std::string HoldFor(R::ScreenCommand const& command) {
+std::string HoldFor(R::ScreenCommand const& command, bool first) {
     UBioSFPanel* panel = flash::FindPanel("GalaxyMap");
     UBioSFHandler_GalaxyMap* h = panel ? Handler(panel) : nullptr;
     UBioCameraBehaviorGalaxy* c = panel ? Camera() : nullptr;
@@ -662,15 +669,7 @@ std::string HoldFor(R::ScreenCommand const& command) {
     std::string const which = "the host's level change " + std::to_string(command.commits) + " on its galaxy map: ";
     if (coming && c->m_fZoomTime > 0 && c->m_bFirstStage) return which + "our zoom's first half is still running";
     if (coming && h->m_bClosingPlanet && c->m_nCurrentState == kPlanet) return which + "our planet panel is still closing (its zoom follows)";
-    if (g_warned != command.commits) {
-        g_warned = command.commits;
-        Log("galaxy: WARNING the host's galaxy map made its level change %u (to level %u), ours %u, and nothing here brings it (level %d, zoom %.3f, "
-            "first half %u, closing planet %u, game mode %d, %u asked of it)",
-            command.commits, command.level, g_map.commits, c->m_nCurrentState, c->m_fZoomTime, c->m_bFirstStage ? 1u : 0u, h->m_bClosingPlanet ? 1u : 0u,
-            CurrentMode(), g_map.due);
-    }
-    net::Diverged("the host's galaxy map changed level, and nothing brings ours there");
-    return which + "nothing here brings ours (a divergence)";
+    return first ? std::string() : which + "an item of the host's before it runs first";
 }
 
 void FillCheck(proto::MapCheck* out) {

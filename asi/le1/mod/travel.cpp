@@ -8,16 +8,16 @@
 #include <string>
 
 #include "LESDK/Headers.hpp"
-#include "common/makename.hpp"
+#include "core/base/makename.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/reflect.hpp"
+#include "core/base/log.hpp"
+#include "core/base/reflect.hpp"
 #include "galaxy.hpp"
-#include "lockstep.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "net.hpp"
-#include "recorder.hpp"
+#include "core/lockstep/recorder.hpp"
 #include "loot.hpp"
-#include "wrap.hpp"
+#include "core/base/wrap.hpp"
 
 using namespace mecoop;
 

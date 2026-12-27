@@ -14,7 +14,7 @@ This license is source available, not open source. It is one text for every Mell
 - **Licensor of the software (the Mellow Fellows):** Konstantin Köppe and Dominik König, jointly. "Mellow Fellows" is their shared name, not a company; the rights stay with them personally.
 - **The official repository:** https://github.com/Mellow-Fellows/me-coop
 - **Credit places:** the main menu's notice, the footer of the co-op screens, and the loading screens.
-- **The mark:** the file `asi/le1/mod/ui/mellow-fellows-mark.svg` and every drawing made from it.
+- **The mark:** the file `asi/core/ui/overlay/mellow-fellows-mark.svg` and every drawing made from it.
 - **Third-party notices:** the file `THIRD-PARTY-NOTICES.txt`.
 - **Contributors list:** the file `CONTRIBUTORS`.
 - **Not covered by this license:** the code in `third_party/` (see the third-party notices); Mass Effect Legendary Edition and its files; the platform parts.

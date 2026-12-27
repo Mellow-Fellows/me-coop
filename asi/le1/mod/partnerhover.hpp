@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-#include "common/record.hpp"
+#include "core/lockstep/record.hpp"
 
 class UBioSFPanel;
 

@@ -13,11 +13,12 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/loader_guard.hpp"
-#include "common/log.hpp"
-#include "common/reflect.hpp"
-#include "flash.hpp"
-#include "lockstep.hpp"
+#include "core/base/loader_guard.hpp"
+#include "core/base/log.hpp"
+#include "core/base/reflect.hpp"
+#include "core/ui/biosf.hpp"
+#include "core/lockstep/lockstep.hpp"
+#include "heldleave.hpp"
 #include "screens.hpp"
 #include "uilock.hpp"
 
@@ -128,7 +129,7 @@ void Look(UBioSFManager* manager) {
     for (unsigned i = 0; i < manager->m_lstPanels.Count() && i < 64; ++i) {
         UBioSFPanel* p = manager->m_lstPanels.GetData()[i];
         if (!p) continue;
-        g_seen.panels.push_back({p, TagText(p), FlagsOf(p), ZOf(p), ResourceOf(p), uilock::IsMarked(p)});
+        g_seen.panels.push_back({p, TagText(p), FlagsOf(p), ZOf(p), ResourceOf(p), uilock::IsMarked(p) || heldleave::Is(p)});
     }
 }
 

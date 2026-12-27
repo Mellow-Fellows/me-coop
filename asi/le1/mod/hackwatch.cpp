@@ -14,15 +14,15 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "counters.hpp"
-#include "flash.hpp"
+#include "core/base/log.hpp"
+#include "core/session/names.hpp"
+#include "core/base/objref.hpp"
+#include "core/base/counters.hpp"
+#include "core/ui/biosf.hpp"
 #include "hacks.hpp"
 #include "net.hpp"
-#include "names.hpp"
 #include "notice.hpp"
-#include "padicon.hpp"
+#include "core/ui/padicon.hpp"
 #include "pointing.hpp"
 
 using namespace mecoop;

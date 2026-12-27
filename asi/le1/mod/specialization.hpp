@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "boxlook.hpp"
+#include "core/ui/boxlook.hpp"
 #include "common/protocol.hpp"
 
 class UBioSFPanel;

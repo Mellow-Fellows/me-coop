@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <cstring>
 
-#include "common/log.hpp"
+#include "core/base/log.hpp"
 #include "common/module_api.hpp"
 
 using namespace mecoop;

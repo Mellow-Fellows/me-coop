@@ -14,27 +14,29 @@
 #include "agree.hpp"
 #include "areamap.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "common/placement.hpp"
+#include "core/base/log.hpp"
+#include "core/base/objref.hpp"
+#include "core/lockstep/placement.hpp"
 #include "common/protocol.hpp"
 #include "conversation.hpp"
-#include "flash.hpp"
+#include "core/ui/biosf.hpp"
+#include "core/ui/hoverglow.hpp"
+#include "core/ui/pointerimage.hpp"
+#include "core/ui/pointers.hpp"
 #include "galaxy.hpp"
 #include "hackwatch.hpp"
-#include "hoverglow.hpp"
 #include "kismetbox.hpp"
-#include "lockstep.hpp"
+#include "core/lockstep/lockstep.hpp"
 #include "minigame.hpp"
 #include "mirror.hpp"
 #include "net.hpp"
 #include "partnerhover.hpp"
 #include "partyselect.hpp"
-#include "pointerimage.hpp"
 #include "screens.hpp"
 #include "uilock.hpp"
 
 using namespace mecoop;
+using pointers::Drawn, pointers::EndDrawn, pointers::MoviePlace, pointers::PlaceOf;
 
 namespace pointing {
 
@@ -59,17 +61,8 @@ char const* ScreenName(proto::PointScreen s) {
                                                   : "none";
 }
 
-struct MoviePlace {
-    flash::StageTransform t{};
-    flash::MovieViewport v{};
-    bool Valid() const { return t.Valid() && v.Valid(); }
-    float PixelX(float stage) const { return t.PixelX(stage) + static_cast<float>(v.left); }
-    float PixelY(float stage) const { return t.PixelY(stage) + static_cast<float>(v.top); }
-};
-
-MoviePlace PlaceOf(UBioSFPanel* panel) {
-    flash::Movie const movie = flash::Movie::Of(panel);
-    return {movie.Transform(), movie.Viewport()};
+pointers::Pointer Of(proto::PanelPointer const& p) {
+    return {p.panel, p.shown, p.stageX, p.stageY};
 }
 
 struct Sent {
@@ -80,17 +73,6 @@ struct Sent {
     unsigned count = 0;
     unsigned offView = 0;
 } g_sent;
-
-struct Drawn {
-    bool draw = false;
-    float x = 0, y = 0;
-    MoviePlace place{};
-    std::string panel;
-    bool showing = false;
-    unsigned frames = 0;
-    bool badPlaceLogged = false;
-    float clipX = 0, clipY = 0;
-};
 
 struct Shown {
     bool have = false;
@@ -157,7 +139,7 @@ struct HackShown {
 } g_hack;
 
 struct CreationShown {
-    proto::PanelPointer p{};
+    pointers::Pointer p{};
     uint32_t rgb = 0;
     char const* whose = "";
     Drawn d;
@@ -173,22 +155,6 @@ struct CrosshairShown {
     char const* why = "";
     char const* name = "";
 } g_cross[kChannels];
-
-float g_viewW = 0, g_viewH = 0;
-bool g_canvasNoted = false;
-UClass* g_viewportClass = nullptr;
-UFunction* g_getViewportSize = nullptr;
-
-void ReadViewSize() {
-    UEngine* engine = GEngine ? *GEngine : nullptr;
-    UGameViewportClient* client = engine ? engine->GameViewport : nullptr;
-    if (!client) return;
-    if (client->Class != g_viewportClass) g_viewportClass = client->Class, g_getViewportSize = FindFunction(client, L"GetViewportSize");
-    if (!g_getViewportSize) return;
-    UGameViewportClient_execGetViewportSize_Parms size{};
-    ProcessEventAny(client, g_getViewportSize, &size);
-    g_viewW = size.out_ViewportSize.X, g_viewH = size.out_ViewportSize.Y;
-}
 
 void DropPartner(char const* why) {
     for (int slot = 1; slot <= kSlots; ++slot) {
@@ -245,22 +211,10 @@ std::string TagOf(UBioSFPanel* panel) {
     return name.size() > proto::kMaxMenuPanel ? std::string() : name;
 }
 
-bool PointerPlace(UBioSFPanel* panel, float* stageX, float* stageY, int* pixelX, int* pixelY) {
-    if (!panel || !panel->IsVisible || !panel->bMouseVisible) return false;
-    MoviePlace const m = PlaceOf(panel);
-    int mx = 0, my = 0;
-    if (!m.Valid() || !flash::ViewMouse(&mx, &my)) return false;
-    int const px = mx - m.v.left, py = my - m.v.top;
-    if (px < 0 || py < 0 || px >= m.v.width || py >= m.v.height) return false;
-    *pixelX = mx, *pixelY = my;
-    *stageX = m.t.StageX(static_cast<float>(px)), *stageY = m.t.StageY(static_cast<float>(py));
-    return true;
-}
-
 void ReadPointer(UBioSFPanel* panel, proto::PanelPointer* m) {
     m->panel = TagOf(panel);
     int px = 0, py = 0;
-    if (!m->panel.empty()) m->shown = PointerPlace(panel, &m->stageX, &m->stageY, &px, &py);
+    if (!m->panel.empty()) m->shown = pointers::OwnOver(panel, &m->stageX, &m->stageY, &px, &py);
 }
 
 proto::PanelPointer OwnPointer(UBioSFPanel** copy) {
@@ -270,7 +224,7 @@ proto::PanelPointer OwnPointer(UBioSFPanel** copy) {
     UBioSFPanel* panel = uilock::MarkedPanel(g_shown.host.pointer.panel.c_str());
     if (!panel) return p;
     p.panel = g_shown.host.pointer.panel, *copy = panel;
-    p.shown = PointerPlace(panel, &p.stageX, &p.stageY, &g_own.pixelX, &g_own.pixelY);
+    p.shown = pointers::OwnOver(panel, &p.stageX, &p.stageY, &g_own.pixelX, &g_own.pixelY);
     return p;
 }
 
@@ -330,34 +284,15 @@ proto::Pointing Compose(uint32_t run, UBioSFPanel** read) {
     return m;
 }
 
-void EndDrawn(Drawn* d, char const* whose, char const* why) {
-    if (d->showing) Log("pointing: %s pointer no longer shows over our %s (%s; drawn in %u frames)", whose, d->panel.c_str(), why, d->frames);
-    d->showing = false, d->frames = 0;
-}
-
-bool DrawOver(Drawn* d, char const* whose, UBioSFPanel* panel, proto::PanelPointer const& p, bool mark, char const* hides) {
-    if (!panel || !flash::IsOpen(panel)) return EndDrawn(d, whose, mark ? "its panel's mark ended" : "our panel is gone"), false;
-    if (!p.shown) return EndDrawn(d, whose, hides), false;
-    if (!panel->IsVisible) return EndDrawn(d, whose, "its panel is hidden here"), false;
-    MoviePlace const m = PlaceOf(panel);
-    if (!m.Valid()) {
-        if (!d->badPlaceLogged)
-            d->badPlaceLogged = true,
-            Log("pointing: WARNING our %s's movie has no stage transform or viewport (scale %.5f %.5f, viewport %d x %d): %s pointer isn't drawn",
-                p.panel.c_str(), m.t.sx, m.t.sy, m.v.width, m.v.height, whose);
-        return EndDrawn(d, whose, "no stage transform or viewport"), false;
-    }
-    if (d->showing && d->panel != p.panel) EndDrawn(d, whose, "another panel");
-    d->draw = true, d->x = m.PixelX(p.stageX), d->y = m.PixelY(p.stageY), d->place = m, d->panel = p.panel;
-    return true;
-}
+constexpr char const *kMarkEnded = "its panel's mark ended", *kPanelGone = "our panel is gone";
 
 void PointerFrame() {
     proto::Pointing const& h = g_shown.host;
     if (!g_shown.have || h.pointer.panel.empty()) return EndDrawn(&g_shown.d, "the host's", "no pointer of the host's");
     UBioSFPanel* designer = h.screen == proto::PointScreen::Minigame ? minigame::OurPanel() : nullptr;
     bool const ours = designer && TagOf(designer) == h.pointer.panel;
-    DrawOver(&g_shown.d, "the host's", ours ? designer : uilock::MarkedPanel(h.pointer.panel.c_str()), h.pointer, !ours, "the host's game hides it there");
+    pointers::Over(&g_shown.d, "the host's", ours ? designer : uilock::MarkedPanel(h.pointer.panel.c_str()), Of(h.pointer), ours ? kPanelGone : kMarkEnded,
+                   "the host's game hides it there");
 }
 
 void PartnerFrame(int slot) {
@@ -367,24 +302,8 @@ void PartnerFrame(int slot) {
     if (!g.have || p.panel.empty())
         return EndDrawn(&g.d, whose, slot == 2 ? "no pointer of player 3's over a copy" : "no pointer of player 2's over a copy");
     if (!g_sent.have || g_sent.last.pointer.panel != p.panel) return EndDrawn(&g.d, whose, "our picture no longer names its panel");
-    DrawOver(&g.d, whose, g_sent.panel.Held(), p, false,
-             slot == 2 ? "player 3's game hides it there, or it is off its copy" : "player 2's game hides it there, or it is off its copy");
-}
-
-bool Place(Drawn* d, char const* whose, proto::PanelPointer const& p, float clipX, float clipY, float* x, float* y) {
-    if (!d->draw) return false;
-    d->clipX = clipX, d->clipY = clipY;
-    if (!d->showing) {
-        MoviePlace const& m = d->place;
-        Log("pointing: %s pointer shows over our %s at stage %.1f %.1f: our pixel %.1f %.1f (canvas %.0f x %.0f, the movie's transform %.5f %.5f "
-            "%.2f %.2f, its viewport %d %d %d x %d)",
-            whose, d->panel.c_str(), p.stageX, p.stageY, d->x, d->y, clipX, clipY, m.t.sx, m.t.sy, m.t.ox, m.t.oy, m.v.left, m.v.top, m.v.width,
-            m.v.height);
-        d->showing = true, d->frames = 0;
-    }
-    ++d->frames;
-    *x = d->x, *y = d->y;
-    return true;
+    pointers::Over(&g.d, whose, g_sent.panel.Held(), Of(p), kPanelGone,
+                   slot == 2 ? "player 3's game hides it there, or it is off its copy" : "player 2's game hides it there, or it is off its copy");
 }
 
 void RelayParts(proto::Pointing* m) {
@@ -628,7 +547,7 @@ void HackFrame() {
     int hacker = 0;
     if (!hackwatch::PartnerPointer(&view, &p, &hacker)) return EndDrawn(&g_hack.d, g_hack.whose, "no intro of another player's hack shown here");
     g_hack.whose = hacker ? Whose(hacker) : "the host's", g_hack.rgb = hacker ? wheellook::PlayerRgb(hacker) : wheellook::kShepardRgb, g_hack.p = p;
-    DrawOver(&g_hack.d, g_hack.whose, view, p, false, "the hacker's game shows none there");
+    pointers::Over(&g_hack.d, g_hack.whose, view, Of(p), kPanelGone, "the hacker's game shows none there");
 }
 
 bool CreationMirrored() {
@@ -651,8 +570,12 @@ void CreationFrame() {
         }
         c.whose = m.whose, c.rgb = m.rgb;
         c.p.panel = m.panel, c.p.shown = true, c.p.stageX = m.stageX, c.p.stageY = m.stageY;
+        if (pointers::UnderBox(m.panel.c_str())) {
+            EndDrawn(&c.d, c.whose, pointers::kUnderBox);
+            continue;
+        }
         UBioSFPanel* const panel = flash::FindPanel(m.panel.c_str());
-        DrawOver(&c.d, c.whose, panel, c.p, false, "");
+        pointers::Over(&c.d, c.whose, panel, c.p, kPanelGone, "");
         unsigned const channel = leading ? i - 1 : i == 0 ? 0 : 1;
         if (channel < std::size(hovers) && panel && flash::IsOpen(panel)) hovers[channel] = {panel, m.stageX, m.stageY, m.rgb};
     }
@@ -666,7 +589,7 @@ void FrameStart() {
     for (Partner& p : g_partners) p.d.draw = false;
     for (CrosshairShown& c : g_cross) c.draw = false;
     for (CreationShown& c : g_creation) c.d.draw = false;
-    ReadViewSize();
+    pointers::ReadView();
     bool const up = lockstep::Driven() ? uilock::AnySharedMark()
                                        : g_sent.have && (g_sent.last.screen == proto::PointScreen::Menu || g_sent.last.screen == proto::PointScreen::PartySelect ||
                                                          g_sent.last.screen == proto::PointScreen::GalaxyMap || g_sent.last.screen == proto::PointScreen::Box);
@@ -698,7 +621,7 @@ static void ThirdFrame() {
     partnerhover::Partner(1, copy && flash::IsOpen(copy) ? copy : nullptr, t.slot ? t.hoverList : proto::kNoHover, t.hoverRow, rgb);
     if (!t.slot || !t.have || t.latest.panel.empty()) return EndDrawn(&t.d, whose, "no pointer of the other player's over a copy");
     if (!g_shown.have || h.pointer.panel != t.latest.panel) return EndDrawn(&t.d, whose, "the host's picture no longer names its panel");
-    DrawOver(&t.d, whose, copy, t.latest, true, "its game hides it there, or it is off its copy");
+    pointers::Over(&t.d, whose, copy, Of(t.latest), kMarkEnded, "its game hides it there, or it is off its copy");
 }
 
 static void Frame() {
@@ -792,34 +715,27 @@ bool OtherPlayerWheel(wheellook::Arrow* arrow, uint32_t* rgb) {
     return true;
 }
 
-void CanvasOrigin(float clipX, float clipY, float* x, float* y) {
-    *x = g_viewW > clipX ? (g_viewW - clipX) / 2 : 0, *y = g_viewH > clipY ? (g_viewH - clipY) / 2 : 0;
-    if ((*x || *y) && !g_canvasNoted)
-        g_canvasNoted = true, Log("pointing: our canvas %.0f x %.0f is the view's centre (%.0f x %.0f): our draws placed in the view's pixels go %.0f, %.0f less", clipX, clipY,
-                                  g_viewW, g_viewH, *x, *y);
-}
-
 bool DrawPlace(int channel, float clipX, float clipY, float* x, float* y, uint32_t* rgb) {
     if (channel < 0 || channel >= kChannels) return false;
-    if (channel == 0 && g_shown.d.draw) return *rgb = wheellook::kShepardRgb, Place(&g_shown.d, "the host's", g_shown.host.pointer, clipX, clipY, x, y);
+    if (channel == 0 && g_shown.d.draw) return *rgb = wheellook::kShepardRgb, pointers::Place(&g_shown.d, "the host's", Of(g_shown.host.pointer), clipX, clipY, x, y);
     if (channel == 1 && g_third.d.draw)
-        return *rgb = wheellook::PlayerRgb(g_third.slot), Place(&g_third.d, Whose(g_third.slot), g_third.latest, clipX, clipY, x, y);
+        return *rgb = wheellook::PlayerRgb(g_third.slot), pointers::Place(&g_third.d, Whose(g_third.slot), Of(g_third.latest), clipX, clipY, x, y);
     Partner& p = g_partners[channel];
-    return *rgb = wheellook::PlayerRgb(channel + 1), Place(&p.d, Whose(channel + 1), p.latest, clipX, clipY, x, y);
+    return *rgb = wheellook::PlayerRgb(channel + 1), pointers::Place(&p.d, Whose(channel + 1), Of(p.latest), clipX, clipY, x, y);
 }
 
 bool OwnPointerOver(UBioSFPanel* panel, float* stageX, float* stageY, int* pixelX, int* pixelY) {
-    return PointerPlace(panel, stageX, stageY, pixelX, pixelY);
+    return pointers::OwnOver(panel, stageX, stageY, pixelX, pixelY);
 }
 
 bool CreationDrawPlace(unsigned i, float clipX, float clipY, float* x, float* y, uint32_t* rgb) {
-    if (i >= std::size(g_creation) || !Place(&g_creation[i].d, g_creation[i].whose, g_creation[i].p, clipX, clipY, x, y)) return false;
+    if (i >= std::size(g_creation) || !pointers::Place(&g_creation[i].d, g_creation[i].whose, g_creation[i].p, clipX, clipY, x, y)) return false;
     *rgb = g_creation[i].rgb;
     return true;
 }
 
 bool HackDrawPlace(float clipX, float clipY, float* x, float* y, uint32_t* rgb) {
-    if (!Place(&g_hack.d, g_hack.whose, g_hack.p, clipX, clipY, x, y)) return false;
+    if (!pointers::Place(&g_hack.d, g_hack.whose, Of(g_hack.p), clipX, clipY, x, y)) return false;
     *rgb = g_hack.rgb;
     return true;
 }
@@ -878,7 +794,7 @@ void Command(std::string const& arg) {
         "colour 0x%06x",
         g_hack.p.panel.empty() ? "hack view" : g_hack.p.panel.c_str(), g_hack.whose, g_hack.p.shown ? "shown" : "hidden", g_hack.p.stageX,
         g_hack.p.stageY, k.draw && k.showing ? "yes" : "no", k.x, k.y, k.clipX, k.clipY, k.frames, g_hack.rgb);
-    Log("pointing: %s; the view %.0f x %.0f", pointerimage::Status().c_str(), g_viewW, g_viewH);
+    Log("pointing: %s; the view %.0f x %.0f", pointerimage::Status().c_str(), pointers::ViewW(), pointers::ViewH());
 }
 
 }

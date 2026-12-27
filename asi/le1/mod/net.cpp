@@ -5,14 +5,18 @@
 #include "animbranch.hpp"
 #include "progression.hpp"
 #include "bag.hpp"
-#include "classkey.hpp"
-#include "counters.hpp"
+#include "core/base/classkey.hpp"
+#include "core/base/counters.hpp"
 #include "cover.hpp"
 #include "gear.hpp"
 #include "mirror.hpp"
-#include "collect.hpp"
-#include "reach.hpp"
-#include "seal.hpp"
+#include "core/lockstep/brake.hpp"
+#include "core/lockstep/check.hpp"
+#include "core/lockstep/collect.hpp"
+#include "core/lockstep/ladder.hpp"
+#include "core/net/link.hpp"
+#include "core/net/seal.hpp"
+#include "core/session/names.hpp"
 
 #include <winsock2.h>
 #include <windows.h>
@@ -40,23 +44,24 @@
 #include <vector>
 
 #include "LESDK/Headers.hpp"
-#include "common/makename.hpp"
+#include "core/base/makename.hpp"
 #include "common/engine.hpp"
-#include "common/loader_guard.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
-#include "common/placement.hpp"
+#include "core/base/loader_guard.hpp"
+#include "core/base/log.hpp"
+#include "game/engine_table.hpp"
+#include "core/base/objref.hpp"
+#include "core/lockstep/placement.hpp"
 #include "common/protocol.hpp"
-#include "common/reflect.hpp"
+#include "core/base/reflect.hpp"
 #include "blockbox.hpp"
 #include "agree.hpp"
 #include "aicosmetics.hpp"
 #include "areamap.hpp"
 #include "conversation.hpp"
 #include "common/module_api.hpp"
-#include "flash.hpp"
+#include "core/ui/biosf.hpp"
 #include "focus.hpp"
-#include "game_build.hpp"
+#include "core/session/game_build.hpp"
 #include "galaxy.hpp"
 #include "hud_slots.hpp"
 #include "impact.hpp"
@@ -64,24 +69,45 @@
 #include "hacks.hpp"
 #include "codex.hpp"
 #include "journal.hpp"
-#include "kismet.hpp"
+#include "core/lockstep/kismet.hpp"
+#include "kismet_reach.hpp"
 #include "mako.hpp"
 #include "shots.hpp"
+#include "stepgame.hpp"
+#include "core/lockstep/stephooks.hpp"
+#include "core/lockstep/stream.hpp"
 #include "kismetbox.hpp"
 #include "loot.hpp"
 #include "partyselect.hpp"
-#include "netsim.hpp"
-#include "names.hpp"
+#include "core/net/netsim.hpp"
+#include "core/net/reach.hpp"
+#include "core/session/copies.hpp"
+#include "core/session/handshake.hpp"
+#include "core/session/heartbeat.hpp"
+#include "core/session/host_saves.hpp"
+#include "core/session/inbox.hpp"
+#include "core/session/loss.hpp"
+#include "core/session/outbox.hpp"
+#include "core/session/players.hpp"
+#include "core/session/roster.hpp"
+#include "core/session/silence.hpp"
+#include "core/session/unseen_rule.hpp"
+#include "core/ui/menuwords.hpp"
 #include "text.hpp"
+#include "core/ui/link_notice.hpp"
 #include "notice.hpp"
 #include "optionspage.hpp"
 #include "profileread.hpp"
 #include "inventory.hpp"
-#include "levelstate.hpp"
-#include "levels.hpp"
+#include "core/lockstep/levelstate.hpp"
+#include "core/base/levels.hpp"
 #include "loadscreen.hpp"
-#include "lockstep.hpp"
-#include "matinee.hpp"
+#include "core/lockstep/lockstep.hpp"
+#include "core/lockstep/matinee.hpp"
+#include "core/lockstep/movers.hpp"
+#include "core/lockstep/rider_rule.hpp"
+#include "core/lockstep/riders.hpp"
+#include "core/lockstep/staged.hpp"
 #include "casts.hpp"
 #include "statuses.hpp"
 #include "grenades.hpp"
@@ -91,89 +117,45 @@
 #include "overlay.hpp"
 #include "physobj.hpp"
 #include "doorfollow.hpp"
+#include "ownsteps.hpp"
 #include "placeable.hpp"
 #include "pointing.hpp"
 #include "travel.hpp"
-#include "recorder.hpp"
+#include "recorder_items.hpp"
 #include "readscreen.hpp"
 #include "screens.hpp"
-#include "version.hpp"
+#include "heldleave.hpp"
+#include "core/session/version.hpp"
 #include "useprompt.hpp"
-#include "wrap.hpp"
+#include "core/base/wrap.hpp"
 
 using namespace mecoop;
 
 namespace net {
-
-constexpr double kStallCountdownMs = 30000;
-constexpr uint32_t kPeerTimeoutMargin = 15000;
-constexpr uint32_t kPeerTimeoutMs = static_cast<uint32_t>(kStallCountdownMs) + kPeerTimeoutMargin;
-extern unsigned g_testHostWaitS;
-uint32_t PeerTimeoutMs() {
-    uint32_t const test = g_testHostWaitS * 1000u + kPeerTimeoutMargin;
-    return test > kPeerTimeoutMs ? test : kPeerTimeoutMs;
-}
 
 namespace {
 unsigned g_playerVariableSwaps = 0;
 
 constexpr int kStateCheckIntervalMs = 2000;
 int g_checkEveryMs = 0;
-unsigned g_testRedChecks = 0;
 unsigned g_testCoverRefused = 0;
 unsigned g_testNoClear = 0;
 unsigned g_testPauseSkip = 0, g_testPauseSkipLeft = 0, g_testPauseSkipAnswers = 0;
 uint32_t g_testNoBase = 0;
-bool g_testCut = false;
-struct Heard {
-    ENetHost const* host = nullptr;
-    enet_uint32 address = 0;
-    enet_uint16 port = 0;
-    enet_uint32 atMs = 0;
-};
-Heard g_heard[8];
-void NoteHeard(ENetHost* host) {
-    Heard* slot = nullptr;
-    for (Heard& h : g_heard)
-        if (h.host == host && h.address == host->receivedAddress.host && h.port == host->receivedAddress.port) slot = &h;
-    if (!slot)
-        for (Heard& h : g_heard)
-            if (!slot || h.atMs < slot->atMs || !h.host) slot = &h;
-    *slot = {host, host->receivedAddress.host, host->receivedAddress.port, enet_time_get()};
-}
-int ENET_CALLBACK Intercept(ENetHost* host, ENetEvent*) {
-    if (reach::OnDatagram(host)) return 1;
-    if (g_testCut) return 1;
-    if (seal::Open(host)) return 1;
-    NoteHeard(host);
-    return 0;
-}
-uint32_t HeardSilentMs(ENetHost const* host, ENetPeer const* peer) {
-    for (Heard const& h : g_heard)
-        if (h.host == host && h.address == peer->address.host && h.port == peer->address.port) {
-            uint32_t const silent = enet_time_get() - h.atMs;
-            return silent >= 86400000 ? 0 : silent;
-        }
-    return 0;
-}
 double g_hostLoadingAtMs = 0;
 double g_hostLoadingSinceMs = 0;
-ENetHost* CreatedHost(ENetHost* host) {
-    if (!host) return nullptr;
-    if (!seal::Attach(host)) return enet_host_destroy(host), nullptr;
-    host->intercept = Intercept;
-    return host;
+bool HostRole() {
+    return link::CurrentRole() == link::Role::Host;
 }
-void DestroyHost(ENetHost* host) {
-    seal::Detach(host);
-    enet_host_destroy(host);
+bool PlayerRole() {
+    return link::CurrentRole() == link::Role::Player;
 }
 constexpr float kCompanionFarUnits = 3000;
 constexpr int kInterpolationDelayMs = 100;
 constexpr int kOffsetWindowMs = 3000;
 constexpr int kApplyIntervalMs = 8;
 constexpr uint32_t kShepardId = 1;
-constexpr float kRoundingUnits = 0.1f;
+constexpr float kRoundingUnits = movers::kRoundingUnits;
 
 double NowMs() {
     static LARGE_INTEGER freq = [] {
@@ -185,6 +167,7 @@ double NowMs() {
     QueryPerformanceCounter(&t);
     return static_cast<double>(t.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
 }
+double OurClockMs() { return NowMs(); }
 
 std::string PathOf(UObject* object) {
     std::string full = FullName(object);
@@ -198,9 +181,7 @@ ABioWorldInfo* World() {
 }
 
 float GameTime() {
-    APlayerController* pc = LocalPlayerController();
-    AWorldInfo* w = pc ? pc->WorldInfo : nullptr;
-    return w ? w->GameTimeSeconds : -1;
+    return rec::StoryNow();
 }
 
 template <typename F>
@@ -353,7 +334,7 @@ void CoverStateOf(APawn* pawn, bool oursToDrive, proto::ActorState& s);
 uint32_t HostIdOf(AActor* actor);
 bool IsDead(APawn* pawn);
 void NoteOwnShot(uint32_t id, AActor* weapon, proto::ShotAim const* shot);
-void SendShotAims(ENetPeer* peer, std::vector<proto::ActorState> const& states);
+void SendShotAims(link::Conn peer, std::vector<proto::ActorState> const& states);
 
 FRotator RotatorTo(float dx, float dy, float dz) {
     constexpr float kUnits = 32768.0f / 3.14159265f;
@@ -768,23 +749,21 @@ struct Snapshot {
     }
 };
 
-struct Placement {
-    uint32_t baseKey = 0;
-    FVector place{};
-};
+using Placement = riders::Place;
 
 struct SampleOf {
     uint8_t kismetWorld = 0;
     uint32_t pass = 0;
+    staged::At from{};
     uint32_t snapshot = 0;
     float desiredSpeed = -1;
     bool sprint = false;
 };
 
-AActor* MoverHere(uint32_t key);
-bool WorldOf(Placement const& at, FVector* world);
+using riders::WorldOf;
 void MoverAbsent(APawn* pawn, uint32_t key, SampleOf const& of, uint32_t id, char const* who);
-void FillMoverPlaces(std::vector<proto::MoverPlace>* out);
+struct DrivenHold;
+bool SceneHolds(APawn* pawn, DrivenHold& h, Placement const& at, SampleOf const& of);
 uint16_t ClientPlacementDiffers(proto::StateCheck const& msg);
 struct InputShare;
 extern InputShare g_share;
@@ -795,9 +774,6 @@ void InputShareNewWorld();
 void RecordDrivenBase(uint32_t id, APawn* pawn, uint32_t sampledKey);
 void DropDrivenBase(uint32_t id);
 void FillPlace(APawn* pawn, float place[3], uint32_t* baseKey);
-uint32_t NamedKeyOf(AActor* base);
-Placement PlaceNow(APawn* pawn);
-bool PlaceIn(APawn* pawn, uint32_t key, FVector* place);
 
 struct Delayed {
     double releaseMs;
@@ -875,7 +851,7 @@ struct Interp {
             if (physics)
                 *physics = a->physics == proto::kPhysicsInterpolating || b->physics == proto::kPhysicsInterpolating ? proto::kPhysicsInterpolating : b->physics;
             if (of)
-                of->kismetWorld = buffer[i + 1].kismetWorld, of->pass = buffer[i + 1].pass, of->snapshot = buffer[i + 1].sequence,
+                of->from = {buffer[i].kismetWorld, buffer[i].pass}, of->kismetWorld = buffer[i + 1].kismetWorld, of->pass = buffer[i + 1].pass, of->snapshot = buffer[i + 1].sequence,
                 of->desiredSpeed = b->desiredSpeed, of->sprint = b->sprint;
             return true;
         }
@@ -887,7 +863,7 @@ struct Interp {
                 rot->Pitch = s->rotation[0], rot->Yaw = s->rotation[1], rot->Roll = s->rotation[2];
                 *vel = {};
                 if (physics) *physics = s->physics;
-                if (of) of->kismetWorld = it->kismetWorld, of->pass = it->pass, of->snapshot = it->sequence, of->desiredSpeed = s->desiredSpeed, of->sprint = s->sprint;
+                if (of) of->from = {it->kismetWorld, it->pass}, of->kismetWorld = it->kismetWorld, of->pass = it->pass, of->snapshot = it->sequence, of->desiredSpeed = s->desiredSpeed, of->sprint = s->sprint;
                 if (s->sprint && sprintHolds++ < 10)
                     Log("net: actor %u's newest state held while it sprints (%.0f ms past its snapshot's time)", id, renderTime - it->hostTimeMs);
                 ++held;
@@ -904,8 +880,8 @@ struct HostActor {
     proto::ActorKind kind;
     uint8_t squadIndex;
     std::string path;
-    std::string tag;
-    ObjRef<> squadSent;
+    std::string tag{};
+    ObjRef<> squadSent{};
     bool squadKnown = false;
     bool memberSent = false;
     bool collisionKnown = false;
@@ -968,6 +944,7 @@ struct ClientActor {
     uint8_t hostPhysics = 0;
     uint8_t hostCollision = 0;
     bool collisionKnown = false;
+    ObjRef<APawn> collisionOn;
     uint8_t hostKismetWorld = 0;
     uint32_t hostPass = 0;
     bool goneHidden = false;
@@ -1006,32 +983,6 @@ struct Rate {
 struct DrivenAim {
     FRotator aim;
     unsigned frame;
-};
-struct CopiesOut {
-    struct Recent {
-        uint32_t number = 0;
-        std::vector<uint8_t> packet;
-        double lastMs = 0;
-        unsigned copies = 0;
-    };
-    uint32_t connectID = 0;
-    uint32_t next = 0;
-    std::deque<Recent> recent;
-};
-struct CopiesIn {
-    uint32_t fromEnet = 0;
-    uint32_t next = 0;
-    std::map<uint32_t, std::vector<uint8_t>> ahead;
-    struct Taken {
-        uint32_t number;
-        uint64_t hash;
-        double ms;
-    };
-    std::deque<Taken> taken;
-    bool off = false;
-    unsigned received = 0, takenCount = 0, takenTotal = 0, stale = 0, held = 0;
-    double gainedSum = 0, gainedMax = 0;
-    unsigned gained = 0;
 };
 struct HostOptionsSent {
     uint32_t world = 0;
@@ -1097,12 +1048,12 @@ struct ClientUse {
     bool paused = false;
 };
 constexpr int kSlots = net::kPlayerSlots;
+static_assert(kSlots == session::kSlots, "net.hpp's number for the other files is the session's");
 
 struct Corpse {
     ObjRef<AActor> self;
     uint32_t id;
-    double hostUnseenMs = 0;
-    std::array<double, kSlots> clientUnseenMs{};
+    mecoop::unseen::Body<kSlots> unseen{};
 };
 
 uint32_t g_clientUseLast = 0;
@@ -1149,75 +1100,23 @@ struct LootOwed {
     uint32_t interaction = 0;
 };
 
-struct Stall {
-    bool watching = false;
-    bool held = false;
-    double heldSinceMs = 0;
-    double deadlineMs = 0;
-    uint64_t deadlineTickMs = 0;
-    double liveSinceMs = 0;
-    unsigned holds = 0;
-};
-
-struct Brake {
-    bool asking = false;
-    unsigned asked = 0;
-    double lag = 0;
-    bool lagKnown = false;
-    bool caughtUp = false;
-    std::string cantWhy;
-    std::deque<double> hostStarts;
-    bool cantKeepUp = false;
-};
-
 struct Present {
-    uint64_t theirSentUs = 0, receivedUs = 0;
-    uint32_t theirDatagramsIn = 0, theirSimulatedLost = 0;
-    uint64_t ourPrevSentUs = 0;
-    uint32_t ourPrevDatagramsOut = 0;
-    uint16_t hostLinkPingMs = 0, hostLossTenths = proto::Heartbeat::kNoLoss;
     float gameTime = 0;
     uint8_t kismetWorld = 0;
     uint32_t pass = 0;
-    uint16_t fpsTenths = 0;
     bool hostCouldPause = false;
-    double nextSendMs = 0, nextLogMs = 0;
-    struct Sample {
-        double atMs;
-        int64_t offsetUs;
-        int64_t delayUs;
-    };
-    std::deque<Sample> samples;
-    bool offsetKnown = false;
-    int64_t offsetUs = 0, errorUs = 0;
 };
 
-struct LossSample {
-    double ms;
-    uint32_t sent, received;
-};
-struct LossWatch {
-    std::deque<LossSample> samples;
-    std::deque<std::pair<uint64_t, uint32_t>> ours;
-    bool copying = true;
-    double belowSinceMs = 0, losingSinceMs = 0;
-    double percent = -1;
-};
-struct LossInWatch {
-    std::deque<std::pair<uint64_t, uint32_t>> theirs;
-    std::deque<LossSample> samples;
-    double percent = -1;
+struct RosterEntry : proto::RosterPlayer, proto::RosterPlayerGame {};
+struct RosterHere {
+    std::vector<RosterEntry> players;
 };
 
 struct Peer {
     explicit Peer(int s) : slot(s) {}
     int slot = 0;
-    ENetPeer* conn = nullptr;
-    uint64_t player = 0;
-    uint32_t connection = 0;
-    std::string name;
-    std::string rosterSent;
-    std::vector<proto::RosterLeave> leavesOwed;
+    session::Player& who() { return session::At(slot); }
+    session::Player const& who() const { return session::At(slot); }
     bool awaitsLoad = false;
     bool joining = false;
     bool announce = false;
@@ -1229,7 +1128,6 @@ struct Peer {
     bool picked = false;
     uint32_t offered = 0;
     bool offerSent = false;
-    uint32_t joinOrder = 0;
     bool offerTurnedDown = false;
     HostUse use;
     std::vector<LootOwed> lootOwed;
@@ -1250,11 +1148,8 @@ struct Peer {
         proto::PauseState sent;
         bool partnerHolds = false;
     } pause;
-    Stall stall;
-    Brake brake;
+    brake::TooSlow brakes;
     Present present;
-    LossWatch lossOut;
-    LossInWatch lossIn;
     struct World {
         uint8_t peer = 0, newestPeer = 0, pendingPeer = 0;
         bool peerKnown = false, newestKnown = false, pendingKnown = false;
@@ -1271,33 +1166,16 @@ struct Peer {
         bool waitLoading = false;
         uint32_t syncFrom = 0;
     } load;
-    struct Sync {
-        proto::SyncStatus status = proto::SyncStatus::Unknown;
-        uint32_t mismatch = 0;
-        unsigned checks = 0, repairs = 0;
-        double verdictMs = 0;
-        bool partnerAwaitsSave = false;
-    } sync;
+    check::Verdict sync;
 };
 
 struct State {
     bool running = false;
-    ENetHost* host = nullptr;
-    ENetHost* client = nullptr;
-    ENetPeer* clientToHost = nullptr;
     bool clientWelcomed = false;
     int answering = 0;
     bool clientWasDriven = false;
     std::array<Peer, kSlots> peers{Peer(1), Peer(2)};
-    std::set<ENetPeer*> refusedPeers;
-    struct PeerIntro {
-        bool known = false, dropped = false;
-        bool unheard = false;
-        proto::Intro intro;
-    };
-    std::map<ENetPeer*, PeerIntro> intros;
     RefusedJoin lobbyRefused;
-    std::set<ENetPeer*> ourDisconnects;
     bool anyInterface = false;
     uint16_t port = mecoop::proto::kDefaultPort;
     double startMs = 0;
@@ -1322,9 +1200,6 @@ struct State {
     HostOptionsSent hostOptions;
     HostProgressionSent hostProgression;
     ClientProgression clientProgression;
-    std::unordered_map<ENetPeer const*, CopiesOut> copiesOut;
-    CopiesIn copiesIn;
-    std::deque<std::pair<uint32_t, std::vector<std::string>>> checkItems;
     std::deque<std::pair<uint32_t, std::vector<std::string>>> checkSquads;
     bool recordsStopped = false;
     double castLogMs = 0;
@@ -1333,7 +1208,6 @@ struct State {
 
     std::vector<HostActor> hostActors;
     bool hostTableBuilt = false;
-    std::string hostDiverged;
     unsigned tableAddLines = 0, tableDropLines = 0;
     unsigned reviveLines = 0;
     unsigned destroyNameLines = 0;
@@ -1364,20 +1238,15 @@ struct State {
         bool newCareer = false;
         bool ownWorld = false;
         std::deque<proto::EquipEvents> heldEquip;
-        LobbyInfo::Link link = LobbyInfo::Link::Connecting;
+        session::LobbyInfo::Link link = session::LobbyInfo::Link::Connecting;
         RefusedJoin refused;
         std::string address;
         bool byCode = false;
         std::string helloName;
         int slot = 0;
-        proto::Roster roster;
+        RosterHere roster;
         std::string rosterText;
         std::array<bool, kSlots + 1> joinedPending{};
-        bool hostIntroKnown = false;
-        bool droppedBeforeIntro = false;
-        std::vector<std::vector<uint8_t>> bulkBeforeIntro;
-        std::optional<proto::SaveFile> saveAhead;
-        proto::Intro hostIntro;
         struct World {
             bool requested = false, granted = false;
             uint32_t controlledId = 0, shepardId = 0;
@@ -1402,9 +1271,6 @@ struct State {
             DrivenHold shepardHold;
             double hostStoryEndedMs = 0;
             bool spectateScene = false;
-            float hostGameTime = -1;
-            uint8_t hostKismetWorld = 0;
-            uint32_t hostPass = 0;
             bool ownStory = false;
             bool haveStood = false;
             FVector stood{};
@@ -1453,6 +1319,7 @@ struct State {
         uint32_t localOpener = 0;
         uint8_t localUnitWorld = 0;
         uint32_t localUnitPass = 0;
+        bool unitHold = false;
         std::string unitLogged;
         bool unitDiverged = false;
         bool waitingLogged = false;
@@ -1520,6 +1387,7 @@ struct State {
         bool hostLoadIssued = false, hostLoaded = false, scanned = false;
         double hostLoadMs = 0;
         bool clientLoads = false, askAfter = false;
+        bool carried = false;
         int ladderSlot = -1, askAfterSlot = -1;
         std::string name;
         std::string ownName;
@@ -1539,14 +1407,6 @@ struct State {
         unsigned controllerDueAt = 0;
     } resync;
     uint32_t resyncSequence = 0;
-    struct LadderAsk {
-        bool set = false;
-        std::string cause;
-        uint64_t place = 0;
-        std::string map;
-        std::vector<float> times;
-    } ladderAsk;
-
     struct ZoneSave {
         enum class Phase { None, Due, Saving };
         Phase phase = Phase::None;
@@ -1556,6 +1416,19 @@ struct State {
         ObjRef<UBioSaveGame> game;
         double sinceMs = 0;
     } zoneSave;
+
+    struct QuickCopy {
+        enum class Phase { None, Quick, Due, Copy };
+        Phase phase = Phase::None;
+        bool again = false;
+        uint32_t world = 0;
+        std::wstring quickFile;
+        FILETIME seen{};
+        SaveGate gate;
+        std::string reasonLogged;
+        std::string name;
+        ObjRef<UBioSaveGame> game;
+    } quickCopy;
 
     bool hostSceneSent = false;
 
@@ -1614,17 +1487,6 @@ struct State {
     unsigned frameStarts = 0, frameEnds = 0, frameEndsNotLive = 0;
     unsigned frames = 0;
     bool frameEnded = false;
-    struct Received {
-        ENetEvent event;
-        double atMs;
-        double releaseMs;
-        netsim::Kind kind;
-        uint64_t arrival;
-        unsigned holdFrames = 0, holdUntil = 0;
-        uint32_t datagramsIn = 0, simulatedLost = 0;
-    };
-    std::deque<Received> hostEvents, clientEvents;
-    netsim::Line hostLine, clientLine;
     float lastFrameGameTime = 0, frameGameDelta = 0;
     unsigned frameGeneration = ~0u;
     struct HostConversation {
@@ -1639,31 +1501,12 @@ struct State {
     uint32_t convRun = 0;
     struct Sync {
         double nextCheckMs = 0;
-        uint32_t sequence = 0;
-        uint32_t reported = 0;
-        bool plotAsked = false;
-        unsigned outOfSync = 0;
-        std::string where;
-        std::vector<std::string> timerIssues;
         std::vector<std::string> actorIssues;
         std::vector<std::string> statusIssues;
         std::vector<std::string> animIssues;
         uint64_t statusPlace = 0;
         uint64_t animPlace = 0;
-        unsigned itemsRepaired = 0;
-        bool repairPending = false, resyncAsked = false;
         std::vector<proto::GameOption> hostOptions;
-        struct RepairAsk {
-            uint32_t check = 0;
-            uint32_t parts = 0;
-            bool exists = false, landed = false;
-            uint32_t gap = 0;
-            unsigned wrote = 0, same = 0, missing = 0;
-        };
-        std::vector<RepairAsk> asks;
-        uint32_t repairParts = 0;
-        bool diverged = false;
-        std::string divergedWhy;
     } sync;
     unsigned sceneFrames = 0;
     double nextLevelCheckMs = 0;
@@ -1673,28 +1516,21 @@ struct State {
 };
 State g;
 
-int g_playersAdmitted = 2;
+using session::PlayersIn;
 
 Peer& SlotPeer(int slot) { return g.peers[static_cast<size_t>(slot - 1)]; }
 
-Peer* PeerOf(ENetPeer const* conn) {
+Peer* PeerOf(link::Conn conn) {
     if (!conn) return nullptr;
-    if (!g.host) return conn == g.clientToHost ? &g.peers[0] : nullptr;
-    for (Peer& p : g.peers)
-        if (p.conn == conn) return &p;
-    return nullptr;
-}
-
-int PlayersIn() {
-    int n = 0;
-    for (Peer const& p : g.peers) n += p.conn != nullptr;
-    return n;
+    if (!HostRole()) return conn == link::ToHost() ? &g.peers[0] : nullptr;
+    session::Player const* const who = session::Holding(conn);
+    return who ? &SlotPeer(who->slot) : nullptr;
 }
 
 Peer& Other() {
-    if (g.host)
+    if (HostRole())
         for (Peer& p : g.peers)
-            if (p.conn) return p;
+            if (p.who().conn) return p;
     return g.peers[0];
 }
 
@@ -1707,12 +1543,12 @@ bool AnyUseFroze() {
 bool OtherPlayerDrives(Peer const& p, APawn const* pawn) {
     if (!pawn) return false;
     for (Peer const& q : g.peers)
-        if (&q != &p && q.conn && q.remote.pawn.Raw() == pawn) return true;
+        if (&q != &p && q.who().conn && q.remote.pawn.Raw() == pawn) return true;
     return false;
 }
 
-bool DrivenBy(Peer const& p, ENetPeer const* peer) {
-    return p.remote.id && peer && peer == p.conn;
+bool DrivenBy(Peer const& p, link::Conn peer) {
+    return p.remote.id && peer && peer == p.who().conn;
 }
 
 Peer* DriverOf(AActor const* actor) {
@@ -1754,7 +1590,6 @@ bool WorldNewer(uint8_t a, uint8_t b) {
 }
 
 void CombatNewWorld();
-void LatentNewSession();
 
 void BumpWorld(char const* why) {
     g.world.own = static_cast<uint8_t>(g.world.own + 1) & proto::kWorldGeneration;
@@ -1788,7 +1623,7 @@ void WorldDropped(unsigned& counter, proto::Row const& row, char const* why) {
     unsigned type = static_cast<unsigned>(row.type);
     if (LossMatters(row)) {
         if (g.world.oneShotLogged++ >= 20) return;
-        if (!g.host && g.join.awaitingHostLoad)
+        if (!HostRole() && g.join.awaitingHostLoad)
             return Log("net: WARNING world: one-shot message %u %s: the host sent world traffic to a client waiting for its next load "
                        "(its gate failed)",
                        type, why);
@@ -1823,23 +1658,23 @@ char const* WithoutWorld(Peer const& p) {
 }
 
 char const* PartnerWithoutWorld() {
-    if (!g.host) return nullptr;
-    if (!PlayersIn()) return g.host->connectedPeers ? "no partner yet (no accepted hello)" : nullptr;
+    if (!HostRole()) return nullptr;
+    if (!PlayersIn()) return link::ConnectedCount(link::Listening()) ? "no partner yet (no accepted hello)" : nullptr;
     char const* why = nullptr;
     for (Peer const& p : g.peers)
-        if (p.conn && !(why = WithoutWorld(p))) return nullptr;
+        if (p.who().conn && !(why = WithoutWorld(p))) return nullptr;
     return why;
 }
 
-char const* PeerWithoutWorld(ENetPeer const* conn) {
-    if (!g.host) return nullptr;
+char const* PeerWithoutWorld(link::Conn conn) {
+    if (!HostRole()) return nullptr;
     if (!conn) return PartnerWithoutWorld();
     Peer const* p = PeerOf(conn);
     return p ? WithoutWorld(*p) : "no partner yet (no accepted hello)";
 }
 
 bool SyncWaitsFor(Peer const& p) {
-    return p.conn && !WithoutWorld(p);
+    return p.who().conn && !WithoutWorld(p);
 }
 
 bool AnyUnsettled() {
@@ -1860,19 +1695,19 @@ bool CheckPlayersSettled() {
 
 bool AnyStallHeld() {
     for (Peer const& p : g.peers)
-        if ((g.host ? p.conn != nullptr : &p == &g.peers[0]) && p.stall.held) return true;
+        if ((HostRole() ? p.who().conn != nullptr : &p == &g.peers[0]) && silence::Of(p.slot).held) return true;
     return false;
 }
 
 std::wstring PeerName(Peer const& p) {
-    return names::Slot(p.slot, p.name);
+    return names::Slot(p.slot, p.who().name);
 }
 
 template <class Pred>
 std::wstring PeerNames(Pred const& pred, size_t* count) {
     std::vector<std::wstring> named;
     for (Peer const& p : g.peers)
-        if (p.conn && pred(p)) named.push_back(PeerName(p));
+        if (p.who().conn && pred(p)) named.push_back(PeerName(p));
     *count = named.size();
     if (named.empty()) return {};
     if (named.size() == 1) return named[0];
@@ -1880,11 +1715,11 @@ std::wstring PeerNames(Pred const& pred, size_t* count) {
 }
 
 Peer const& ShownVerdict() {
-    if (!g.host) return g.peers[0];
+    if (!HostRole()) return g.peers[0];
     auto rank = [](proto::SyncStatus s) { return s == proto::SyncStatus::OutOfSync ? 3 : s == proto::SyncStatus::InSync ? 1 : 2; };
     Peer const* shown = &Other();
     for (Peer const& p : g.peers)
-        if (p.conn && rank(p.sync.status) > rank(shown->sync.status)) shown = &p;
+        if (p.who().conn && rank(p.sync.status) > rank(shown->sync.status)) shown = &p;
     return *shown;
 }
 
@@ -1898,7 +1733,7 @@ void WorldWithheld(proto::Row const& row, char const* why) {
 
 template <class M>
 bool PartnerTakes() {
-    if (!g.host || g.host->connectedPeers == 0) return false;
+    if (!HostRole() || link::ConnectedCount(link::Listening()) == 0) return false;
     proto::Row const& row = proto::RowOf<M>();
     char const* why = PartnerWithoutWorld();
     if (why) WorldWithheld(row, why);
@@ -1919,27 +1754,26 @@ bool SendGateOurWorld(proto::Row const& row) {
     return true;
 }
 
-char const* SendGateReceiver(proto::Row const& row, ENetPeer const* to) {
+char const* SendGateReceiver(proto::Row const& row, link::Conn to) {
     if (row.cls == MsgClass::PassStream || row.cls == MsgClass::Session || g.world.syncing || CreationAgreement(row)) return nullptr;
     return PeerWithoutWorld(to);
 }
 
-bool SendGate(proto::Row const& row, ENetPeer const* to) {
+bool SendGate(proto::Row const& row, link::Conn to) {
     MsgClass c = row.cls;
     if (c == MsgClass::PassStream || CreationAgreement(row)) return true;
     if (!SendGateOurWorld(row)) return false;
     if (char const* why = SendGateReceiver(row, to)) return WorldWithheld(row, why), false;
-    if (!g.host && c != MsgClass::Session && !g.world.syncing && g.join.ownWorld)
+    if (!HostRole() && c != MsgClass::Session && !g.world.syncing && g.join.ownWorld)
         return CountFireNotSent(row), WorldWithheld(row, "our world isn't the host's until our load of its save"), false;
     return true;
 }
 
-static_assert(proto::kReliableCapacity == ENET_HOST_DEFAULT_MAXIMUM_PACKET_SIZE, "the reliable channel's capacity is ENet's packet limit");
+static_assert(proto::kReliableCapacity == link::kMaxPacket, "the reliable channel's capacity is ENet's packet limit");
 
-void LinkSnapshotOut(ENetHost const* h);
-void CopiesNote(ENetPeer* peer, std::vector<uint8_t> const& bytes);
-bool CopiesOrderedArrived(ENetEvent const& e);
-void CopiesDrain(ENetPeer* peer, double now);
+void LinkSnapshotOut(link::Host h);
+bool CopiesOrderedArrived(link::Event const& e);
+void CopiesDrain(link::Conn peer, double now);
 
 bool g_hostWorldKept = false;
 struct MainMenuOwed {
@@ -1951,50 +1785,26 @@ constexpr uintptr_t kEngineFlagsRva = 0x16be7b0;
 constexpr uint32_t kReturnToMenuFlag = 0x10000;
 void LinkPassQueued();
 void LinkPassFlushed();
-double g_eventAtMs = 0;
-uint32_t g_eventDatagramsIn = 0, g_eventSimulatedLost = 0;
-double g_eventReleaseMs = 0;
 
-template <class M>
-bool EncodeFor(M const& msg, std::vector<uint8_t>& bytes, wire::RefEncoder* refs) {
-    proto::Row const& row = proto::RowOf<M>();
-    uint8_t world = static_cast<uint8_t>((g.world.own & proto::kWorldGeneration) | (g.world.syncing ? proto::kWorldSyncPoint : 0));
-    wire::Failure why;
-    if (proto::EncodePacket(msg, world, bytes, why, refs)) return true;
-    Log("net: WARNING %s not sent: field %s: %s (at byte %zu)", row.name, why.field, wire::FailText(why.cause), why.offset);
-    return false;
-}
-
-size_t SendBytes(ENetPeer* peer, proto::Row const& row, std::vector<uint8_t> const& bytes, bool note = true) {
+size_t SendBytes(link::Conn peer, proto::Row const& row, std::vector<uint8_t> const& bytes, bool note = true) {
     if (!peer) return 0;
-    enet_uint32 flags = proto::Reliable(row.channel)                ? ENET_PACKET_FLAG_RELIABLE
-                        : row.channel == proto::Channel::Copies ? ENET_PACKET_FLAG_UNSEQUENCED
-                                                                : 0;
-    ENetPacket* packet = enet_packet_create(bytes.data(), bytes.size(), flags);
-    if (!packet) return 0;
-    uint8_t channel = static_cast<uint8_t>(row.channel);
-    if (note && row.channel == proto::Channel::State && row.type != proto::MsgType::Heartbeat) LinkSnapshotOut(peer->host);
-    if (enet_peer_send(peer, channel, packet) < 0) {
-        enet_packet_destroy(packet);
-        return 0;
-    }
-    if (row.channel == proto::Channel::Ordered && g.host && peer->host == g.host) CopiesNote(peer, bytes);
-    return bytes.size();
+    if (note && row.channel == proto::Channel::State && row.type != proto::MsgType::Heartbeat) LinkSnapshotOut(link::HostOf(peer));
+    return outbox::Send(peer, row.channel, bytes, NowMs());
 }
 
 template <class M>
-size_t Send(ENetPeer* peer, M const& msg, wire::RefEncoder* refs = nullptr) {
+size_t SendMsg(link::Conn peer, M const& msg, wire::RefEncoder* refs = nullptr) {
     proto::Row const& row = proto::RowOf<M>();
     if (!peer) return 0;
-    if (!SendGate(row, g.host ? peer : nullptr)) return 0;
+    if (!SendGate(row, HostRole() ? peer : nullptr)) return 0;
     std::vector<uint8_t> bytes;
-    if (!EncodeFor(msg, bytes, refs)) return 0;
+    if (!stream::Encode(msg, bytes, refs)) return 0;
     return SendBytes(peer, row, bytes);
 }
 
 template <class M, class Per = std::nullptr_t>
 size_t SendAll(M const& msg, Per per = nullptr) {
-    if (!g.host) return 0;
+    if (!HostRole()) return 0;
     proto::Row const& row = proto::RowOf<M>();
     if (!SendGateOurWorld(row)) return 0;
     if (!PlayersIn()) {
@@ -2006,20 +1816,20 @@ size_t SendAll(M const& msg, Per per = nullptr) {
     size_t sent = 0;
     bool sentOne = false;
     for (Peer& p : g.peers) {
-        if (!p.conn) continue;
-        if (char const* why = SendGateReceiver(row, p.conn)) {
+        if (!p.who().conn) continue;
+        if (char const* why = SendGateReceiver(row, p.who().conn)) {
             withheld = why;
             continue;
         }
         if constexpr (std::is_same_v<Per, std::nullptr_t>) {
-            if (bytes.empty() && !EncodeFor(msg, bytes, nullptr)) return 0;
+            if (bytes.empty() && !stream::Encode(msg, bytes, nullptr)) return 0;
         } else {
             M own = msg;
-            per(p.conn, own);
+            per(p.who().conn, own);
             bytes.clear();
-            if (!EncodeFor(own, bytes, nullptr)) return 0;
+            if (!stream::Encode(own, bytes, nullptr)) return 0;
         }
-        if (size_t b = SendBytes(p.conn, row, bytes, !sentOne)) sent = b, sentOne = true;
+        if (size_t b = SendBytes(p.who().conn, row, bytes, !sentOne)) sent = b, sentOne = true;
     }
     if (withheld) WorldWithheld(row, withheld);
     return sent;
@@ -2028,10 +1838,10 @@ size_t SendAll(M const& msg, Per per = nullptr) {
 template <class M>
 size_t SendRelay(M const& msg, Peer const& from) {
     size_t sent = 0;
-    if (!g.host) return 0;
+    if (!HostRole()) return 0;
     for (Peer& p : g.peers)
-        if (p.conn && &p != &from)
-            if (size_t bytes = Send(p.conn, msg)) sent = bytes;
+        if (p.who().conn && &p != &from)
+            if (size_t bytes = SendMsg(p.who().conn, msg)) sent = bytes;
     return sent;
 }
 
@@ -2048,220 +1858,65 @@ void HostProfileTick() {
 
 int g_resyncWorld = -1;
 
-class RecordStream final : public rec::Sink {
-public:
-    void WorldBegin(uint32_t world) override {
-        deferred_.clear();
-        afterCall_.clear(), inCall_ = false;
-        uint32_t from = worldSeen_ ? world_ : 0;
-        EndWorld(0, "our map load: a new Kismet world");
-        endedForResync_ = false;
-        if (g.load.cause == proto::WorldCause::Resync) {
-            for (Peer& p : g.peers) {
-                if (p.sync.status == proto::SyncStatus::OutOfSync) {
-                    Log("net host: resync %u: the out-of-sync report of slot %d was on our last world: cleared", g.resync.sequence, p.slot);
-                    p.sync.status = proto::SyncStatus::Checking, p.sync.mismatch = 0, g.sync.where.clear();
-                }
-                p.sync.partnerAwaitsSave = false;
+}
+
+uint8_t EnvelopeWorld() {
+    return static_cast<uint8_t>((g.world.own & proto::kWorldGeneration) | (g.world.syncing ? proto::kWorldSyncPoint : 0));
+}
+
+bool RecordMayGo(proto::Row const& row) {
+    return SendGate(row, nullptr);
+}
+
+size_t SendRecord(link::Conn to, proto::Row const& row, std::vector<uint8_t> const& bytes) {
+    return SendBytes(to, row, bytes);
+}
+
+void RecordsStopped() {
+    g.recordsStopped = true;
+}
+
+void PassQueued() {
+    LinkPassQueued();
+}
+
+void PassFlushed() {
+    LinkPassFlushed();
+}
+
+void HostWorldBegins(uint32_t world) {
+    if (g.load.cause == proto::WorldCause::Resync) {
+        for (Peer& p : g.peers) {
+            if (p.sync.status == proto::SyncStatus::OutOfSync) {
+                Log("net host: resync %u: the out-of-sync report of slot %d was on our last world: cleared", g.resync.sequence, p.slot);
+                p.sync.status = proto::SyncStatus::Checking, p.sync.mismatch = 0, ladder::Where().clear();
             }
-            g_resyncWorld = static_cast<int>(world & 0xff);
-        } else {
-            g_resyncWorld = -1;
+            p.sync.partnerAwaitsSave = false;
         }
-        if (!Open(world, true)) return;
-        proto::WorldBegin m;
-        m.kismetWorld = static_cast<uint8_t>(world);
-        m.cause = g.load.cause;
-        m.resync = m.cause == proto::WorldCause::Resync ? g.resync.sequence : 0;
-        m.map = g.load.causeMap;
-        if (m.cause == proto::WorldCause::MapChange)
-            m.fromWorld = static_cast<uint8_t>(from), m.area = g.load.causeArea, m.startPoint = g.load.causeStartPoint;
-        Put(m, *dictionaries_);
-        Log("net host: Kismet world %u begins (%s; map %s, resync %u, from world %u, area %s, start point %s)", world, CauseText(m.cause),
-            m.map.c_str(), m.resync, m.fromWorld, m.area.empty() ? "-" : m.area.c_str(), m.startPoint.empty() ? "-" : m.startPoint.c_str());
-        if (m.cause == proto::WorldCause::NewCareer) {
-            if (UObject* profile = g_profile.Get()) rec::AddCareerProfileRows(profile);
-            else Log("net host: WARNING a new career without our account profile known: its values don't go to the client");
-        }
+        g_resyncWorld = static_cast<int>(world & 0xff);
+    } else {
+        g_resyncWorld = -1;
     }
-    void Gap(uint32_t world, uint32_t gap, record::GapItem const& item, record::Dictionaries const& dictionaries) override {
-        if (!Open(world, gap == 1)) return;
-        std::visit([&](auto const& x) { Put(proto::GapMessage<std::decay_t<decltype(x)>>{gap, static_cast<uint8_t>(world), x}, dictionaries); },
-                   item);
-        if (std::holds_alternative<record::Transition>(item)) FlushAfterCall();
-    }
-    void BeginCall() { inCall_ = true; }
-    void EndCall() {
-        inCall_ = false;
-        FlushAfterCall();
-    }
-    void Pass(record::Record const& r, record::Dictionaries const& dictionaries) override {
-        if (!Open(r.kismetWorld, r.header.pass == 1)) return;
-        proto::Pass m;
-        m.kismetWorld = static_cast<uint8_t>(r.kismetWorld);
-        m.header = r.header;
-        if (uint32_t stamped = countedGap_ == r.header.pass ? counted_ : 0) m.header.gapCount += stamped, m.header.flags |= record::kHasGapCount;
-        m.sentUs = rec::ClockUs();
-        m.inputs = r.inputs;
-        m.trace = r.trace;
-        Put(m, dictionaries);
-        LinkPassQueued();
-        if (g.host) enet_host_flush(g.host), LinkPassFlushed();
-        lastPass_ = r.header.pass;
-        std::vector<std::function<void()>> after;
-        after.swap(deferred_);
-        for (auto& put : after) put();
-    }
-    template <class M>
-    uint32_t Stamp(M m, bool beforeItsPass = false) {
-        uint32_t world = 0, pass = 0;
-        bool inPass = false;
-        if (!rec::Position(&world, &pass, &inPass) || !Live(world)) return Unplaced(proto::RowOf<M>()), 0;
-        m.at.kismetWorld = static_cast<uint8_t>(world);
-        if (inPass && !beforeItsPass) {
-            m.at.gap = pass + 1;
-            deferred_.push_back([this, m] { PutStamped(m); });
-            return world;
-        }
-        m.at.gap = inPass ? pass : pass + 1;
-        if (!inPass && !beforeItsPass) rec::StampBetweenPasses();
-        if (!inPass && inCall_ && !beforeItsPass) {
-            afterCall_.push_back([this, m] { PutStamped(m); });
-            return !peers_.empty() ? world : 0;
-        }
-        PutStamped(m);
-        return !peers_.empty() ? world : 0;
-    }
-    bool EndedForResync() const { return endedForResync_; }
-    uint32_t StreamWorld() {
-        uint32_t world = 0, pass = 0;
-        bool inPass = false;
-        return rec::Position(&world, &pass, &inPass) && Live(world) ? world : 0;
-    }
-    void EndWorld(uint32_t resync, char const* why) {
-        if (peers_.empty()) return;
-        endedForResync_ = resync != 0;
-        Put(proto::WorldEnd{static_cast<uint8_t>(world_), lastPass_, resync}, *dictionaries_);
-        if (!peers_.empty()) Log("net host: Kismet world %u ends for the client after pass %u (%s)", world_, lastPass_, why);
-        End(why);
-    }
-    void End(char const* why) {
-        if (!peers_.empty()) Log("net host: records of Kismet world %u stop: %s", world_, why);
-        peers_.clear();
-    }
-    void End(ENetPeer const* conn, char const* why) {
-        auto const it = std::find(peers_.begin(), peers_.end(), conn);
-        if (it == peers_.end()) return;
-        peers_.erase(it);
-        Log("net host: records of Kismet world %u stop for a player: %s (%zu players take them still)", world_, why, peers_.size());
-    }
+}
 
-private:
-    bool Open(uint32_t world, bool first) {
-        if (!worldSeen_ || world != world_) {
-            worldSeen_ = true, world_ = world;
-            peers_.clear();
-            encoder_.Reset();
-            countedGap_ = 0, counted_ = 0, lastPass_ = 0;
-            if (g.host && first && rec::Sending())
-                for (Peer const& p : g.peers)
-                    if (p.conn) peers_.push_back(p.conn);
-            if (!peers_.empty())
-                Log("net host: records of Kismet world %u go to the client from its start (its driver runs them)", world);
-        } else if (!peers_.empty() && !rec::Sending()) {
-            End("rec send off");
-        } else {
-            DropGone();
-        }
-        return !peers_.empty();
-    }
-    void DropGone() {
-        for (size_t i = 0; i < peers_.size();) {
-            ENetPeer const* const conn = peers_[i];
-            if (g.host && PeerOf(conn) && conn->state == ENET_PEER_STATE_CONNECTED) ++i;
-            else End(conn, "the client left");
-        }
-    }
-    bool Fan(proto::Row const& row, std::vector<uint8_t> const& bytes, char const* what) {
-        bool any = false;
-        for (size_t i = 0; i < peers_.size();) {
-            if (SendBytes(peers_[i], row, bytes)) {
-                any = true, ++i;
-                continue;
-            }
-            Log("net host: WARNING records of Kismet world %u stop for a player: a %s wasn't sent (%s)", world_, row.name, what);
-            peers_.erase(peers_.begin() + static_cast<std::ptrdiff_t>(i));
-            g.recordsStopped = true;
-        }
-        return any;
-    }
-    template <class M>
-    void Put(M const& m, record::Dictionaries const& dictionaries) {
-        proto::Row const& row = proto::RowOf<M>();
-        encoder_.Use(&dictionaries);
-        std::vector<uint8_t> bytes;
-        if (!EncodeFor(m, bytes, &encoder_)) {
-            encoder_.Rollback();
-            Log("net host: WARNING records of Kismet world %u stop: a %s wasn't sent (the client would miss what it defines)", world_, row.name);
-            peers_.clear();
-            g.recordsStopped = true;
-            return;
-        }
-        if (!Fan(row, bytes, "the client would miss what it defines")) return encoder_.Rollback();
-        encoder_.Commit();
-        rec::NoteSent(row, bytes.size());
-    }
+void FillWorldBegin(proto::WorldBegin& m, uint32_t from) {
+    m.cause = g.load.cause;
+    m.resync = m.cause == proto::WorldCause::Resync ? g.resync.sequence : 0;
+    m.map = g.load.causeMap;
+    if (m.cause == proto::WorldCause::MapChange)
+        m.fromWorld = static_cast<uint8_t>(from), m.area = g.load.causeArea, m.startPoint = g.load.causeStartPoint;
+}
 
-    bool Live(uint32_t world) {
-        if (!worldSeen_ || world != world_) return false;
-        DropGone();
-        return !peers_.empty();
+void HostWorldBegan(proto::WorldBegin const& m) {
+    if (m.cause == proto::WorldCause::NewCareer) {
+        if (UObject* profile = g_profile.Get()) rec::AddCareerProfileRows(profile);
+        else Log("net host: WARNING a new career without our account profile known: its values don't go to the client");
     }
-    template <class M>
-    void PutStamped(M const& m) {
-        if (peers_.empty()) return;
-        proto::Row const& row = proto::RowOf<M>();
-        if (m.at.gap != countedGap_) countedGap_ = m.at.gap, counted_ = 0;
-        std::vector<uint8_t> bytes;
-        if (!SendGate(row, nullptr) || !EncodeFor(m, bytes, nullptr)) {
-            Log("net host: WARNING records of Kismet world %u stop: a %s wasn't sent (its gap's count)", world_, row.name);
-            peers_.clear();
-            g.recordsStopped = true;
-            return;
-        }
-        if (!Fan(row, bytes, "its gap's count")) return;
-        ++counted_;
-        rec::NoteSent(row, bytes.size());
-    }
-    void FlushAfterCall() {
-        std::vector<std::function<void()>> after;
-        after.swap(afterCall_);
-        for (auto& put : after) put();
-    }
-    void Unplaced(proto::Row const& row) {
-        uint8_t id = static_cast<uint8_t>(row.type);
-        if (!Other().conn || unplacedWorld_ != world_) unplacedWorld_ = world_, unplaced_.reset();
-        if (!Other().conn || unplaced_[id]) return;
-        unplaced_[id] = true;
-        Log("net host: %s not sent: no record stream to the client to place it in (Kismet world %u)", row.name, world_);
-    }
+}
 
-    std::vector<ENetPeer*> peers_;
-    uint32_t world_ = 0;
-    bool worldSeen_ = false;
-    proto::DictionaryEncoder encoder_;
-    uint32_t countedGap_ = 0, counted_ = 0;
-    uint32_t lastPass_ = 0;
-    bool endedForResync_ = false;
-    std::vector<std::function<void()>> deferred_;
-    bool inCall_ = false;
-    std::vector<std::function<void()>> afterCall_;
-    std::bitset<256> unplaced_;
-    uint32_t unplacedWorld_ = 0;
-    record::Dictionaries const* dictionaries_ = &kNoEntries;
-    static inline record::Dictionaries const kNoEntries{};
-};
-RecordStream g_records;
+namespace {
+
+stream::RecordStream g_records;
 bool RecordsEndedForResync() {
     return g_records.EndedForResync();
 }
@@ -2278,17 +1933,17 @@ bool WorldAccept(proto::Row const& row, uint8_t world, Peer& from) {
     }
     if (!w.newestKnown || WorldNewer(gen, w.newestPeer)) {
         w.newestPeer = gen, w.newestKnown = true;
-        if (g.host) Log("net: world: player %d's world %u", from.slot + 1, gen);
+        if (HostRole()) Log("net: world: player %d's world %u", from.slot + 1, gen);
         else Log("net: world: the other side's world %u", gen);
     }
     if (world & proto::kWorldSyncPoint) return true;
-    if (g.host && w.stalePeerKnown && gen == w.stalePeer) {
+    if (HostRole() && w.stalePeerKnown && gen == w.stalePeer) {
         if (w.droppedStalePeer++ == 0)
             Log("net host: world: player %d's messages from its world %u (before our new world) dropped until its next sync", from.slot + 1, gen);
         CountFireGateDrop(row);
         return false;
     }
-    bool synced = (w.peerKnown && gen == w.peer) || (w.pendingKnown && gen == w.pendingPeer) || (!w.peerKnown && g.host != nullptr);
+    bool synced = (w.peerKnown && gen == w.peer) || (w.pendingKnown && gen == w.pendingPeer) || (!w.peerKnown && HostRole());
     if (synced && WorldLive()) return true;
     CountFireGateDrop(row);
     WorldDropped(g.world.droppedUnsynced, row,
@@ -2299,7 +1954,6 @@ bool WorldAccept(proto::Row const& row, uint8_t world, Peer& from) {
 void HostResyncStart(char const* why, bool joining, bool ownLoad = false);
 void HostResyncRelease(char const* why, Peer* failed = nullptr);
 void ClientResyncGiveUp(char const* why);
-void ClientDiverged(char const* why, uint64_t place = 0, char const* cause = nullptr);
 void HostLoadFailed(char const* why);
 void HostOnSaveLoading(Peer& p, proto::SaveLoading const& m);
 void ClientOnSaveFile(proto::SaveFile const& m);
@@ -2341,9 +1995,8 @@ bool LocalStoryMode();
 uint8_t StoryModeCode();
 void HostSendPlotState();
 void PauseReceived(Peer& p, proto::PauseState const& msg);
-bool ClientLag(double* lag);
 void HostOnVerdict(Peer& p, proto::SyncVerdict const& v);
-void SendMapReady(ENetPeer* peer);
+void SendMapReady(link::Conn peer);
 EventActor DescribeVarObject(UObject* o);
 UObject* FindObjectByPath(std::string const& path);
 bool DescribeMember(UObject* o, proto::ObjectRef& ref);
@@ -2353,12 +2006,6 @@ void SetActorCollision(AActor* actor, uint8_t bits);
 bool PutCollisionBack(APawn* p, uint8_t before);
 void PlayerSwapScriptCall(UObject* self, FFrame* stack);
 void SwapLogsNewSession();
-uint64_t SplitMix64(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ull;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-    return x ^ (x >> 31);
-}
 
 }
 
@@ -2373,11 +2020,10 @@ void EndHostCall() {
 
 namespace {
 void ClientOnSyncDone(proto::SyncDone const& m, uint8_t world);
-void HostOnHit(ENetPeer* peer, proto::Hit const& m);
+void HostOnHit(link::Conn peer, proto::Hit const& m);
 void OnFireStateReceived(Peer& from, proto::FireState const& m, bool taken);
 void OnMapReady(Peer& p, proto::MapReady const& m);
-void HostOnScriptQuery(proto::ScriptQuery const& m);
-void HostOnExistsAsk(proto::ExistsAsk const& m, ENetPeer* peer);
+void HostOnExistsAsk(proto::ExistsAsk const& m, link::Conn peer);
 void ClientOnExistsDetail(proto::ExistsDetail const& m);
 void HostOnCorpseUnseen(Peer& p, uint32_t id, std::string const& ref);
 void ClientOnActorDestroyed(uint32_t id, std::string const& ref, bool held);
@@ -2387,8 +2033,6 @@ void ClientCheckHeldRemovals(std::vector<uint32_t> const& hostBodies);
 void ClientOnActorSpawned(proto::ActorSpawned const& m);
 void HostNoteCorpse(APawn* pawn, uint32_t id);
 void HostForgetCorpse(APawn* pawn);
-void LatentNewWorld();
-void ForgetWorldObjects();
 void ClientOnConvStart(proto::ConvStart const& m);
 bool EndAi(ClientActor& a);
 struct HeldPawn {
@@ -2466,7 +2110,7 @@ struct TableWrite {
 };
 
 bool HostTableLive() {
-    return g.host && g.hostTableBuilt && !g.load.inMapLoad;
+    return HostRole() && g.hostTableBuilt && !g.load.inMapLoad;
 }
 
 struct DestroyedPawn {
@@ -2584,18 +2228,8 @@ void HostDropEntry(size_t i, char const* why, proto::GoneReason const* forced = 
     g.hostActors.erase(g.hostActors.begin() + static_cast<long>(i));
 }
 
-void HostDiverged(std::string why) {
-    if (!g.host) return;
-    if (why.size() > 240) why = why.substr(0, 237) + "...";
-    if (!g.hostDiverged.empty()) return;
-    Log("net host: WARNING diverged: %s: the check stays red until a save loads", why.c_str());
-    g.hostDiverged = why;
-    counters::DumpAtDivergence();
-    casts::FlushHeld();
-}
-
 void HostBuildTable(char const* why) {
-    if (!g.host || g.hostTableBuilt) return;
+    if (!HostRole() || g.hostTableBuilt) return;
     TableWrite writing;
     std::vector<Want> const squad = SquadWant();
     ABioWorldInfo* world = World();
@@ -2654,7 +2288,7 @@ uint32_t HostOfferRule(Peer const& p, std::vector<uint32_t> const& taken) {
 }
 
 void HostOffer(char const* why) {
-    if (!g.host) return;
+    if (!HostRole()) return;
     uint32_t world = 0, pass = 0;
     bool inPass = false;
     if (rec::Position(&world, &pass, &inPass) && inPass) return;
@@ -2662,11 +2296,11 @@ void HostOffer(char const* why) {
     std::vector<Peer*> order;
     std::vector<uint32_t> taken;
     for (Peer& p : g.peers) {
-        if (!p.conn) continue;
+        if (!p.who().conn) continue;
         order.push_back(&p);
         if (uint32_t const id = held(p)) taken.push_back(id);
     }
-    std::sort(order.begin(), order.end(), [](Peer const* x, Peer const* y) { return x->joinOrder < y->joinOrder; });
+    std::sort(order.begin(), order.end(), [](Peer const* x, Peer const* y) { return x->who().joinOrder < y->who().joinOrder; });
     for (Peer* pp : order) {
         Peer& p = *pp;
         uint32_t id = held(p);
@@ -2802,7 +2436,7 @@ void HostPawnDestroyed(APawn* pawn) {
 }
 
 void HostCheckTable() {
-    if (!g.host || !g.hostTableBuilt) return;
+    if (!HostRole() || !g.hostTableBuilt) return;
     ABioWorldInfo* world = World();
     std::vector<Want> const squad = SquadWant();
     if (!world || squad.empty()) return;
@@ -2835,7 +2469,7 @@ void HostCheckTable() {
     Log("net host: WARNING our synced table differs from our world: %u wanted and not in it (%s), %u in it and not wanted (%s): a signal "
         "we lack",
         missingCount, missing.empty() ? "none" : missing.c_str(), extraCount, extra.empty() ? "none" : extra.c_str());
-    HostDiverged("our synced table differs from our world (" + (missing.empty() ? extra : missing) + ")");
+    ladder::HostDiverged("our synced table differs from our world (" + (missing.empty() ? extra : missing) + ")");
 }
 
 struct SquadName {
@@ -2891,7 +2525,7 @@ void HostProgressionScan();
 }
 
 void HostScanSynced() {
-    if (!g.host) return;
+    if (!HostRole()) return;
     if (g.hostTableBuilt && !g_tableWriters) {
         TableWrite writing;
         HostScanHidden(), HostScanLevels(), HostScanSquad();
@@ -2923,7 +2557,7 @@ void HostProgressionCompare() {
 namespace {
 
 void HostSendSnapshot(double now) {
-    if (!g.host || g.hostActors.empty()) return;
+    if (!HostRole() || g.hostActors.empty()) return;
     if (!PartnerTakes<proto::Snapshot>()) return;
     std::vector<proto::ActorState> states;
     states.reserve(g.hostActors.size());
@@ -2958,20 +2592,15 @@ void HostSendSnapshot(double now) {
     ++g.sent;
 }
 
-struct Inbound {
-    ENetPeer* peer = nullptr;
-    bool host = false;
-    uint8_t world = 0;
-    double now = 0;
-    size_t packet = 0;
-};
+using handshake::Inbound;
 
 Peer& From(Inbound const& in) {
     Peer* const p = PeerOf(in.peer);
     return p ? *p : Other();
 }
 
-#define MECOOP_HANDLER(kind, ...) void OnMessage(proto::kind const& m, Inbound const& in);
+#define MECOOP_HANDLER(kind, ...) [[maybe_unused]] void OnMessage(proto::kind const& m, Inbound const& in);
+MECOOP_CORE_MESSAGES(MECOOP_HANDLER)
 MECOOP_MESSAGES(MECOOP_HANDLER)
 #undef MECOOP_HANDLER
 
@@ -3013,25 +2642,25 @@ std::vector<proto::GameOption> HostOptionsNow() {
     return options;
 }
 
-void HostSendOptionsTo(ENetPeer* peer, std::vector<proto::GameOption> const& options, char const* why) {
-    if (!g.host || !peer || options.empty()) return;
+void HostSendOptionsTo(link::Conn peer, std::vector<proto::GameOption> const& options, char const* why) {
+    if (!HostRole() || !peer || options.empty()) return;
     proto::HostOptions m;
     m.options = options;
-    if (!Send(peer, m)) return;
+    if (!SendMsg(peer, m)) return;
     Peer const* p = PeerOf(peer);
     Log("net host: our gameplay options to player %d at once (%s): %s", p ? p->slot : 0, why, OptionsText(options).c_str());
 }
 
 void HostStampOptions(std::vector<proto::GameOption> const& options, char const* why) {
-    if (!g.host) return;
+    if (!HostRole()) return;
     uint32_t world = 0, pass = 0;
     bool inPass = false;
     bool const positioned = rec::Position(&world, &pass, &inPass);
     bool recorded = false;
     for (Peer const& p : g.peers) {
-        if (!p.conn) continue;
+        if (!p.who().conn) continue;
         if (positioned && !WithoutWorld(p)) recorded = true;
-        else HostSendOptionsTo(p.conn, options, positioned ? "a player not in our world yet" : "outside a Kismet world of ours");
+        else HostSendOptionsTo(p.who().conn, options, positioned ? "a player not in our world yet" : "outside a Kismet world of ours");
     }
     if (!recorded || !PartnerTakes<proto::GameOptions>()) return;
     if (world != g.hostOptions.world) g.hostOptions.sent.clear(), g.hostOptions.world = world;
@@ -3054,9 +2683,9 @@ void OwnOptionChanged(int option, int value);
 void SetOptionHook(void* profile, int32_t option, int32_t value, uint32_t suppressUpdate) {
     loaderguard::Frame frame;
     bool const hostOption = std::find(std::begin(kHostOptions), std::end(kHostOptions), option) != std::end(kHostOptions);
-    if (!g.host && !hostOption && !g_ourOptionWrite && profile == g_profile.Raw() && ClientInSession()) OwnOptionChanged(option, value);
+    if (!HostRole() && !hostOption && !g_ourOptionWrite && profile == g_profile.Raw() && ClientInSession()) OwnOptionChanged(option, value);
     g_setOption(profile, option, value, suppressUpdate);
-    if (!g.host || profile != g_profile.Raw() || !hostOption) return;
+    if (!HostRole() || profile != g_profile.Raw() || !hostOption) return;
     HostStampOptions({{static_cast<uint8_t>(option), value}}, "its SetOption call");
 }
 
@@ -3420,7 +3049,7 @@ void HostProgressionList(UBioInventory* inv, bag::List const& sent, bool fresh, 
 
 void HostProgressionScan() {
     static bool busy = false;
-    if (busy || !g.host || !Other().conn) return;
+    if (busy || !HostRole() || !Other().who().conn) return;
     if (screens::HostInCall()) {
         static unsigned held = 0;
         if (held++ < 20) Log("net host: our progression scan inside a watched call of our followed screen: held for the next frame start (%u so far)", held);
@@ -3991,7 +3620,7 @@ void OwnOptionsTick(double now) {
     }
     if (std::exchange(g_own.fileDue, false) && g_own.captured) WriteOwnOptionsFile();
     if (!g_own.captured || ClientLoading()) return;
-    bool session = !g.host && g.join.active && g.clientWelcomed;
+    bool session = !HostRole() && g.join.active && g.clientWelcomed;
     if (session && now < g_own.nextCheckMs) return;
     g_own.nextCheckMs = now + 1000;
     UObject* profile = SessionProfile();
@@ -4014,6 +3643,12 @@ void OwnOptionsTick(double now) {
 }
 
 template <class M>
+void Handle(M const& m, Inbound const& in) {
+    if constexpr (requires { stream::Received(m, in.packet); }) stream::Received(m, in.packet);
+    else OnMessage(m, in);
+}
+
+template <class M>
 void Deliver(proto::Row const& row, uint8_t const* p, size_t n, Inbound const& in) {
     if (in.host && !PeerOf(in.peer) && row.type != proto::MsgType::Hello) {
         static unsigned dropped = 0;
@@ -4024,98 +3659,48 @@ void Deliver(proto::Row const& row, uint8_t const* p, size_t n, Inbound const& i
     wire::Failure why;
     if (row.cls == MsgClass::PassStream) {
         if (!proto::Decode(p, n, m, why, &rec::ReceivedDictionaries())) return rec::ReceiveFailed(row, why, n);
-        return OnMessage(m, in);
+        return Handle(m, in);
     }
     if (!proto::Decode(p, n, m, why))
         return Log("net: WARNING %s from the %s: field %s: %s at byte %zu of %zu: not applied", row.name, in.host ? "client" : "host", why.field,
                    wire::FailText(why.cause), why.offset, n);
     if (!WorldAccept(row, in.world, From(in))) return;
-    OnMessage(m, in);
+    Handle(m, in);
 }
 
 void Dispatch(proto::Row const& row, uint8_t const* p, size_t n, Inbound const& in) {
     switch (row.type) {
 #define MECOOP_CASE(kind, ...) \
     case proto::MsgType::kind: return Deliver<proto::kind>(row, p, n, in);
+        MECOOP_CORE_MESSAGES(MECOOP_CASE)
         MECOOP_MESSAGES(MECOOP_CASE)
 #undef MECOOP_CASE
     }
 }
 
 void ClientMainMenuOwed(char const* why);
-void FormatEndedNotice();
-void Disconnect(ENetPeer* peer, proto::DisconnectReason why, bool later = false) {
-    bool const first = g.ourDisconnects.insert(peer).second;
-    if (first && why == proto::DisconnectReason::Format && (g.host ? PeerOf(peer) != nullptr : g.clientWelcomed && peer == g.clientToHost))
-        FormatEndedNotice();
-    if (!g.host && g.clientWelcomed && peer == g.clientToHost)
+void DropPeer(link::Conn peer, proto::DisconnectReason why, bool later = false) {
+    bool const first = handshake::OurDisconnect(peer);
+    if (first && why == proto::DisconnectReason::Format && (HostRole() ? PeerOf(peer) != nullptr : g.clientWelcomed && peer == link::ToHost()))
+        notice::BuildsDisagree();
+    if (!HostRole() && g.clientWelcomed && peer == link::ToHost())
         ClientMainMenuOwed(why == proto::DisconnectReason::Format   ? "the builds disagree"
                            : why == proto::DisconnectReason::Repeat ? "the host's save led into the same divergence 3 times within 60 s"
                            : why == proto::DisconnectReason::Resync ? "a resync failed twice in a row"
                                                                     : "our own end of it");
-    if (later) enet_peer_disconnect_later(peer, proto::DisconnectData(why));
-    else enet_peer_disconnect(peer, proto::DisconnectData(why));
+    link::Disconnect(peer, proto::DisconnectData(why), later ? link::When::Later : link::When::Queued);
 }
 
-void HostOnIntro(ENetPeer* peer, proto::Intro const& intro);
-void ClientOnIntro(proto::Intro const& intro);
-uint16_t OurProtocol();
-void ReceivePacket(ENetEvent const& e, bool host, double now) {
-    char const* from = host ? "client" : "host";
-    if (proto::IsIntro(e.packet->data, e.packet->dataLength)) {
-        proto::Intro intro;
-        if (!proto::DecodeIntro(e.packet->data, e.packet->dataLength, intro)) {
-            Log("net: WARNING the %s's intro is shorter than its layout (%zu bytes): disconnecting, the builds disagree", from, e.packet->dataLength);
-            return Disconnect(e.peer, proto::DisconnectReason::Format);
-        }
-        return host ? HostOnIntro(e.peer, intro) : ClientOnIntro(intro);
-    }
-    if (!host && !g.join.hostIntroKnown && e.channelID == static_cast<uint8_t>(proto::Channel::Bulk)) {
-        g.join.bulkBeforeIntro.emplace_back(e.packet->data, e.packet->data + e.packet->dataLength);
-        counters::Add("net client: the host's bulk packet before its intro, read after it");
-        Log("net client: the host's bulk packet came before its intro (%zu bytes): read after it", e.packet->dataLength);
-        return;
-    }
-    bool& dropped = host ? g.intros[e.peer].dropped : g.join.droppedBeforeIntro;
-    if (!(host ? g.intros[e.peer].known : g.join.hostIntroKnown && g.join.hostIntro.protocol == OurProtocol())) {
-        if (!dropped)
-            Log("net: a packet of the %s's before its intro or of another protocol dropped (%zu bytes, channel %u)", from, e.packet->dataLength,
-                static_cast<unsigned>(e.channelID));
-        dropped = true;
-        return;
-    }
-    proto::EnvelopeReader envelope(e.packet->data, e.packet->dataLength);
-    if (!envelope.HeaderOk()) {
-        Log("net: WARNING a packet of envelope version %u from the %s (%zu bytes; ours %u): dropped; disconnecting, the builds disagree",
-            envelope.Version(), from, e.packet->dataLength, proto::kEnvelopeVersion);
-        return Disconnect(e.peer, proto::DisconnectReason::Format);
-    }
-    Inbound in{e.peer, host, envelope.World(), now, e.packet->dataLength};
-    for (;;) {
-        uint8_t kind = 0;
-        uint8_t const* payload = nullptr;
-        size_t length = 0;
-        proto::EnvelopeReader::Next next = envelope.Read(kind, payload, length);
-        if (next == proto::EnvelopeReader::Next::End) return;
-        if (next == proto::EnvelopeReader::Next::Broken)
-            return Log("net: WARNING a message from the %s runs past its packet's end (%zu bytes): the rest dropped", from, e.packet->dataLength);
-        proto::Row const* row = proto::RowOf(kind);
-        if (!row) {
-            Log("net: WARNING a message of kind %u from the %s isn't in our table: the packet dropped; disconnecting, the builds disagree",
-                static_cast<unsigned>(kind), from);
-            return Disconnect(e.peer, proto::DisconnectReason::Format);
-        }
-        if (static_cast<uint8_t>(row->channel) != e.channelID) {
-            Log("net: WARNING %s from the %s on channel %u, its row's is %u: dropped", row->name, from, static_cast<unsigned>(e.channelID),
-                static_cast<unsigned>(row->channel));
-            continue;
-        }
-        if (host ? row->dir == proto::Direction::HostToClient : row->dir == proto::Direction::ClientToHost) {
-            Log("net: WARNING %s from the %s, the wrong side: dropped", row->name, from);
-            continue;
-        }
-        Dispatch(*row, payload, length, in);
-    }
+template <class T>
+bool ReadGameTail(std::vector<uint8_t> const& bytes, T& out, char const* kind, link::Conn peer) {
+    wire::Failure why;
+    if (proto::Decode(bytes, out, why)) return true;
+    static unsigned lines = 0;
+    if (lines++ < 10)
+        Log("net: WARNING the %s's %s's game fields: field %s: %s at byte %zu of %zu: disconnecting, the builds disagree",
+            HostRole() ? "client" : "host", kind, why.field, wire::FailText(why.cause), why.offset, bytes.size());
+    DropPeer(peer, proto::DisconnectReason::Format);
+    return false;
 }
 
 }
@@ -4128,18 +3713,15 @@ bool DesignerNoSave() {
 namespace {
 
 void PartnerEndedNotice(std::wstring heading, char const* icon, std::wstring const& who) {
-    if (g.host && DesignerNoSave())
+    if (HostRole() && DesignerNoSave())
         notice::Ended(std::move(heading), text::W(text::Id::RejoinOnLoad, {who}), notice::kEndedMs, text::W(text::Id::NoSaveHint), icon);
-    else if (g.host) notice::Ended(std::move(heading), text::W(text::Id::RejoinMainMenu), notice::kEndedMs, {}, icon);
+    else if (HostRole()) notice::Ended(std::move(heading), text::W(text::Id::RejoinMainMenu), notice::kEndedMs, {}, icon);
     else notice::Ended(std::move(heading), text::W(text::Id::BackToMainMenu), notice::kEndedMs, text::W(text::Id::JoinAgainOnceTheyHost), icon);
 }
 
-void FormatEndedNotice() {
-    notice::Ended(text::W(text::Id::SessionEnded), text::W(text::Id::BuildsDontMatch), notice::kEndedMs, text::W(text::Id::SameVersionNeeded), "warn");
-}
-
+bool g_leaveAsked = false;
 void ClientMainMenuOwed(char const* why) {
-    if (g.host) return;
+    if (HostRole()) return;
     g_mainMenu.owed = true, g_mainMenu.issued = false, g_mainMenu.why = why;
     Log("net: the session ends (%s): our game goes back to its main menu once no load of ours runs", why);
 }
@@ -4158,7 +3740,7 @@ void LogDisconnectReason(uint32_t data, bool ours, std::wstring const& who) {
     }
     if (data >> 16 == static_cast<uint32_t>(proto::DisconnectReason::Repeat)) {
         Log("net: WARNING the other side ended the session: our save led it back into the same divergence 3 times within 60 s of game time");
-        notice::Ended(text::W(text::Id::SessionEnded), text::W(text::Id::PlayerRepeatDivergence, {g.host ? who : names::Partner()}), notice::kEndedMs,
+        notice::Ended(text::W(text::Id::SessionEnded), text::W(text::Id::PlayerRepeatDivergence, {HostRole() ? who : names::Partner()}), notice::kEndedMs,
                       text::W(text::Id::PreventResyncLoops));
     }
     if (data >> 16 == static_cast<uint32_t>(proto::DisconnectReason::HostLoad)) {
@@ -4167,182 +3749,63 @@ void LogDisconnectReason(uint32_t data, bool ours, std::wstring const& who) {
     }
     if (data >> 16 == static_cast<uint32_t>(proto::DisconnectReason::GameStopped)) {
         Log("net: WARNING the other side ended the session: its game stopped (its render thread died; it ends through its crash report)");
-        if (!g.host) PartnerEndedNotice(text::W(text::Id::PlayerGameCrashed, {who}), "left", who);
+        if (!HostRole()) PartnerEndedNotice(text::W(text::Id::PlayerGameCrashed, {who}), "left", who);
     }
     if (data >> 16 == static_cast<uint32_t>(proto::DisconnectReason::StoryEnd)) {
         Log("net: the other side ended the session at the story's end (its script's travel to the main menu after the credits)");
-        notice::Ended(text::W(text::Id::StoryComplete), text::W(text::Id::BackToMainMenu), notice::kEndedMs, text::W(text::Id::ThanksForPlaying), "info");
+        notice::Ended(text::W(text::GameId::StoryComplete), text::W(text::Id::BackToMainMenu), notice::kEndedMs, text::W(text::GameId::ThanksForPlaying), "info");
     }
     if (data >> 16 == static_cast<uint32_t>(proto::DisconnectReason::Crashed)) {
         Log("net: WARNING the other side ended the session: its game crashed (it told us from its crash report)");
-        if (!g.host) PartnerEndedNotice(text::W(text::Id::PlayerGameCrashed, {who}), "left", who);
+        if (!HostRole()) PartnerEndedNotice(text::W(text::Id::PlayerGameCrashed, {who}), "left", who);
     }
 }
 
-constexpr double kLossWindowMs = 10000, kCopiesOffAfterMs = 30000, kLosingConfirmMs = 1000;
-constexpr double kLosingPercent = 0.5;
-int g_copiesForced = -1;
-bool LossOver(std::deque<LossSample>& samples, double now, uint32_t sent, uint32_t received, double* percent) {
-    if (!samples.empty() && sent == samples.back().sent) return false;
-    samples.push_back({now, sent, received});
-    while (samples.size() > 2 && now - samples[1].ms >= kLossWindowMs) samples.pop_front();
-    LossSample const& from = samples.front();
-    if (now - from.ms < kLossWindowMs * 0.9) return false;
-    uint32_t const out = samples.back().sent - from.sent, got = samples.back().received - from.received;
-    if (!out) return false;
-    *percent = got >= out ? 0 : 100.0 * (out - got) / out;
-    return true;
-}
-
-uint32_t LinkDatagramsOut(ENetHost* host, ENetPeer const* peer) {
-    uint32_t out = 0, in = 0;
-    if (host && peer) seal::Datagrams(host, peer->address, &out, &in);
-    return out;
-}
-uint32_t LinkDatagramsIn(ENetHost* host, ENetPeer const* peer) {
-    uint32_t out = 0, in = 0;
-    if (host && peer) seal::Datagrams(host, peer->address, &out, &in);
-    return in;
-}
-
-bool AddressShared(ENetPeer const* peer) {
-    if (!g.host || !peer) return false;
-    for (size_t i = 0; i < g.host->peerCount; ++i) {
-        ENetPeer const& q = g.host->peers[i];
-        if (&q != peer && q.state != ENET_PEER_STATE_DISCONNECTED && q.address.host == peer->address.host && q.address.port == peer->address.port)
-            return true;
-    }
-    return false;
-}
-
-void HostNoteSent(Peer& p, uint64_t sentUs) {
-    LossWatch& l = p.lossOut;
-    l.ours.emplace_back(sentUs, LinkDatagramsOut(g.host, p.conn));
-    if (l.ours.size() > 100) l.ours.pop_front();
-}
-
-void HostNoteLoss(Peer& p, uint64_t echoUs, uint32_t received) {
-    double now = NowMs();
-    LossWatch& l = p.lossOut;
-    if (AddressShared(p.conn)) return void(l.samples.clear());
-    auto ours = std::find_if(l.ours.rbegin(), l.ours.rend(), [&](auto const& o) { return o.first == echoUs; });
-    if (ours == l.ours.rend()) return;
-    bool const first = l.percent < 0;
-    if (!LossOver(l.samples, now, ours->second, received, &l.percent)) return;
-    double const fromMs = l.samples.front().ms;
-    bool losing = l.percent >= kLosingPercent;
-    if (!losing) l.losingSinceMs = 0;
-    else if (!l.losingSinceMs) l.losingSinceMs = now;
-    if (losing) l.belowSinceMs = 0;
-    else if (!l.belowSinceMs) l.belowSinceMs = now;
-    bool held = losing && now - l.losingSinceMs >= kLosingConfirmMs;
-    bool copying = first ? losing : l.copying ? losing || now - l.belowSinceMs < kCopiesOffAfterMs : held;
-    if (copying != l.copying)
-        Log("net host: copies %s to slot %d (it missed %.2f %% of our datagrams over the last %.0f s)", copying ? "on" : "off", p.slot, l.percent,
-            (now - fromMs) / 1000);
-    l.copying = copying;
-}
-
-void HostNoteTheirs(Peer& p, uint64_t sentUs, uint32_t received) {
-    p.lossIn.theirs.emplace_back(sentUs, received);
-    if (p.lossIn.theirs.size() > 100) p.lossIn.theirs.pop_front();
-}
-
-void HostNoteLossIn(Peer& p, uint64_t prevSentUs, uint32_t sent) {
-    LossInWatch& l = p.lossIn;
-    if (AddressShared(p.conn)) return void(l.samples.clear());
-    auto theirs = std::find_if(l.theirs.rbegin(), l.theirs.rend(), [&](auto const& t) { return t.first == prevSentUs; });
-    if (theirs == l.theirs.rend()) return;
-    LossOver(l.samples, NowMs(), sent, theirs->second, &l.percent);
-}
-
-unsigned PingMs(ENetPeer const* peer);
+unsigned PingMs(link::Conn peer);
 void HostLinkFigures(Peer const& p, unsigned* ping, double* loss) {
-    *ping = p.conn ? PingMs(p.conn) : 0;
-    *loss = std::max(p.lossOut.percent, p.lossIn.percent);
+    *ping = p.who().conn ? PingMs(p.who().conn) : 0;
+    *loss = loss::Worse(p.slot);
 }
 
-void LogClockPair(char const* when, ENetAddress const* peer) {
+void LogClockPair(char const* when, link::Conn peer) {
     SYSTEMTIME utc;
     GetSystemTime(&utc);
     uint64_t ours = rec::ClockUs64();
     TIME_ZONE_INFORMATION zone;
     DWORD daylight = GetTimeZoneInformation(&zone);
     long bias = zone.Bias + (daylight == TIME_ZONE_ID_DAYLIGHT ? zone.DaylightBias : 0);
-    char address[64] = "-";
-    if (peer && enet_address_get_host_ip(peer, address, sizeof address) == 0)
-        snprintf(address + strlen(address), sizeof address - strlen(address), ":%u", peer->port);
+    std::string const address = peer ? link::FormatAddress(link::AddressOf(peer)) : std::string("-");
     Log("net: %s: UTC %04u-%02u-%02u %02u:%02u:%02u.%03u = our clock %llu us (local UTC%+ld min); the other side at %s", when, utc.wYear, utc.wMonth,
-        utc.wDay, utc.wHour, utc.wMinute, utc.wSecond, utc.wMilliseconds, static_cast<unsigned long long>(ours), -bias, address);
+        utc.wDay, utc.wHour, utc.wMinute, utc.wSecond, utc.wMilliseconds, static_cast<unsigned long long>(ours), -bias, address.c_str());
 }
 
-RefusedJoin ReleaseRefusal(proto::Intro const* theirs, uint16_t theirProtocol);
 void HostRefusedJoin(RefusedJoin const& r);
-void SendIntro(ENetPeer* peer);
 
-void HostPeerGone(ENetPeer* peer, Peer* player);
+void HostPeerGone(link::Conn peer, Peer* player);
 void HostDropOldPeer(Peer& player);
 void HostResyncDone();
 void AfterLoadNotice();
 
 void HostPlayerLeft(Peer& p, proto::LeaveReason why, bool ownNote) {
     if (ownNote) notice::PartnerLeft(why, PeerName(p));
-    for (Peer& q : g.peers) {
-        if (!q.conn || &q == &p) continue;
-        std::erase_if(q.leavesOwed, [&](proto::RosterLeave const& l) { return l.slot == p.slot; });
-        q.leavesOwed.push_back({static_cast<uint8_t>(p.slot), why});
-    }
+    session::OweLeave(p.who(), why);
     Log("net host: player %d's part of the session ended (%s): the other players' next roster says so", p.slot + 1,
         why == proto::LeaveReason::Crashed ? "its game crashed" : why == proto::LeaveReason::LostConnection ? "the link lost" : "it left");
 }
 
-void HostHandle(ENetEvent const& e) {
-    if (e.type == ENET_EVENT_TYPE_CONNECT) {
-        g.intros.erase(e.peer);
-        if (!reach::Admits(e.peer->address.host, e.peer->address.port)) {
-            char text[32];
-            uint32_t const a = ntohl(e.peer->address.host);
-            snprintf(text, sizeof text, "%u.%u.%u.%u", a >> 24 & 255, a >> 16 & 255, a >> 8 & 255, a & 255);
-            Log("net host: REFUSED a connect from %s:%u: not on this PC's networks and its link not under the pair's key", text,
-                e.peer->address.port);
-            g.refusedPeers.insert(e.peer);
-            g.intros[e.peer].unheard = true;
-            Disconnect(e.peer, proto::DisconnectReason::End);
-            return;
-        }
-        if (seal::KeyTagOf(g.host, e.peer->address) == 0)
-            Log("net host: WARNING the partner joined by address: its link is encrypted but not authenticated (a join by code is both)");
-        bool const introduces = proto::IntroExpected(e.data);
-        if (introduces) SendIntro(e.peer);
-        if (!proto::OurConnect(e.data)) {
-            g.refusedPeers.insert(e.peer);
-            if (introduces)
-                return Log("net host: a client of another protocol (connect data 0x%08x: v%u, ours v%u): refused once its intro names its release",
-                           e.data, e.data & 0xffff, proto::kVersion);
-            if (e.data >> 16 == proto::kConnectMagic)
-                Log("net host: REFUSED a client of another protocol (connect data 0x%08x: v%u, ours v%u; from before the intro: its release unknown)",
-                    e.data, e.data & 0xffff, proto::kVersion);
-            else
-                Log("net host: REFUSED a client of another protocol (connect data 0x%08x: a build before v70, ours v%u)", e.data, proto::kVersion);
-            g.intros[e.peer].unheard = true;
-            HostRefusedJoin(ReleaseRefusal(nullptr, e.data >> 16 == proto::kConnectMagic ? static_cast<uint16_t>(e.data & 0xffff) : 0));
-            Disconnect(e.peer, proto::DisconnectReason::Protocol);
-            return;
-        }
-        g.ourDisconnects.erase(e.peer);
-        enet_peer_throttle_configure(e.peer, ENET_PEER_PACKET_THROTTLE_INTERVAL, ENET_PEER_PACKET_THROTTLE_ACCELERATION, 0);
-        enet_peer_timeout(e.peer, 32, PeerTimeoutMs(), PeerTimeoutMs());
-        Log("net host: peer connected (ENet's throttle: deceleration 0; timeout %u ms)", PeerTimeoutMs());
-        LogClockPair("the client's connect", &e.peer->address);
-    } else if (e.type == ENET_EVENT_TYPE_RECEIVE) {
-        if (g.refusedPeers.count(e.peer) && (!proto::IsIntro(e.packet->data, e.packet->dataLength) || g.intros[e.peer].unheard))
-            Log("net host: a packet of the refused client dropped unread (%zu bytes)", e.packet->dataLength);
-        else ReceivePacket(e, true, NowMs());
-        enet_packet_destroy(e.packet);
-    } else if (e.type == ENET_EVENT_TYPE_DISCONNECT) {
-        bool ours = g.ourDisconnects.erase(e.peer) > 0;
-        g.intros.erase(e.peer);
-        if (g.refusedPeers.erase(e.peer)) return Log("net host: the refused client disconnected");
+void HostHandle(link::Event const& e) {
+    if (e.type == link::EventType::Connect) {
+        if (!handshake::HostConnect(e.peer, e.data)) return;
+        link::SetThrottleDeceleration(e.peer, 0);
+        link::SetTimeout(e.peer, 32, silence::LinkTimeoutMs(), silence::LinkTimeoutMs());
+        Log("net host: peer connected (ENet's throttle: deceleration 0; timeout %u ms)", silence::LinkTimeoutMs());
+        LogClockPair("the client's connect", e.peer);
+    } else if (e.type == link::EventType::Receive) {
+        handshake::HostPacket(e.peer, e.channelID, e.packet.data(), e.packet.size(), NowMs());
+    } else if (e.type == link::EventType::Disconnect) {
+        handshake::HostEnd const end = handshake::HostDisconnect(e.peer);
+        bool const ours = end.ours;
+        if (end.refused) return Log("net host: the refused client disconnected");
         Peer* const player = PeerOf(e.peer);
         LogDisconnectReason(e.data, ours, player ? PeerName(*player) : names::Partner());
         bool const partner = player != nullptr;
@@ -4352,7 +3815,7 @@ void HostHandle(ENetEvent const& e) {
             uint32_t const reason = e.data >> 16;
             bool const lost = !e.data || reason == static_cast<uint32_t>(R::Dropped);
             bool const crashed = e.data && (reason == static_cast<uint32_t>(R::Crashed) || reason == static_cast<uint32_t>(R::GameStopped));
-            if (e.data && reason == static_cast<uint32_t>(R::Format)) FormatEndedNotice();
+            if (e.data && reason == static_cast<uint32_t>(R::Format)) notice::BuildsDisagree();
             HostPlayerLeft(*player, lost ? proto::LeaveReason::LostConnection : crashed ? proto::LeaveReason::Crashed : proto::LeaveReason::Left,
                            lost || crashed || reason == static_cast<uint32_t>(R::End));
             Log("net: %s: no menu opened, our game plays on alone", lost ? "the link lost" : "the partner left");
@@ -4363,31 +3826,32 @@ void HostHandle(ENetEvent const& e) {
     }
 }
 
-void HostPeerGone(ENetPeer* peer, Peer* player) {
+void HostPeerGone(link::Conn peer, Peer* player) {
     if (!player) {
         return;
     }
     Peer& p = *player;
     bool const bridge = &p == &Other();
-    uint64_t const gone = p.player;
-    g_records.End(peer, "the client left"), p.conn = nullptr, p.player = 0, p.awaitsLoad = false, p.resyncGiveUps = 0;
+    uint64_t const gone = p.who().id;
+    g_records.End(peer, "the client left"), p.awaitsLoad = false, p.resyncGiveUps = 0;
     p.joining = false, p.announce = false;
     notice::DropInLobby(p.slot, "that player left again");
     p.load = {}, p.world = {};
     if (p.remote.id) g.shotsIn.erase(p.remote.id);
-    p.name.clear(), p.rosterSent.clear(), p.leavesOwed.clear();
-    if (bridge && PlayersIn()) names::SetPartner(Other().name);
-    reach::HostPlayerGone(gone, g_playersAdmitted - PlayersIn());
+    agree::PlayerGone(static_cast<uint8_t>(p.slot));
+    session::Free(p.who());
+    if (bridge && PlayersIn()) names::SetPartner(Other().who().name);
+    reach::HostPlayerGone(gone, session::Admitted() - PlayersIn());
     if (!PlayersIn()) {
         g.load.noteOwed = false, g.load.retryNext = false;
         if (g.resync.phase != State::Resync::Phase::None) Log("net host: resync %u given up (client disconnected)", g.resync.sequence);
         g.resync = {};
     } else if (g.resync.phase == State::Resync::Phase::WaitAble && g.resync.joining && !g.resync.ladder && !g.resync.answersLadder &&
-               !g.resync.ownLoad && std::none_of(g.peers.begin(), g.peers.end(), [](Peer const& q) { return q.conn && q.joining; })) {
+               !g.resync.ownLoad && std::none_of(g.peers.begin(), g.peers.end(), [](Peer const& q) { return q.who().conn && q.joining; })) {
         Log("net host: resync %u given up (the player it was for left; %d still in)", g.resync.sequence, PlayersIn());
         g.resync = {};
     } else if (g.resync.phase == State::Resync::Phase::Sent &&
-               std::none_of(g.peers.begin(), g.peers.end(), [](Peer const& q) { return q.conn && !q.joining; })) {
+               std::none_of(g.peers.begin(), g.peers.end(), [](Peer const& q) { return q.who().conn && !q.joining; })) {
         uint32_t const sequence = g.resync.sequence;
         Log("net host: resync %u given up (every player it went to left; %d joined after it): a fresh one for them", sequence, PlayersIn());
         g.resync = {};
@@ -4399,23 +3863,19 @@ void HostPeerGone(ENetPeer* peer, Peer* player) {
     if (PlayersIn() && g.load.syncSent && !AnyUnsettled()) AfterLoadNotice();
     p.pause.remote = false, p.pause.remoteWheel = false;
     p.pause.remoteActivity = proto::PartnerActivity::None;
-    p.stall = {};
+    silence::Clear(p.slot);
     if (p.remote.id) HostReleaseRemote(p, "client disconnected");
     pointing::PlayerGone(p.slot);
     mirror::OnPlayerGone(p.slot);
 }
 
 void HostDropOldPeer(Peer& player) {
-    ENetPeer* const old = player.conn;
+    link::Conn const old = player.who().conn;
     Log("net host: player %d joined again from a new connection while we held its old one (silent for %u ms): the old one dropped",
-        player.slot + 1, HeardSilentMs(g.host, old));
-    std::erase_if(g.hostEvents, [&](State::Received& q) {
-        if (q.event.peer != old) return false;
-        if (q.event.type == ENET_EVENT_TYPE_RECEIVE && q.event.packet) enet_packet_destroy(q.event.packet);
-        return true;
-    });
-    g.intros.erase(old), g.ourDisconnects.erase(old);
-    enet_peer_disconnect_now(old, proto::DisconnectData(proto::DisconnectReason::End));
+        player.slot + 1, link::HeardSilentMs(old));
+    inbox::Drop(old, true);
+    handshake::Forget(old);
+    link::Disconnect(old, proto::DisconnectData(proto::DisconnectReason::End), link::When::Now);
     HostPeerGone(old, &player);
 }
 
@@ -4443,131 +3903,26 @@ proto::Environment LocalEnvironment() {
     return e;
 }
 
-std::string ReleaseText(std::string const& version, uint64_t build, std::string const& otherVersion) {
-    if (version != otherVersion || !build) return "ME-Coop " + version;
-    char id[32];
-    snprintf(id, sizeof id, "%012llx%s", static_cast<unsigned long long>(build & 0xffffffffffffull), (build >> 62) & 1 ? "-dirty" : "");
-    return "ME-Coop " + version + " (build " + id + ")";
-}
-
 std::string g_testModVersion;
 uint16_t g_testProtocol = 0;
+uint8_t g_testGame = 0;
+uint16_t g_testGameProtocol = 0;
 
 std::string OurRelease() {
     return g_testModVersion.empty() ? std::string(kModVersion) : g_testModVersion;
 }
 uint16_t OurProtocol() {
-    return g_testProtocol && !g.host ? g_testProtocol : proto::kVersion;
+    return g_testProtocol && !HostRole() ? g_testProtocol : proto::kCoreVersion;
 }
-
-void SendIntro(ENetPeer* peer) {
-    std::vector<uint8_t> const bytes = proto::EncodeIntro({OurProtocol(), BuildIdNumber(), OurRelease()});
-    ENetPacket* packet = enet_packet_create(bytes.data(), bytes.size(), ENET_PACKET_FLAG_RELIABLE);
-    if (!packet) return Log("net: WARNING our intro couldn't be made: the other side refuses what follows");
-    if (enet_peer_send(peer, static_cast<uint8_t>(proto::Channel::Ordered), packet) < 0) {
-        enet_packet_destroy(packet);
-        return Log("net: WARNING our intro wasn't queued: the other side refuses what follows");
-    }
-    if (g.host && peer->host == g.host) CopiesNote(peer, bytes);
-    Log("net: our intro sent (protocol v%u, ME-Coop %s, build %s)", static_cast<unsigned>(OurProtocol()), OurRelease().c_str(), BuildIdText());
+proto::Intro OurIntro() {
+    proto::Intro in{OurProtocol(), BuildIdNumber(), OurRelease()};
+    in.game = g_testGame && !HostRole() ? g_testGame : proto::kGame;
+    in.gameProtocol = g_testGameProtocol && !HostRole() ? g_testGameProtocol : proto::kVersion;
+    return in;
 }
 
 bool MainMenuUp() {
     return flash::FindPanel("MainMenu") != nullptr;
-}
-
-int CompareReleases(std::string const& a, std::string const& b) {
-    struct Parsed {
-        unsigned long long n[3] = {};
-        std::vector<std::string> pre;
-        bool ok = false;
-    };
-    auto parse = [](std::string const& text) {
-        Parsed p;
-        std::string core = text, pre;
-        if (size_t const dash = text.find('-'); dash != std::string::npos) core = text.substr(0, dash), pre = text.substr(dash + 1);
-        if (size_t const plus = pre.find('+'); plus != std::string::npos) pre.resize(plus);
-        int part = 0;
-        size_t i = 0;
-        while (part < 3) {
-            size_t j = i;
-            while (j < core.size() && core[j] >= '0' && core[j] <= '9') ++j;
-            if (j == i || j - i > 9) return p;
-            p.n[part++] = std::stoull(core.substr(i, j - i));
-            if (part < 3) {
-                if (j >= core.size() || core[j] != '.') return p;
-                i = j + 1;
-            } else if (j != core.size()) {
-                return p;
-            }
-        }
-        for (size_t at = 0; !pre.empty() && at <= pre.size();) {
-            size_t const dot = pre.find('.', at);
-            p.pre.push_back(pre.substr(at, dot == std::string::npos ? std::string::npos : dot - at));
-            if (dot == std::string::npos) break;
-            at = dot + 1;
-        }
-        for (std::string const& id : p.pre)
-            if (id.empty() || id == "dev") return p;
-        p.ok = true;
-        return p;
-    };
-    Parsed const x = parse(a), y = parse(b);
-    if (!x.ok || !y.ok) return 0;
-    for (int i = 0; i < 3; ++i)
-        if (x.n[i] != y.n[i]) return x.n[i] < y.n[i] ? -1 : 1;
-    if (x.pre.empty() || y.pre.empty()) return x.pre.empty() == y.pre.empty() ? 0 : x.pre.empty() ? 1 : -1;
-    auto const numeric = [](std::string const& id) { return id.size() <= 9 && id.find_first_not_of("0123456789") == std::string::npos; };
-    for (size_t i = 0; i < x.pre.size() && i < y.pre.size(); ++i) {
-        std::string const &p = x.pre[i], &q = y.pre[i];
-        if (p == q) continue;
-        bool const pn = numeric(p), qn = numeric(q);
-        if (pn && qn) return std::stoull(p) < std::stoull(q) ? -1 : 1;
-        if (pn != qn) return pn ? -1 : 1;
-        return p < q ? -1 : 1;
-    }
-    return x.pre.size() == y.pre.size() ? 0 : x.pre.size() < y.pre.size() ? -1 : 1;
-}
-
-RefusedJoin ReleaseRefusal(proto::Intro const* theirs, uint16_t theirProtocol) {
-    RefusedJoin r;
-    r.kind = RefusedJoin::Kind::Release;
-    std::string const ourRelease = OurRelease();
-    if (theirs) {
-        r.theirs = ReleaseText(theirs->release, theirs->buildId, ourRelease);
-        r.theirVersion = theirs->release;
-    }
-    r.ours = ReleaseText(ourRelease, BuildIdNumber(), theirs ? theirs->release : std::string());
-    r.theirsOlder = !theirs && theirProtocol < proto::kFirstIntroProtocol;
-    r.order = r.theirsOlder ? -1 : theirs ? CompareReleases(theirs->release, ourRelease) : 0;
-    return r;
-}
-
-void RefusedNotice(RefusedJoin const& r, bool host) {
-    using K = RefusedJoin::Kind;
-    std::wstring const other = names::Player(!host, r.name);
-    std::wstring const theirs = FromUtf8(r.theirs), ours = FromUtf8(r.ours);
-    using text::Id;
-    std::wstring const release = r.theirs.empty() ? text::W(r.theirsOlder ? Id::AnOlderRelease : Id::AnotherRelease) : theirs;
-    std::wstring line, hint;
-    if (r.kind == K::Release) {
-        line = host ? text::W(Id::TheyRunYouRun, {release, ours}) : text::W(Id::PlayerRunsYouRun, {other, release, ours});
-        hint = text::W(Id::SameVersionNeeded);
-    } else if (r.kind == K::GameVersion) {
-        line = host ? text::W(Id::TheyRunGameVersion, {theirs, ours}) : text::W(Id::PlayerRunsGameVersion, {other, theirs, ours});
-        hint = text::W(Id::SameVersionNeeded);
-    } else if (r.kind == K::UnsupportedBuild) {
-        line = text::W(host ? Id::TheirBuildUnsupported : Id::YourBuildUnsupported);
-        hint = text::W(Id::ItsVersion, {host ? theirs : ours});
-    } else if (r.kind == K::SessionFull) {
-        size_t in = 0;
-        std::wstring const with = host ? PeerNames([](Peer const&) { return true; }, &in) : std::wstring();
-        line = host ? text::W(Id::AlreadyPlayingWith, {in ? with : names::Partner()}) : text::W(Id::PlayerSessionFull, {other});
-        hint = text::W(host ? Id::SessionIsFull : Id::JoinOnceSessionEnds);
-    } else {
-        return;
-    }
-    notice::Ended(host ? text::W(Id::PlayerCouldntJoin, {other}) : text::W(Id::CouldntJoin), line, notice::kEndedMs, hint, "warn", !host);
 }
 
 void HostRefusedJoin(RefusedJoin const& r) {
@@ -4576,45 +3931,33 @@ void HostRefusedJoin(RefusedJoin const& r) {
         g.lobbyRefused = r;
         return Log("net host: the lobby's card says the refused join");
     }
-    RefusedNotice(r, true);
+    size_t in = 0;
+    std::wstring const with = PeerNames([](Peer const&) { return true; }, &in);
+    notice::JoinRefused(r, true, in ? with : names::Partner());
 }
 
 void JoinRefused(RefusedJoin const& r) {
     g.join.refused = r;
-    g.join.link = LobbyInfo::Link::Refused;
-    if (!MainMenuUp()) RefusedNotice(r, false);
+    g.join.link = session::LobbyInfo::Link::Refused;
+    if (!MainMenuUp()) notice::JoinRefused(r, false);
 }
 
-void HostOnIntro(ENetPeer* peer, proto::Intro const& intro) {
-    State::PeerIntro& known = g.intros[peer];
-    if (known.known) return;
-    known.known = true, known.intro = intro;
-    Log("net host: the client's intro: protocol v%u, ME-Coop %s (build %012llx)", static_cast<unsigned>(intro.protocol), intro.release.c_str(),
-        static_cast<unsigned long long>(intro.buildId & 0xffffffffffffull));
-    if (!g.refusedPeers.count(peer)) {
-        if (intro.protocol == proto::kVersion) return;
-        Log("net host: WARNING the client's intro names protocol v%u, its connect ours (v%u): disconnecting, the builds disagree",
-            static_cast<unsigned>(intro.protocol), static_cast<unsigned>(proto::kVersion));
-        return Disconnect(peer, proto::DisconnectReason::Format);
+class HandshakeGame final : public handshake::Game {
+    proto::Intro OurIntro() override { return net::OurIntro(); }
+    char const* BuildText() override { return BuildIdText(); }
+    double NowMs() override { return OurClockMs(); }
+    void Count(char const* what) override { counters::Add(what); }
+    std::optional<handshake::Kind> KindOf(uint8_t id) override {
+        proto::Row const* const row = proto::RowOf(id);
+        if (!row) return std::nullopt;
+        return handshake::Kind{row->name, row->channel, row->dir};
     }
-    RefusedJoin const r = ReleaseRefusal(&intro, intro.protocol);
-    Log("net host: REFUSED a client of another protocol: it runs %s (protocol v%u), we run %s (protocol v%u)", r.theirs.c_str(),
-        static_cast<unsigned>(intro.protocol), r.ours.c_str(), static_cast<unsigned>(proto::kVersion));
-    HostRefusedJoin(r);
-    Disconnect(peer, proto::DisconnectReason::Protocol, true);
-}
-
-void ClientOnIntro(proto::Intro const& intro) {
-    if (g.join.hostIntroKnown) return;
-    g.join.hostIntroKnown = true, g.join.hostIntro = intro;
-    Log("net client: the host's intro: protocol v%u, ME-Coop %s (build %012llx)", static_cast<unsigned>(intro.protocol), intro.release.c_str(),
-        static_cast<unsigned long long>(intro.buildId & 0xffffffffffffull));
-    if (intro.protocol == OurProtocol()) return;
-    RefusedJoin const r = ReleaseRefusal(&intro, intro.protocol);
-    Log("net client: REFUSED: the host runs %s (protocol v%u), we run %s (protocol v%u)", r.theirs.c_str(), static_cast<unsigned>(intro.protocol),
-        r.ours.c_str(), static_cast<unsigned>(OurProtocol()));
-    JoinRefused(r);
-}
+    void Dispatch(uint8_t id, uint8_t const* payload, size_t size, Inbound const& in) override { net::Dispatch(*proto::RowOf(id), payload, size, in); }
+    void Drop(link::Conn conn, proto::DisconnectReason why, bool later) override { DropPeer(conn, why, later); }
+    void HostRefused(RefusedJoin const& r) override { HostRefusedJoin(r); }
+    void WeAreRefused(RefusedJoin const& r) override { JoinRefused(r); }
+} g_handshakeGame;
+[[maybe_unused]] bool const g_handshakeGameSet = (handshake::SetGame(&g_handshakeGame), true);
 
 void CompareEnvironment(proto::Environment const& theirs, char const* side) {
     proto::Environment ours = LocalEnvironment();
@@ -4634,101 +3977,91 @@ void CompareEnvironment(proto::Environment const& theirs, char const* side) {
 bool MenuMap(std::string const& map);
 
 void OnMessage(proto::Hello const& hello, Inbound const& in) {
-    CompareEnvironment(hello.environment, "client");
+    proto::HelloGame ask;
+    if (!ReadGameTail(hello.game, ask, "hello", in.peer)) return;
+    CompareEnvironment(ask.environment, "client");
     game_build::Build const& own = game_build::Current();
-    char const* clientBuild = game_build::Supported(hello.exeSha256);
-    uint64_t const ownBuild = BuildIdNumber();
-    auto const introIt = g.intros.find(in.peer);
-    proto::Intro const* intro = introIt != g.intros.end() && introIt->second.known ? &introIt->second.intro : nullptr;
-    if (!intro) Log("net host: WARNING the client's hello came without its intro: refused as another release");
-    std::string const ourRelease = OurRelease();
-    bool const otherRelease = !intro || intro->release != ourRelease || (intro->buildId && ownBuild && intro->buildId != ownBuild);
-    Peer* const again = PeerOf(in.peer);
-    Peer* rejoin = nullptr;
-    Peer* freeSlot = nullptr;
-    for (Peer& p : g.peers) {
-        if (p.conn && p.conn != in.peer && hello.player && hello.player == p.player) rejoin = &p;
-        if (!p.conn && !freeSlot) freeSlot = &p;
-    }
-    bool const samePlayer = rejoin != nullptr;
-    bool const full = !again && !rejoin && (PlayersIn() >= g_playersAdmitted || !freeSlot);
-    proto::Refusal refusal = !clientBuild                         ? proto::Refusal::UnsupportedBuild
-                             : hello.gameVersion != own.version ? proto::Refusal::GameVersion
-                             : otherRelease                     ? proto::Refusal::ModRelease
-                             : full                             ? proto::Refusal::SessionFull
-                                                                : proto::Refusal::None;
-    bool accepted = refusal == proto::Refusal::None;
+    char const* clientBuild = game_build::Supported(ask.exeSha256);
+    proto::Intro const* const intro = handshake::IntroOf(in.peer);
+    proto::GameRefusal const gameRefusal = !clientBuild                    ? proto::GameRefusal::UnsupportedBuild
+                                           : ask.gameVersion != own.version ? proto::GameRefusal::GameVersion
+                                                                            : proto::GameRefusal::None;
+    handshake::Verdict const verdict = handshake::Judge(in.peer, hello, gameRefusal != proto::GameRefusal::None);
+    session::Place const& place = verdict.place;
+    proto::Refusal const refusal = verdict.refusal;
+    bool const accepted = refusal == proto::Refusal::None;
     bool const noWorld = MenuMap(g.load.map) || g.load.map.empty();
-    proto::JoinStart const start = hello.start == proto::JoinStart::HostNextLoad || noWorld ? proto::JoinStart::HostNextLoad : proto::JoinStart::HostSave;
-    proto::Welcome w{accepted, static_cast<uint32_t>(NowMs() - g.startMs), refusal, LocalEnvironment(), start, own.version};
+    proto::JoinStart const start = ask.start == proto::JoinStart::HostNextLoad || noWorld ? proto::JoinStart::HostNextLoad : proto::JoinStart::HostSave;
+    proto::Welcome w;
+    w.accepted = accepted, w.hostTimeMs = static_cast<uint32_t>(NowMs() - g.startMs), w.refusal = refusal;
+    w.gameRefusal = static_cast<uint8_t>(gameRefusal);
     w.name = ToUtf8(names::Own());
-    if (accepted) w.slot = static_cast<uint8_t>((again ? again : rejoin ? rejoin : freeSlot)->slot);
-    Send(in.peer, w);
-    RefusedJoin const release = ReleaseRefusal(intro, intro ? intro->protocol : proto::kVersion);
+    if (accepted) w.slot = static_cast<uint8_t>(place.slot->slot);
+    if (wire::Failure why; !proto::EncodeTail(proto::WelcomeGame{LocalEnvironment(), start, own.version}, w.game, why)) {
+        Log("net host: WARNING our welcome's game fields: field %s: %s: no welcome; disconnecting the client", why.field, wire::FailText(why.cause));
+        return DropPeer(in.peer, proto::DisconnectReason::Format);
+    }
+    SendMsg(in.peer, w);
+    RefusedJoin const release = handshake::ReleaseRefusal(intro, intro ? intro->protocol : proto::kCoreVersion);
     std::string const theirs = intro ? release.theirs : "no intro", ours = release.ours;
-    Log("net host: hello: client game %s (exe sha256 %s, %s), %s -> %s", game_build::VersionText(hello.gameVersion).c_str(),
-        game_build::Hex(hello.exeSha256).c_str(), clientBuild ? clientBuild : "not a supported build", theirs.c_str(),
-        accepted                                       ? "accepted"
-        : refusal == proto::Refusal::UnsupportedBuild ? "REFUSED (unsupported game build)"
-        : refusal == proto::Refusal::GameVersion      ? "REFUSED (another game version)"
-        : refusal == proto::Refusal::SessionFull      ? "REFUSED (another player 2 is in our session)"
+    Log("net host: hello: client game %s (exe sha256 %s, %s), %s -> %s", game_build::VersionText(ask.gameVersion).c_str(),
+        game_build::Hex(ask.exeSha256).c_str(), clientBuild ? clientBuild : "not a supported build", theirs.c_str(),
+        accepted                                                ? "accepted"
+        : gameRefusal == proto::GameRefusal::UnsupportedBuild ? "REFUSED (unsupported game build)"
+        : gameRefusal == proto::GameRefusal::GameVersion      ? "REFUSED (another game version)"
+        : refusal == proto::Refusal::SessionFull              ? "REFUSED (another player 2 is in our session)"
             : ("REFUSED (another ME-Coop release: ours is " + ours + ")").c_str());
     if (!accepted) {
         RefusedJoin r;
         using K = RefusedJoin::Kind;
         if (refusal == proto::Refusal::ModRelease) r = release;
-        else if (refusal == proto::Refusal::GameVersion)
-            r.kind = K::GameVersion, r.theirs = game_build::VersionText(hello.gameVersion), r.ours = game_build::VersionText(own.version);
+        else if (gameRefusal == proto::GameRefusal::GameVersion)
+            r.kind = K::GameVersion, r.theirs = game_build::VersionText(ask.gameVersion), r.ours = game_build::VersionText(own.version);
         else if (refusal == proto::Refusal::SessionFull) r.kind = K::SessionFull;
-        else r.kind = K::UnsupportedBuild, r.theirs = game_build::VersionText(hello.gameVersion);
+        else r.kind = K::UnsupportedBuild, r.theirs = game_build::VersionText(ask.gameVersion);
         r.name = hello.name;
         HostRefusedJoin(r);
-        return Disconnect(in.peer, proto::DisconnectReason::End, true);
+        return DropPeer(in.peer, proto::DisconnectReason::End, true);
     }
-    Peer& p = again ? *again : rejoin ? *rejoin : *freeSlot;
-    if (samePlayer) HostDropOldPeer(p);
+    Peer& p = SlotPeer(place.slot->slot);
+    if (place.rejoin) HostDropOldPeer(p);
     p.load.settled = false, p.load.syncFrom = 0, g.load.syncSent = false;
     p.load.remoteMap.clear(), p.load.remoteWorldKnown = false;
     p.world = {};
     g.pause.localSent = false, g.pause.localWheel = false;
     p.pause.sent = {};
     g.pause.activityOwed = true;
-    if (p.conn != in.peer)
+    if (p.who().conn != in.peer)
         p.pause.remote = false, p.pause.remoteMode = 0, p.pause.remotePanel.clear(), p.pause.remoteWheel = false, p.pause.remoteActivity = proto::PartnerActivity::None;
     if (g.load.ready) SendMapReady(in.peer);
-    static uint32_t s_joins = 0;
-    bool const newPlayer = p.conn != in.peer;
-    if (newPlayer) p.joinOrder = ++s_joins;
-    p.conn = in.peer, ++p.connection;
+    bool const newPlayer = session::Admit(p.who(), in.peer, hello.player, ToUtf8(names::Filter(FromUtf8(hello.name))));
     if (std::vector<proto::GameOption> const options = HostOptionsNow(); !options.empty())
         HostSendOptionsTo(in.peer, options, "the player's welcome");
     else
         Log("net host: WARNING our profile isn't known at player %d's welcome: our gameplay options not sent (its own stay until our next "
             "change; the state check finds them)",
             p.slot);
-    p.player = hello.player;
-    p.name = ToUtf8(names::Filter(FromUtf8(hello.name))), p.rosterSent.clear();
-    Log("net host: the client holds slot %d (players in: %d of %d admitted)", p.slot, PlayersIn(), g_playersAdmitted);
+    Log("net host: the client holds slot %d (players in: %d of %d admitted)", p.slot, PlayersIn(), session::Admitted());
     if (&p == &Other()) names::SetPartner(hello.name);
-    reach::HostPlayerIn(g.host, in.peer->address.host, in.peer->address.port, p.player, FromUtf8(p.name), g_playersAdmitted - PlayersIn(), g_playersAdmitted);
+    reach::HostPlayerIn(link::RawHost(link::Listening()), link::AddressOf(in.peer).host, link::AddressOf(in.peer).port, p.who().id, FromUtf8(p.who().name), session::Admitted() - PlayersIn(), session::Admitted());
     g.lobbyRefused = {};
     notice::DropEnded("player 2 joined: a new session");
     p.resyncGiveUps = 0;
-    p.companionSlot = hello.companionSlot == 0xFF ? kNoCompanion : hello.companionSlot;
-    p.character = hello.companionCharacter;
+    p.companionSlot = ask.companionSlot == 0xFF ? kNoCompanion : ask.companionSlot;
+    p.character = ask.companionCharacter;
     p.chosen.clear(), p.chosenBefore.clear(), p.picked = false;
     p.offered = 0, p.offerSent = false, p.offerTurnedDown = false;
-    p.lossOut = {}, p.lossIn = {}, p.present = {};
+    loss::Restart(p.slot), heartbeat::Restart(p.slot), p.present = {};
     g.hostOptions = {};
     g.hostProgression = {};
     p.sync.status = proto::SyncStatus::Unknown, p.sync.mismatch = 0, p.sync.verdictMs = 0, p.sync.checks = 0, p.sync.repairs = 0;
     p.sync.partnerAwaitsSave = false;
-    p.brake.hostStarts.clear(), p.brake.cantKeepUp = false;
-    if (start != hello.start) Log("net host: the client asked to start from %s; it starts from %s (our world decides)",
-                                  hello.start == proto::JoinStart::HostSave ? "our save" : "our next load",
+    p.brakes = {};
+    if (start != ask.start) Log("net host: the client asked to start from %s; it starts from %s (our world decides)",
+                                ask.start == proto::JoinStart::HostSave ? "our save" : "our next load",
                                   start == proto::JoinStart::HostSave ? "our save" : "our next load");
     p.joining = start == proto::JoinStart::HostSave;
-    p.announce = p.joining && g_playersAdmitted > 1;
+    p.announce = p.joining && session::Admitted() > 1;
     if (p.joining) p.load.waitLoading = true;
     if (p.joining && g.resync.phase == State::Resync::Phase::WaitAble) g.resync.joining = true;
     if (p.joining) HostResyncStart("the client joins", true);
@@ -4736,7 +4069,7 @@ void OnMessage(proto::Hello const& hello, Inbound const& in) {
         p.load.waitLoading = true;
         p.awaitsLoad = true;
         Log("net host: the client starts from the save we load next");
-        if (newPlayer && noWorld) notice::PlayerInLobby(p.slot, PeerName(p), 1 + PlayersIn(), 1 + g_playersAdmitted);
+        if (newPlayer && noWorld) notice::PlayerInLobby(p.slot, PeerName(p), 1 + PlayersIn(), 1 + session::Admitted());
     }
 }
 
@@ -4778,7 +4111,7 @@ void HostResyncDone() {
     bool joinAfter = false;
     for (Peer& p : g.peers) {
         if (SyncWaitsFor(p)) p.resyncGiveUps = 0;
-        joinAfter |= p.conn && p.joining;
+        joinAfter |= p.who().conn && p.joining;
     }
     if (!again && !joinAfter) return;
     HostResyncStart(joinAfter ? "a player joined while the last resync's save was out" : "the client's ladder asked in the last resync's world", joinAfter);
@@ -4793,7 +4126,7 @@ void OnMessage(proto::SyncAck const& ack, Inbound const& in) {
         if (!AnyUnsettled()) AfterLoadNotice();
         p.world.peer = in.world & proto::kWorldGeneration, p.world.peerKnown = true, p.world.stalePeerKnown = false;
         Log("net host: sync %u applied by the client after %.0f ms", ack.sequence, NowMs() - g.load.syncSentMs);
-        if (g_playersAdmitted > 1)
+        if (session::Admitted() > 1)
             Log("net host: sync %u: player %d settled (%d players in, %s)", ack.sequence, p.slot + 1, PlayersIn(),
                 AnyUnsettled() ? "waiting for the other" : "every player settled");
         if (std::exchange(p.announce, false)) notice::PlayerJoined(PeerName(p));
@@ -4805,8 +4138,8 @@ void OnMessage(proto::SyncVerdict const& m, Inbound const& in) {
     HostOnVerdict(From(in), m);
 }
 
-void OnMessage(proto::ScriptQuery const& m, Inbound const&) {
-    HostOnScriptQuery(m);
+void OnMessage(proto::ScriptQuery const& m, Inbound const& in) {
+    check::OnQuery(m, From(in).slot);
 }
 
 void OnMessage(proto::ExistsAsk const& m, Inbound const& in) {
@@ -4823,7 +4156,7 @@ void OnMessage(proto::ControlRequest const& m, Inbound const& in) {
 
 void OnMessage(proto::ControlReturn const& m, Inbound const& in) {
     Peer& p = From(in);
-    if (!g.host || !DrivenBy(p, in.peer) || m.id != p.remote.id || !p.remote.pawn.Kept())
+    if (!HostRole() || !DrivenBy(p, in.peer) || m.id != p.remote.id || !p.remote.pawn.Kept())
         return Log("net host: the client handed back id %u, which isn't the companion it controls (id %u): nothing to do", m.id, p.remote.id);
     Log("net host: the client couldn't take id %u: back to our AI", m.id);
     HostReleaseRemote(p, "the client couldn't take it");
@@ -4833,7 +4166,7 @@ void OnMessage(proto::ControlReturn const& m, Inbound const& in) {
 void OnMessage(proto::UseRequest const& m, Inbound const& in) {
     if (DrivenBy(From(in), in.peer)) return HostOnUseRequest(From(in), m);
     Log("net host: use %u of the client (%s) refused: we have no companion of its", m.interaction, m.path.c_str());
-    Send(in.peer, proto::UseResult{m.interaction, false, proto::UseRefusal::NotFound});
+    SendMsg(in.peer, proto::UseResult{m.interaction, false, proto::UseRefusal::NotFound});
 }
 
 void OnMessage(proto::UiDecision const& m, Inbound const& in) {
@@ -4858,6 +4191,7 @@ void OnMessage(proto::ResyncRequest const& m, Inbound const& in) {
         return Log("net host: the client's ladder asks a resync in resync %u's world: it follows that resync's end", g.resync.sequence);
     }
     if (running && m.why != proto::ResyncAsk::GaveUp) {
+        g.resync.carried = false;
         if (m.why == proto::ResyncAsk::Ladder && g.resync.phase != State::Resync::Phase::Sent) g.resync.answersLadder = true;
         return Log("net host: the client asks a resync while resync %u runs: it comes", g.resync.sequence);
     }
@@ -4871,14 +4205,14 @@ void OnMessage(proto::ResyncRequest const& m, Inbound const& in) {
 }
 
 void OnMessage(proto::ResyncGivenUp const& m, Inbound const&) {
-    if (g.host) return;
+    if (HostRole()) return;
     g.load.hostGaveUp = m.sequence;
     Log("net join: the host gave resync %u up: a fresh one follows%s", m.sequence,
         g.load.startWaiting && g.load.startResync == m.sequence ? " (our wait at its start point ends)" : "");
 }
 
 void OnMessage(proto::PathQuery const& m, Inbound const& in) {
-    Send(in.peer, rec::AnswerPaths(m));
+    SendMsg(in.peer, rec::AnswerPaths(m));
 }
 
 void OnMessage(proto::ClientSnapshot const& h, Inbound const& in) {
@@ -4967,7 +4301,7 @@ void ClientApplyPendingDeaths();
 void ClientOnForcedMove(proto::ForcedMove const& msg);
 void HostSendForcedMove(Peer& p, proto::MoveReason reason);
 void HostDrivenAt(Peer& p, APawn* pawn) {
-    p.remote.lastDriven = PlaceNow(pawn);
+    p.remote.lastDriven = riders::Now(pawn);
     p.remote.haveDriven = true;
     pawn->bJustTeleported = 0;
     p.remote.baseRecord = p.remote.baseRecordSnapshot = 0;
@@ -4978,15 +4312,13 @@ void JoinLeftNotice();
 std::wstring CompanionName(APawn* pawn);
 void ClientOnDamage(proto::Damage const& m);
 
-uint32_t Fnv(uint32_t h, void const* data, size_t size) {
-    auto const* p = static_cast<uint8_t const*>(data);
-    for (size_t i = 0; i < size; ++i) h = (h ^ p[i]) * 16777619u;
-    return h;
-}
-uint32_t Fnv(uint32_t h, std::string const& s) {
-    return Fnv(h, s.data(), s.size() + 1);
-}
-constexpr uint32_t kFnvBasis = 2166136261u;
+using check::Fnv;
+using check::InLeavingLevel;
+using check::kFnvBasis;
+using check::OutOfWorld;
+using check::ScriptIdentity;
+using check::ScriptItemId;
+using check::ScriptObjectKey;
 
 std::string DeathKey(AActor* a) {
     std::string ref = kismet::ActorRef(a);
@@ -5018,13 +4350,12 @@ std::string DeathKeyOf(std::string const& ref) {
 }
 
 struct Fingerprint {
-    uint32_t hash[proto::kStateParts] = {};
     uint16_t deathCount = 0;
     std::vector<std::string> squad, deaths, levels;
 };
+Fingerprint g_fingerprint;
 
 std::string CurrentTriggerKey();
-bool OutOfWorld(UObject* actor);
 uint32_t HostIdOf(AActor* actor);
 
 struct ActorName {
@@ -5036,100 +4367,9 @@ AActor* ActorNamed(uint32_t id, std::string const& ref);
 ActorName NameHolder(AActor* a, char const* what);
 AActor* HolderNamed(uint32_t id, std::string const& ref);
 
-std::string ScriptObjectKey(UObject* o) {
-    if (!o || (o->IsA(AActor::StaticClass()) && OutOfWorld(o))) return "None";
-    if (o->IsA(APlayerController::StaticClass())) return "the player's controller";
-    APawn* formOf = nullptr;
-    if (o == OurCompanionForm(&formOf)) return "controller of " + ScriptObjectKey(formOf);
-    if (o->IsA(AController::StaticClass())) return "controller of " + ScriptObjectKey(static_cast<AController*>(o)->Pawn);
-    if (o->IsA(AActor::StaticClass()) && !kismet::IsLoadedActor(o)) return kismet::ActorRef(static_cast<AActor*>(o));
-    AActor* holder = nullptr;
-    std::string chain;
-    if (!o->IsA(AActor::StaticClass()) && !o->IsA(USequenceObject::StaticClass()) && !kismet::IsLoadedActor(o) && kismet::MemberChain(o, &holder, &chain))
-        return "member " + chain + " of " + ScriptObjectKey(holder);
-    return kismet::IdentityPath(o);
-}
-
-std::unordered_map<UObject*, AActor*> g_attachedTo;
-
-void NoteAttachedEvents() {
-    g_attachedTo.clear();
-    ForEachLevelActor([&](AActor* a) {
-        for (unsigned i = 0; i < a->GeneratedEvents.Count(); ++i)
-            if (USequenceEvent* e = a->GeneratedEvents.GetData()[i]) g_attachedTo[e] = a;
-    });
-}
-
-std::string ScriptIdentity(UObject* o) {
-    if (kismet::IsAttachedCopy(o)) {
-        auto owner = g_attachedTo.find(o);
-        AActor* on = owner != g_attachedTo.end() ? owner->second : static_cast<USequenceEvent*>(o)->Originator;
-        return (o->Class ? FullName(o->Class).substr(6) : std::string("?")) + " attached to " + ScriptObjectKey(on) + ", leads to " +
-               kismet::EventSignature(o);
-    }
-    if (o->IsA(AActor::StaticClass()) && !kismet::IsLoadedActor(o))
-        if (std::string ref = kismet::ActorRef(static_cast<AActor*>(o)); ref.rfind("key:", 0) == 0) return ref;
-    return kismet::IdentityPath(o);
-}
-
-unsigned g_checkWalk = 0;
-
-struct WorldLevels {
-    unsigned builtAt = ~0u;
-    std::unordered_set<UObject*> leaving, shown;
-};
 bool PlayerCouldPause() {
     return loot::CouldPause();
 }
-
-bool LocalIsHost() {
-    return g.host != nullptr;
-}
-
-WorldLevels const& LevelsOfWalk() {
-    static WorldLevels w;
-    if (w.builtAt != g_checkWalk) {
-        w.builtAt = g_checkWalk, w.leaving.clear(), w.shown.clear();
-        APlayerController* pc = LocalPlayerController();
-        AWorldInfo* world = pc ? pc->WorldInfo : nullptr;
-        if (UWorld* g = GWorld ? *GWorld : nullptr) w.shown.insert(reinterpret_cast<UObject*>(g->PersistentLevel));
-        for (unsigned i = 0; world && i < world->StreamingLevels.Count(); ++i)
-            if (ULevelStreaming* l = world->StreamingLevels.GetData()[i]; l && l->LoadedLevel) {
-                bool asked = levelstate::StageOf(l) == levelstate::Stage::Shown, known = false;
-                if (char const* name = l->PackageName.GetName(); name && !LocalIsHost()) {
-                    bool const host = lockstep::HostShowsSetUp(name, &known);
-                    if (known) asked = host;
-                }
-                (asked ? w.shown : w.leaving).insert(reinterpret_cast<UObject*>(l->LoadedLevel));
-            }
-    }
-    return w;
-}
-
-bool InLeavingLevel(UObject* o) {
-    WorldLevels const& w = LevelsOfWalk();
-    if (w.leaving.empty()) return false;
-    for (UObject* x = o; x; x = x->Outer)
-        if (w.leaving.count(x)) return true;
-    return false;
-}
-
-bool OutOfWorld(UObject* actor) {
-    WorldLevels const& w = LevelsOfWalk();
-    for (UObject* x = actor; x; x = x->Outer)
-        if (x->IsA(ULevel::StaticClass())) return w.leaving.count(x) || !w.shown.count(x);
-    return false;
-}
-
-bool ScriptSkipped(UObject* o) {
-    std::string cls = o->Class ? FullName(o->Class) : "";
-    return cls.find("BioSeqVar_StoryManager") != std::string::npos ||
-           o->IsA(USeqVar_Player::StaticClass()) ||
-           !kismet::IsLevelKismet(o) ||
-           InLeavingLevel(o);
-}
-
-uint32_t ScriptItemId(UObject* o, char const* what);
 
 UBioActorBehavior* SwitchBehavior(UObject* o) {
     if (o && o->IsA(ABioArtPlaceable::StaticClass())) return static_cast<ABioArtPlaceable*>(o)->m_oBehavior;
@@ -5153,10 +4393,9 @@ std::string SwitchText(uint32_t v) {
     return t;
 }
 
-template <typename F>
-void ForEachStateItemRaw(F&& item) {
-    ++g_checkWalk;
-    NoteAttachedEvents();
+}
+
+void ForEachWorldItem(std::function<void(uint8_t part, UObject* o, char const* what, uint32_t value, std::string const& text)> const& item) {
     std::unordered_map<UObject*, UObject*> hackedFrom;
     ForEachLevelActor([&](AActor* a) {
         if (a->IsA(ABioBaseSquad::StaticClass()) && !a->bDeleteMe)
@@ -5180,11 +4419,11 @@ void ForEachStateItemRaw(F&& item) {
         if (!kismet::IsLoadedActor(a) && kismet::ActorRef(a).rfind("key:", 0) != 0) return;
         auto* p = static_cast<APawn*>(a);
         if (IsDead(p)) return;
-        bool synced = g.host ? HostIdOf(a) != 0 : InHostsTable(a);
+        bool synced = HostRole() ? HostIdOf(a) != 0 : InHostsTable(a);
         std::string text = p->bHidden ? "hidden" : "shown";
         if (p->IsA(ABioPawn::StaticClass()) && static_cast<ABioPawn*>(p)->m_nTalkedToCount)
             text += ", talked " + std::to_string(static_cast<ABioPawn*>(p)->m_nTalkedToCount);
-        uint32_t const pawnId = g.host ? HostIdOf(a) : ClientActorId(a);
+        uint32_t const pawnId = HostRole() ? HostIdOf(a) : ClientActorId(a);
         bool const players = pawnId && std::find(g_checkCompanions.begin(), g_checkCompanions.end(), pawnId) != g_checkCompanions.end();
         if (!synced) text += std::string(p->bCollideActors ? "" : ", no collision") + (p->bHidden ? "" : ", physics " + std::to_string(p->Physics));
         else if (!players) text += ", collision " + CollisionText(CollisionBits(p));
@@ -5205,139 +4444,19 @@ void ForEachStateItemRaw(F&& item) {
                            ScriptObjectKey(c->m_pConversationOwner) + ", player " + ScriptObjectKey(c->m_pConversationPlayer);
         item(proto::kPartObjects, static_cast<UObject*>(c), "conversation", Fnv(kFnvBasis, text), text);
     }
-    uint8_t const part = proto::kPartScripts;
-    kismet::ForEachLoadedObject([&](USequenceObject* o) {
-        if (ScriptSkipped(o)) return true;
-        if (o->IsA(USeqAct_Gate::StaticClass())) {
-            auto* gate = static_cast<USeqAct_Gate*>(o);
-            int left = gate->AutoCloseCount > 0 && gate->bOpen ? std::max(0, gate->CurrentCloseCount - gate->ActivateCount) : 0;
-            item(part, o, "gate", (gate->bOpen ? 1u : 0u) | (static_cast<uint32_t>(left) << 1),
-                 std::string(gate->bOpen ? "open" : "closed") + (left ? ", closes after " + std::to_string(left) + " more" : ""));
-        } else if (o->IsA(USequenceEvent::StaticClass())) {
-            auto* e = static_cast<USequenceEvent*>(o);
-            item(part, o, "enabled", e->bEnabled ? 1u : 0u, e->bEnabled ? "enabled" : "disabled");
-            if (e->MaxTriggerCount > 0) {
-                int fired = std::min(e->TriggerCount, e->MaxTriggerCount);
-                item(part, o, "fired", static_cast<uint32_t>(fired), std::to_string(fired) + " of " + std::to_string(e->MaxTriggerCount));
-            }
-        } else if (o->IsA(USeqVar_Bool::StaticClass())) {
-            bool v = static_cast<USeqVar_Bool*>(o)->bValue != 0;
-            item(part, o, "value", v ? 1u : 0u, v ? "true" : "false");
-        } else if (o->IsA(USeqVar_Int::StaticClass())) {
-            int v = static_cast<USeqVar_Int*>(o)->IntValue;
-            item(part, o, "value", static_cast<uint32_t>(v), std::to_string(v));
-        } else if (o->IsA(USeqVar_Name::StaticClass())) {
-            char const* n = static_cast<USeqVar_Name*>(o)->NameValue.GetName();
-            std::string v = n ? n : "None";
-            item(part, o, "value", Fnv(kFnvBasis, v), v);
-        } else if (o->IsA(USeqVar_String::StaticClass())) {
-            FString const& str = static_cast<USeqVar_String*>(o)->StrValue;
-            std::string v = str.Length() ? ToUtf8(std::wstring_view(*str, str.Length())) : "";
-            item(part, o, "value", Fnv(kFnvBasis, v), "\"" + v + "\"");
-        } else if (o->IsA(UBioSeqVar_StrRef::StaticClass())) {
-            int v = static_cast<UBioSeqVar_StrRef*>(o)->m_srValue;
-            item(part, o, "value", static_cast<uint32_t>(v), "string ref " + std::to_string(v));
-        } else if (o->IsA(USeqVar_ObjectList::StaticClass())) {
-            auto const& list = static_cast<USeqVar_ObjectList*>(o)->ObjList;
-            uint32_t h = kFnvBasis;
-            std::string text = std::to_string(list.Count()) + " objects";
-            for (unsigned i = 0; i < list.Count(); ++i) {
-                std::string key = ScriptObjectKey(list.GetData()[i]);
-                h = Fnv(h, key + ";");
-                if (i < 4) text += (i ? ", " : ": ") + key;
-            }
-            item(part, o, "list", h, text);
-        } else if (o->IsA(USeqVar_Object::StaticClass())) {
-            std::string v = ScriptObjectKey(static_cast<USeqVar_Object*>(o)->ObjValue);
-            item(part, o, "value", Fnv(kFnvBasis, v), v);
-        } else if (o->IsA(USeqVar_Vector::StaticClass())) {
-            FVector const& v = static_cast<USeqVar_Vector*>(o)->VectValue;
-            uint32_t bits[3];
-            memcpy(bits, &v, sizeof bits);
-            char text[96];
-            snprintf(text, sizeof text, "(%g, %g, %g)", v.X, v.Y, v.Z);
-            item(part, o, "vector", Fnv(kFnvBasis, bits, sizeof bits), text);
-        } else if (o->IsA(USeqAct_Interp::StaticClass())) {
-            auto* m = static_cast<USeqAct_Interp*>(o);
-            float position = matinee::ControlPosition(o, m->Position);
-            uint32_t bits;
-            memcpy(&bits, &position, sizeof bits);
-            char text[96];
-            snprintf(text, sizeof text, "%s%s%s at %.6f (0x%08x)", m->bIsPlaying ? "playing" : "stopped", m->bPaused ? ", paused" : "",
-                     m->bReversePlayback ? ", reverse" : "", position, bits);
-            item(part, o, "matinee", Fnv(kFnvBasis, text), text);
-        } else if (o->IsA(USequenceOp::StaticClass()) && !o->IsA(USequence::StaticClass())) {
-            auto* op = static_cast<USequenceOp*>(o);
-            if (op->bActive && op->bLatentExecution) {
-                uint32_t v = 1;
-                std::string text = "running";
-                if (o->IsA(USeqAct_Delay::StaticClass())) {
-                    float left = static_cast<USeqAct_Delay*>(o)->RemainingTime;
-                    memcpy(&v, &left, sizeof v);
-                    char t[48];
-                    snprintf(t, sizeof t, "running, %.6f s left (0x%08x)", left, v);
-                    text = t;
-                }
-                item(part, o, "running", v, text);
-            }
-        }
-        return true;
-    });
 }
 
-struct KeptIdentity {
-    ObjRef<> self;
-    uint32_t hash = 0;
-};
-std::unordered_map<UObject*, KeptIdentity> g_identityHashes;
-
-uint32_t ScriptItemId(UObject* o, char const* what) {
-    uint32_t base;
-    if (kismet::IsAttachedCopy(o)) {
-        base = Fnv(kFnvBasis, ScriptIdentity(o));
-    } else {
-        KeptIdentity& kept = g_identityHashes[o];
-        if (!kept.hash || !kept.self.Is(o)) kept = {o, Fnv(kFnvBasis, ScriptIdentity(o))};
-        base = kept.hash;
-    }
-    return Fnv(base, std::string("#") + what);
-}
-
-template <typename F>
-void ForEachStateItem(F&& item) {
-    std::unordered_set<uint64_t> seen;
-    ForEachStateItemRaw([&](uint8_t part, UObject* o, char const* what, uint32_t value, std::string const& text) {
-        uint32_t id = ScriptItemId(o, what);
-        if (seen.insert((static_cast<uint64_t>(id) << 32) | value).second) item(part, o, what, id, value, text);
-    });
-}
-
-void PartHashes(uint32_t hash[proto::kStateParts]) {
-    uint64_t sum[proto::kStateParts] = {};
-    ForEachStateItem([&](uint8_t p, UObject*, char const*, uint32_t id, uint32_t value, std::string const&) {
-        int i = 0;
-        while (i < proto::kStateParts && (1u << i) != p) ++i;
-        if (i < proto::kStateParts) sum[i] += SplitMix64((static_cast<uint64_t>(id) << 32) | value);
-    });
-    for (int i : {4, 6}) hash[i] = static_cast<uint32_t>(sum[i] ^ (sum[i] >> 32));
-}
-
-template <typename F>
-void ForEachTimer(F&& timer) {
-    ++g_checkWalk;
+void ForEachStoryTimer(std::function<void(uint32_t id, float value, std::string const& name)> const& timer) {
     if (UBioGlobalVariableTable* t = PlotTable())
         for (unsigned i = 0; i < t->FloatVariables.Count(); ++i) {
             std::string name = "plot float " + std::to_string(i);
             timer(Fnv(kFnvBasis, name), t->FloatVariables.GetData()[i], name);
         }
-    kismet::ForEachLoadedObject([&](USequenceObject* o) {
-        if (ScriptSkipped(o)) return true;
-        if (o->IsA(USeqVar_Float::StaticClass())) {
-            timer(ScriptItemId(o, "value"), static_cast<USeqVar_Float*>(o)->FloatValue, PathOf(o));
-        }
-        return true;
-    });
 }
+
+bool IsCompanionForm(UObject* controller, APawn** companion) { return controller == OurCompanionForm(companion); }
+
+namespace {
 
 uint32_t ProgressionHash() {
     uint32_t h = kFnvBasis;
@@ -5392,14 +4511,20 @@ uint32_t ProgressionHash() {
     return h;
 }
 
-Fingerprint ComputeFingerprint() {
-    ++g_checkWalk;
-    Fingerprint f;
+}
+
+uint32_t JudgedParts() { return 0; }
+void ForEachJudgedItem(std::function<void(uint16_t part, std::string const& name, char const* what, std::string const& text)> const&) {}
+bool Unsettled() { return false; }
+uint32_t HashedParts() { return proto::kPartPlot | proto::kPartSquad | proto::kPartDeaths | proto::kPartLevels | proto::kPartProgression; }
+
+void FillHashes(check::Hashes& hashes) {
+    Fingerprint& f = g_fingerprint = {};
     if (UBioGlobalVariableTable* t = PlotTable()) {
         uint32_t h = kFnvBasis;
         h = Fnv(h, t->BoolVariables.GetData(), 4ull * t->BoolVariables.Count());
         h = Fnv(h, t->IntVariables.GetData(), 4ull * t->IntVariables.Count());
-        f.hash[0] = h;
+        hashes.Set(0, h);
     }
     uint32_t h = kFnvBasis;
     APlayerController* const seatPc = LocalPlayerController();
@@ -5417,7 +4542,7 @@ Fingerprint ComputeFingerprint() {
     }
     {
         APlayerController* pc = LocalPlayerController();
-        auto idOf = [](AActor* a) { return g.host ? HostIdOf(a) : ClientActorId(a); };
+        auto idOf = [](AActor* a) { return HostRole() ? HostIdOf(a) : ClientActorId(a); };
         std::string seat = "seat: on foot";
         if (InVehicle(pc)) {
             auto* car = static_cast<AVehicle*>(pc->Pawn);
@@ -5437,7 +4562,7 @@ Fingerprint ComputeFingerprint() {
         f.squad.push_back(seat);
         h = Fnv(h, f.squad.back());
     }
-    f.hash[1] = h;
+    hashes.Set(1, h);
     ForEachLevelActor([&](AActor* a) {
         if (!g.deathRecord.empty() && a->IsA(APawn::StaticClass()) && !a->bDeleteMe && !IsDead(static_cast<APawn*>(a))) {
             std::string const key = DeathKey(a);
@@ -5451,7 +4576,7 @@ Fingerprint ComputeFingerprint() {
     f.deaths.assign(deaths.begin(), deaths.end());
     h = kFnvBasis;
     for (std::string const& d : f.deaths) h = Fnv(h, d);
-    f.hash[2] = h;
+    hashes.Set(2, h);
     f.deathCount = static_cast<uint16_t>(f.deaths.size());
     h = kFnvBasis;
     if (ABioWorldInfo* world = World())
@@ -5463,43 +4588,23 @@ Fingerprint ComputeFingerprint() {
     std::sort(f.levels.begin(), f.levels.end());
     if (std::string trigger = CurrentTriggerKey(); !trigger.empty()) f.levels.push_back(trigger);
     for (std::string const& l : f.levels) h = Fnv(h, l);
-    f.hash[3] = h;
-    f.hash[7] = ProgressionHash();
-    PartHashes(f.hash);
-    return f;
+    hashes.Set(3, h);
+    hashes.Set(7, ProgressionHash());
 }
+
+namespace {
 
 uint32_t ActorKeyHash(proto::ActorKind kind, std::string const& key) {
     return Fnv(Fnv(kFnvBasis, std::to_string(static_cast<int>(kind)) + ":"), key);
 }
 
-bool g_checkDump = false;
-double g_lastLevelShownMs = -1e9;
-
-std::vector<std::string> CheckItems() {
-    std::vector<std::string> lines;
-    SyncItems([&](std::string const& l) { lines.push_back(l); });
-    return lines;
-}
-
-void WriteCheckItems(uint32_t sequence, char const* side, std::vector<std::string> const& lines) {
-    std::wstring path = DataDir(L"dumps") + L"check-" + std::to_wstring(sequence) + L"-" + FromUtf8(side) + L".txt";
-    FILE* f = _wfopen(path.c_str(), L"wb");
-    if (!f) return Log("net: cannot write check %u's items (%s)", sequence, side);
-    for (std::string const& l : lines) fprintf(f, "%s\n", l.c_str());
-    fclose(f);
-    Log("net: check %u's %zu items here -> dumps\\check-%u-%s.txt", sequence, lines.size(), sequence, side);
-}
-
-bool LevelsInFlightLines(char const* who, uint32_t sequence) {
+void LevelsInFlightLines(char const* who, uint32_t sequence) {
     ABioWorldInfo* world = World();
-    if (!world) return false;
-    bool any = false;
+    if (!world) return;
     char const* gworld = *reinterpret_cast<char**>(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + 0x1783b48);
     for (unsigned i = 0; i < world->StreamingLevels.Count(); ++i) {
         ULevelStreaming* l = world->StreamingLevels.GetData()[i];
         if (!l || !levelstate::Coming(levelstate::StageOf(l))) continue;
-        any = true;
         char const* name = l->PackageName.GetName() ? l->PackageName.GetName() : "?";
         char const* level = reinterpret_cast<char const*>(l->LoadedLevel);
         auto flag = [&](size_t at) { return level ? *reinterpret_cast<int const*>(level + at) : -1; };
@@ -5507,7 +4612,6 @@ bool LevelsInFlightLines(char const* who, uint32_t sequence) {
             l->bShouldBeLoaded ? 1 : 0, l->bShouldBeVisible ? 1 : 0, level ? 1 : 0, l->bIsVisible ? 1 : 0, flag(0x2f4), flag(0x2f8), flag(0x2fc), flag(0x304), flag(0x31c), flag(0x308), flag(0x30c), flag(0x328), flag(0x32c),
             flag(0x340), flag(0x344), flag(0x348), flag(0x34c), gworld ? static_cast<unsigned long long>(*reinterpret_cast<uintptr_t const*>(gworld + 0xa0)) : 0ull);
     }
-    return any;
 }
 
 struct ExistsRows {
@@ -5535,7 +4639,7 @@ struct ExistsItem {
 ExistsRows ExistsList(uint32_t itemsOf = 0xfffffffeu, std::vector<ExistsItem>* items = nullptr) {
     ExistsRows out;
     std::unordered_map<uint32_t, proto::ExistsLevel> rows;
-    for (UObject* level : LevelsOfWalk().shown) {
+    for (UObject* level : check::ShownLevels()) {
         uint32_t const key = LevelKey(level);
         rows[key].level = key;
         UObject* package = level;
@@ -5604,7 +4708,7 @@ bool ClientExistsDiffer(proto::StateCheck const& msg) {
             proto::ExistsAsk ask{level, msg.sequence, {}};
             for (ExistsItem const& i : items) ask.ids.push_back(i.id);
             g_existsNames[level] = ours.names[level];
-            Send(g.clientToHost, ask);
+            SendMsg(link::ToHost(), ask);
         }
         g_existsDiffer = differ, g_existsNewWorld = false;
     }
@@ -5612,8 +4716,8 @@ bool ClientExistsDiffer(proto::StateCheck const& msg) {
     return !differ.empty();
 }
 
-void HostOnExistsAsk(proto::ExistsAsk const& m, ENetPeer* peer) {
-    ++g_checkWalk;
+void HostOnExistsAsk(proto::ExistsAsk const& m, link::Conn peer) {
+    check::StartWalk();
     std::vector<ExistsItem> items;
     ExistsRows rows = ExistsList(m.level, &items);
     char const* level = rows.names.count(m.level) ? rows.names[m.level].c_str() : "not shown here";
@@ -5622,11 +4726,11 @@ void HostOnExistsAsk(proto::ExistsAsk const& m, ENetPeer* peer) {
     for (size_t i = 0; i < only.size() && i < 40; ++i) Log("net host:   only here: %s", only[i].c_str());
     proto::ExistsDetail detail{m.level, m.check, {}};
     for (ExistsItem const& i : items) detail.ids.push_back(i.id);
-    Send(peer, detail);
+    SendMsg(peer, detail);
 }
 
 void ClientOnExistsDetail(proto::ExistsDetail const& m) {
-    ++g_checkWalk;
+    check::StartWalk();
     std::vector<ExistsItem> items;
     ExistsList(m.level, &items);
     std::vector<std::string> only = ExistsOnlyHere(items, m.ids);
@@ -5637,7 +4741,7 @@ void ClientOnExistsDetail(proto::ExistsDetail const& m) {
 }
 
 void ExistsCommandHere(std::string const& arg) {
-    ++g_checkWalk;
+    check::StartWalk();
     std::vector<ExistsItem> items;
     ExistsRows rows = ExistsList(~0u, arg == "names" ? &items : nullptr);
     for (proto::ExistsLevel const& r : rows.rows) Log("exists level %s: %u items, sum %08x", rows.names[r.level].c_str(), r.count, r.sum);
@@ -5693,7 +4797,7 @@ void InCombatLine(char const* who, uint32_t sequence) {
     if (!squad || !squad->IsA(ABioPlayerSquad::StaticClass())) return;
     ABioPlayerSquad_execIsInCombat_Parms p{};
     CallFunction(squad, L"IsInCombat", &p, true);
-    int& l = last[g.host ? 0 : 1];
+    int& l = last[HostRole() ? 0 : 1];
     int const now = p.ReturnValue ? 1 : 0;
     if (now == l) return;
     l = now;
@@ -5710,14 +4814,20 @@ bool AnimOf(uint32_t id, APawn* p, proto::PawnAnim* out) {
     return true;
 }
 
-void HostSendStateCheck() {
+}
+
+void BeforeCheck() {
     HostFlushDamage();
     HostProgressionScan();
     loot::HostStampCrates();
     rec::StampBetweenPasses();
     HostCheckTable();
-    for (Peer const& p : g.peers) g_checkCompanions[static_cast<size_t>(p.slot - 1)] = p.conn && p.remote.pawn.Get() ? p.remote.id : 0;
-    Fingerprint f = ComputeFingerprint();
+    for (Peer const& p : g.peers) g_checkCompanions[static_cast<size_t>(p.slot - 1)] = p.who().conn && p.remote.pawn.Get() ? p.remote.id : 0;
+}
+
+void FillCheck(proto::StateCheck& m) {
+    LevelsInFlightLines("our", m.sequence);
+    Fingerprint const& f = g_fingerprint;
     double const existsStart = NowMs();
     ExistsRows exists = ExistsList();
     static unsigned s_existsItems = ~0u;
@@ -5725,23 +4835,16 @@ void HostSendStateCheck() {
         s_existsItems = exists.items,
         Log("net: which actors exist: %u items in %zu levels, %.0f us", exists.items, exists.rows.size(),
             (NowMs() - existsStart) * 1000);
-    std::vector<proto::TimerValue> timers;
-    ForEachTimer([&](uint32_t id, float value, std::string const&) { timers.push_back({id, value}); });
     uint8_t const storyMode = StoryModeCode();
-    if (timers.size() > 0xffff) timers.resize(0xffff);
     std::vector<proto::ActorValue> actors;
     for (HostActor const& a : g.hostActors) {
         std::string key = a.kind == proto::ActorKind::LevelActor ? a.path : a.kind == proto::ActorKind::SquadMember ? a.tag : "";
         actors.push_back({a.id, ActorKeyHash(a.kind, key)});
     }
     if (actors.size() > 0xffff) actors.resize(0xffff);
-    proto::StateCheck m;
-    m.sequence = ++g.sync.sequence;
-    for (int i = 0; i < proto::kStateParts; ++i) m.hash[i] = f.hash[i];
     g.checkSquads.emplace_back(m.sequence, f.squad);
     if (g.checkSquads.size() > 8) g.checkSquads.pop_front();
     m.deathCount = f.deathCount;
-    m.timers = std::move(timers);
     m.actors = std::move(actors);
     m.exists = std::move(exists.rows);
     m.bodies = HostBodyKeys();
@@ -5762,8 +4865,7 @@ void HostSendStateCheck() {
         if (proto::PawnAnim v; AnimOf(a.id, p, &v)) m.anims.push_back(v);
     }
     m.storyMode = storyMode;
-    m.hostDiverged = g.hostDiverged;
-    FillMoverPlaces(&m.movers);
+    movers::Fill(&m.movers);
     galaxy::FillCheck(&m.map);
     partyselect::FillCheck(&m.party);
     screens::FillCheck(&m.menu);
@@ -5774,7 +4876,7 @@ void HostSendStateCheck() {
     if (UObject* profile = SessionProfile())
         for (int option : kHostOptions) m.options.push_back({static_cast<uint8_t>(option), GetOptionOf(profile, option)});
     for (Peer& p : g.peers) {
-        if (!p.conn) continue;
+        if (!p.who().conn) continue;
         proto::CheckCompanion c;
         c.slot = static_cast<uint8_t>(p.slot);
         c.id = g_checkCompanions[static_cast<size_t>(p.slot - 1)];
@@ -5796,77 +4898,32 @@ void HostSendStateCheck() {
         loot::FillCheck(p.slot, &c.personal, &c.personalList);
         m.companions.push_back(c);
     }
-    bool const inFlight = LevelsInFlightLines("our", m.sequence);
-    bool shownUnseen = false;
-    if (ABioWorldInfo* world = World())
-        for (unsigned i = 0; i < world->StreamingLevels.Count() && !shownUnseen; ++i) {
-            ULevelStreaming* l = world->StreamingLevels.GetData()[i];
-            auto const it = l ? g.levelWatch.levels.find(l) : g.levelWatch.levels.end();
-            shownUnseen = it != g.levelWatch.levels.end() && levelstate::Visible(levelstate::StageOf(l)) && !(it->second.bits & 8);
-        }
-    if (g_checkDump || inFlight || shownUnseen || NowMs() - g_lastLevelShownMs < 1000) {
-        g.checkItems.emplace_back(m.sequence, CheckItems());
-        if (g.checkItems.size() > 4) g.checkItems.pop_front();
-    }
-    g_records.Stamp(m);
 }
 
-void HostSendScriptDetail(uint32_t check) {
-    std::vector<proto::ScriptItem> items;
-    ForEachStateItem([&](uint8_t, UObject*, char const*, uint32_t id, uint32_t value, std::string const&) { items.push_back({id, value}); });
-    proto::ScriptDetail m;
-    m.items = std::move(items), m.check = check;
-    uint32_t world = g_records.Stamp(m);
-    Log("net host: our %zu script items sent to compare (Kismet world %u)", m.items.size(), world);
+uint32_t StampAtPlace(proto::StateCheck const& m) { return g_records.Stamp(m); }
+uint32_t StampAtPlace(proto::ScriptDetail const& m) { return g_records.Stamp(m); }
+uint32_t StampAtPlace(proto::ScriptFix const& m) { return g_records.Stamp(m); }
+void SendToHost(proto::SyncVerdict const& m) { SendMsg(link::ToHost(), m); }
+void SendToHost(proto::ScriptQuery const& m) { SendMsg(link::ToHost(), m); }
+void SendToHost(proto::RedItems const& m) { SendMsg(link::ToHost(), m); }
+void SendToPlayer(int slot, proto::RedNames const& m) { SendMsg(SlotPeer(slot).who().conn, m); }
+double ClockMs() { return NowMs(); }
+check::Verdict& OurVerdict() { return Other().sync; }
+void SendPlotToCompare() { HostSendPlotState(); }
+
+std::string LevelLabel(std::string const& package) {
+    return package.rfind("BIOA_", 0) == 0 ? package.substr(5) : package;
 }
 
-std::string ScriptPlace(std::string const& path) {
-    std::string level = path.substr(0, path.find('.'));
-    if (level.rfind("BIOA_", 0) == 0) level = level.substr(5);
-    size_t main = path.find(".Main_Sequence.");
-    if (main == std::string::npos) return level + " > " + path.substr(path.rfind('.') + 1);
-    std::string rest = path.substr(main + 15);
-    return level + " > " + rest.substr(0, rest.find('.'));
-}
-
-std::string FixObjectRef(UObject* o, proto::FixItem& item) {
+std::string NameObject(UObject* o, uint32_t* id, bool* player) {
     EventActor d = DescribeVarObject(o);
-    item.objectId = d.id, item.objectPlayer = d.player;
+    *id = d.id, *player = d.player;
     return d.ref;
 }
 
-bool HostDescribeFix(UObject* o, char const* what, uint32_t id, proto::FixItem& item) {
-    item.id = id;
+bool DescribeFix(UObject* o, char const* what, proto::FixItem& item) {
     std::string w = what;
-    if (w == "gate") {
-        auto* gate = static_cast<USeqAct_Gate*>(o);
-        item.kind = proto::FixKind::Gate, item.a = gate->bOpen ? 1 : 0;
-        item.b = gate->AutoCloseCount > 0 && gate->bOpen ? std::max(0, gate->CurrentCloseCount - gate->ActivateCount) : 0;
-    } else if (w == "enabled") {
-        item.kind = proto::FixKind::Enabled, item.a = static_cast<USequenceEvent*>(o)->bEnabled ? 1 : 0;
-    } else if (w == "fired") {
-        auto* e = static_cast<USequenceEvent*>(o);
-        item.kind = proto::FixKind::Fired, item.a = std::min(e->TriggerCount, e->MaxTriggerCount);
-    } else if (w == "list") {
-        auto const& list = static_cast<USeqVar_ObjectList*>(o)->ObjList;
-        item.kind = proto::FixKind::ObjectList;
-        for (unsigned i = 0; i < list.Count(); ++i) {
-            proto::FixItem one{};
-            std::string ref = FixObjectRef(list.GetData()[i], one);
-            item.text += (i ? "\n" : "") + (one.objectId ? "#" + std::to_string(one.objectId) : one.objectPlayer ? std::string("@player") : ref);
-        }
-    } else if (w == "value" && o->IsA(USeqVar_Bool::StaticClass())) {
-        item.kind = proto::FixKind::Bool, item.a = static_cast<USeqVar_Bool*>(o)->bValue ? 1 : 0;
-    } else if (w == "value" && o->IsA(USeqVar_Int::StaticClass())) {
-        item.kind = proto::FixKind::Int, item.a = static_cast<USeqVar_Int*>(o)->IntValue;
-    } else if (w == "value" && o->IsA(USeqVar_Name::StaticClass())) {
-        SFXName const& n = static_cast<USeqVar_Name*>(o)->NameValue;
-        char const* name = n.GetName();
-        item.kind = proto::FixKind::Name, item.a = n.Number, item.text = name ? name : "None";
-    } else if (w == "value" && o->IsA(USeqVar_String::StaticClass())) {
-        FString const& str = static_cast<USeqVar_String*>(o)->StrValue;
-        item.kind = proto::FixKind::String, item.text = str.Length() ? ToUtf8(std::wstring_view(*str, str.Length())) : "";
-    } else if (w == "switch" && SwitchBehavior(o)) {
+    if (w == "switch" && SwitchBehavior(o)) {
         item.kind = proto::FixKind::Switch, item.a = static_cast<int32_t>(SwitchBits(SwitchBehavior(o)));
     } else if (w == "squad" && o->IsA(ABioPawn::StaticClass()) && static_cast<ABioPawn*>(o)->m_oBehavior) {
         std::unordered_map<UObject*, UObject*> hackedFrom;
@@ -5879,118 +4936,13 @@ bool HostDescribeFix(UObject* o, char const* what, uint32_t id, proto::FixItem& 
         item.b = InSquadMembers(static_cast<ABioPawn*>(o)->m_oBehavior->Squad, static_cast<APawn*>(o)) ? 1 : 0;
         if (n.form == mecoop::record::SquadForm::Placed || n.form == mecoop::record::SquadForm::Hacked) item.text = PathOf(n.named);
         if (n.form == mecoop::record::SquadForm::Owned) item.text = kismet::ClassShortName(n.named);
-    } else if (w == "value" && o->IsA(UBioSeqVar_StrRef::StaticClass())) {
-        item.kind = proto::FixKind::StrRef, item.a = static_cast<UBioSeqVar_StrRef*>(o)->m_srValue;
-    } else if (w == "value" && o->IsA(USeqVar_Object::StaticClass())) {
-        item.kind = proto::FixKind::Object;
-        item.text = FixObjectRef(static_cast<USeqVar_Object*>(o)->ObjValue, item);
     } else {
         return false;
     }
     return true;
 }
 
-void HostOnScriptQuery(proto::ScriptQuery const& m) {
-    std::unordered_set<uint32_t> wanted(m.ids.begin(), m.ids.end());
-    unsigned found = 0;
-    proto::ScriptFix fix;
-    fix.check = m.check;
-    ForEachStateItem([&](uint8_t, UObject* o, char const* what, uint32_t id, uint32_t, std::string const& text) {
-        if (!wanted.count(id)) return;
-        ++found;
-        Log("net host:   script %s %s: ours %s", ScriptIdentity(o).c_str(), what, text.c_str());
-        proto::FixItem item{};
-        if (!HostDescribeFix(o, what, id, item) || fix.items.size() == 0xffff) return;
-        fix.items.push_back(std::move(item));
-    });
-    unsigned fixes = static_cast<unsigned>(fix.items.size());
-    Log("net host: the client's %u differing script items: %u here (the others the client's alone); our values of %u sent",
-        static_cast<unsigned>(m.ids.size()), found, fixes);
-    g_records.Stamp(fix);
-}
-
-std::string PartNames(uint32_t mask);
-
-void RepairAsksChanged() {
-    auto& asks = g.sync.asks;
-    asks.erase(std::remove_if(asks.begin(), asks.end(), [](auto const& a) { return a.parts == 0; }), asks.end());
-    g.sync.repairParts = 0;
-    for (auto const& a : asks) g.sync.repairParts |= a.parts;
-    g.sync.repairPending = !asks.empty();
-}
-
-void ClientOnScriptDetail(proto::ScriptDetail const& m) {
-    std::unordered_map<uint32_t, uint32_t> host;
-    for (proto::ScriptItem const& item : m.items) host[item.id] = item.value;
-    struct Diff {
-        std::string path, identity, what, text;
-        bool onlyOurs;
-        uint32_t id;
-    };
-    std::vector<Diff> diffs;
-    unsigned ours = 0;
-    ForEachStateItem([&](uint8_t, UObject* o, char const* what, uint32_t id, uint32_t value, std::string const& text) {
-        ++ours;
-        auto it = host.find(id);
-        if (it == host.end()) diffs.push_back({PathOf(o), ScriptIdentity(o), what, text, true, id});
-        else if (it->second != value) diffs.push_back({PathOf(o), ScriptIdentity(o), what, text, false, id});
-        if (it != host.end()) host.erase(it);
-    });
-    Log("net join: scripts: %u items here, %u the host's; %zu differ, %zu only ours, %zu only the host's", ours, static_cast<unsigned>(m.items.size()),
-        static_cast<size_t>(std::count_if(diffs.begin(), diffs.end(), [](Diff const& d) { return !d.onlyOurs; })),
-        static_cast<size_t>(std::count_if(diffs.begin(), diffs.end(), [](Diff const& d) { return d.onlyOurs; })), host.size());
-    std::vector<uint32_t> ids;
-    for (size_t i = 0; i < diffs.size() && i < 30; ++i) {
-        Log("net join:   script %s %s: %s%s", diffs[i].identity.c_str(), diffs[i].what.c_str(), diffs[i].onlyOurs ? "only ours, " : "ours ",
-            diffs[i].text.c_str());
-        ids.push_back(diffs[i].id);
-    }
-    for (auto it = host.begin(); it != host.end() && ids.size() < 40; ++it) ids.push_back(it->first);
-    proto::ScriptQuery query;
-    query.ids = std::move(ids);
-    query.check = m.check;
-    Send(g.clientToHost, query);
-    g.sync.where = diffs.empty() ? (host.empty() ? "" : "items only the host has") : ScriptPlace(diffs.front().path);
-    if (diffs.empty() && host.empty())
-        for (auto& a : g.sync.asks) {
-            if (a.check != m.check) continue;
-            uint32_t const closes = a.parts & (proto::kPartScripts | (a.exists ? 0 : proto::kPartObjects));
-            if (!closes) break;
-            a.parts &= ~closes;
-            RepairAsksChanged();
-            Log("lockstep: ladder step 2 for %s ends at the host's detail: equal at its place (no step 3 for it)", PartNames(closes).c_str());
-            break;
-        }
-}
-
-bool ClientTimersDiffer(proto::StateCheck const& msg) {
-    struct Own {
-        float value;
-        std::string name;
-    };
-    std::unordered_map<uint32_t, Own> own;
-    ForEachTimer([&](uint32_t id, float value, std::string const& name) { own[id] = {value, name}; });
-    g.sync.timerIssues.clear();
-    char line[512];
-    for (proto::TimerValue const& t : msg.timers) {
-        auto o = own.find(t.id);
-        if (o == own.end()) {
-            snprintf(line, sizeof line, "timer %08x: only the host's (%g)", t.id, t.value);
-            g.sync.timerIssues.push_back(line);
-            continue;
-        }
-        if (memcmp(&o->second.value, &t.value, sizeof t.value) != 0) {
-            snprintf(line, sizeof line, "%s: ours %.9g, the host's %.9g", o->second.name.c_str(), o->second.value, t.value);
-            g.sync.timerIssues.push_back(line);
-        }
-        own.erase(o);
-    }
-    for (auto const& [id, o] : own) {
-        snprintf(line, sizeof line, "%s: only ours (%g)", o.name.c_str(), o.value);
-        g.sync.timerIssues.push_back(line);
-    }
-    return !g.sync.timerIssues.empty();
-}
+namespace {
 
 float StatusRate() {
     ABioWorldInfo* const world = World();
@@ -6069,37 +5021,24 @@ void HostOnVerdict(Peer& p, proto::SyncVerdict const& v) {
             return;
         }
     }
-    if (v.sequence == 0) {
-        Log("net host: the client's trace differs at pass %u of Kismet world %u: out of sync until our save loads there", v.gap,
-            static_cast<unsigned>(v.kismetWorld));
-        p.sync.status = v.status, p.sync.mismatch = 0;
-        p.sync.partnerAwaitsSave = true;
-        return;
-    }
-    if (v.status != p.sync.status || v.mismatch != p.sync.mismatch)
-        Log("net host: client reports %s (mismatch 0x%x) (slot %d)", v.status == proto::SyncStatus::InSync ? "in sync"
-                                                                    : v.status == proto::SyncStatus::OutOfSync ? "OUT OF SYNC" : "checking",
-            v.mismatch, p.slot);
-    if (v.status == proto::SyncStatus::OutOfSync && (v.mismatch & (proto::kPartScripts | proto::kPartObjects)))
-        for (auto const& [sequence, lines] : g.checkItems)
-            if (sequence == v.sequence) WriteCheckItems(sequence, "host", lines);
-    if (v.status == proto::SyncStatus::OutOfSync && (v.mismatch & proto::kPartSquad) && v.mismatch != p.sync.mismatch)
+    uint32_t const before = p.sync.mismatch;
+    if (g.resync.carried && p.slot == g.resync.ladderSlot && v.kismetWorld == g.load.meetWorld) g.resync.carried = false;
+    check::OnVerdict(p.sync, v, p.slot);
+    if (v.status == proto::SyncStatus::OutOfSync && (v.mismatch & proto::kPartSquad) && v.mismatch != before)
         for (auto const& [sequence, lines] : g.checkSquads)
             if (sequence == v.sequence) {
                 std::string list;
                 for (std::string const& m : lines) list += " " + m;
                 Log("net host:   our squad at check %u:%s", sequence, list.c_str());
             }
-    p.sync.status = v.status;
-    p.sync.mismatch = v.mismatch;
-    if (v.status == proto::SyncStatus::InSync) p.sync.partnerAwaitsSave = false;
-    else if (v.status == proto::SyncStatus::OutOfSync && (v.mismatch & proto::kPartDiverged)) p.sync.partnerAwaitsSave = true;
-    p.sync.verdictMs = NowMs();
-    ++p.sync.checks;
-    p.sync.repairs = v.repairs;
-    if (v.status == proto::SyncStatus::InSync && g.resync.ladder && g.resync.phase == State::Resync::Phase::WaitAble &&
-        g.resync.ladderSlot == p.slot) {
-        if (std::any_of(g.peers.begin(), g.peers.end(), [](Peer const& q) { return q.conn && q.joining; })) {
+}
+
+}
+
+void PlayerInSync(int slot) {
+    if (g.resync.ladder && g.resync.phase == State::Resync::Phase::WaitAble &&
+        g.resync.ladderSlot == slot) {
+        if (std::any_of(g.peers.begin(), g.peers.end(), [](Peer const& q) { return q.who().conn && q.joining; })) {
             Log("net host: resync %u: the ladder's ask withdrawn by a green check, a player's join keeps it", g.resync.sequence);
             g.resync.ladder = g.resync.answersLadder = false;
         } else {
@@ -6108,20 +5047,9 @@ void HostOnVerdict(Peer& p, proto::SyncVerdict const& v) {
             g.resync = {};
         }
     }
-    if (v.wantPlot) HostSendPlotState();
-    if (v.wantScripts) HostSendScriptDetail(v.sequence);
-    else if (v.sequence && v.status == proto::SyncStatus::OutOfSync && v.mismatch && !(v.mismatch & proto::kPartDiverged))
-        g_records.Stamp(proto::ScriptFix{{}, v.sequence});
 }
 
-std::string PartNames(uint32_t mask) {
-    std::string out;
-    char const* names[] = {"plot", "squad", "deaths", "levels", "scripts", "timers", "objects", "progression", "actors", "input", "diverged", "options",
-                           "companion", "mode", "placement", "ui", "statuses", "anim"};
-    for (int i = 0; i < static_cast<int>(std::size(names)); ++i)
-        if (mask & (1 << i)) out += (out.empty() ? "" : ", ") + std::string(names[i]);
-    return out;
-}
+namespace {
 
 bool LevelInFlightHere(std::string const& actorPath) {
     ABioWorldInfo* world = World();
@@ -6153,97 +5081,59 @@ bool ClientActorsDiffer(std::vector<proto::ActorValue> const& host) {
     return !g.sync.actorIssues.empty();
 }
 
-void ClientLadderResync(char const* why) {
-    if (g.host || !g.clientWelcomed || g.sync.resyncAsked) return;
-    g.sync.resyncAsked = true;
-    if (g.load.startPending && g.load.startResync) return ClientResyncGiveUp(why);
-    uint8_t world = 0;
-    uint32_t pass = 0;
-    lockstep::ReplayedPass(&world, &pass);
-    Log("lockstep: ladder step 3 at pass %u: %s: a resync asked of the host (its save once it can save)", pass, why);
-    Send(g.clientToHost, proto::ResyncRequest{proto::ResyncAsk::Ladder});
-}
-
-constexpr unsigned kRepeatLimit = 3;
-constexpr float kRepeatWindowSeconds = 60.0f;
-void EndSessionForRepeat(char const* why, char const* cause, uint64_t place, float since);
-
-void ClientDiverged(char const* why, uint64_t place, char const* cause) {
-    if (g.host || !g.clientWelcomed) return;
-    if (!g.sync.diverged) {
-        g.sync.diverged = true, g.sync.divergedWhy = why;
-        Log("net join: diverged: %s: the check stays red until the host's save loads here", why);
-        counters::DumpAtDivergence();
-        casts::FlushHeld();
-        auto& a = g.ladderAsk;
-        if (!cause) cause = why;
-        bool const same = a.set && a.map == g.load.map && (a.place && place ? a.place == place : a.place == place && a.cause == cause);
-        if (same && g.load.cause == proto::WorldCause::Resync && !a.times.empty()) {
-            float const since = std::max(GameTime(), 0.0f);
-            float const now = a.times.back() + since;
-            std::erase_if(a.times, [&](float t) { return now - t > kRepeatWindowSeconds; });
-            a.times.push_back(now);
-            if (a.times.size() >= kRepeatLimit) return EndSessionForRepeat(why, cause, place, since);
-            Log("net join: WARNING the same divergence again after the host's save (%s, place %016llx): %zu of %u within %.0f s of game time (%.1f s "
-                "since this world's load): one more fresh reload",
-                cause, static_cast<unsigned long long>(place), a.times.size(), kRepeatLimit, kRepeatWindowSeconds, since);
-        } else {
-            a = {true, cause, place, g.load.map, {0.0f}};
-        }
-    }
-    ClientLadderResync(why);
-}
-
-void ClientTraceMismatch(uint32_t pass, uint64_t place);
-
 }
 
 void ClientOnEquipEvents(proto::EquipEvents const& m);
 void HostOnEquipAsk(Peer& p, proto::EquipAsk const& m);
 
-void TraceMismatch(uint32_t pass, uint64_t place) {
-    if (!g.host && g.clientWelcomed) ClientTraceMismatch(pass, place);
+bool Welcomed() { return g.clientWelcomed; }
+std::string const& MapName() { return g.load.map; }
+bool WorldFromResync() { return g.load.cause == proto::WorldCause::Resync; }
+void OnDivergence() { casts::FlushHeld(); }
+std::string PartNames(uint32_t mask) {
+    std::string out;
+    char const* names[] = {"plot", "squad", "deaths", "levels", "scripts", "timers", "objects", "progression", "actors", "input", "diverged", "options",
+                           "companion", "mode", "placement", "ui", "statuses", "anim"};
+    for (int i = 0; i < static_cast<int>(std::size(names)); ++i)
+        if (mask & (1 << i)) out += (out.empty() ? "" : ", ") + std::string(names[i]);
+    return out;
 }
+void ReportTraceMismatch(uint32_t pass) {
+    if (Other().sync.status != proto::SyncStatus::OutOfSync) {
+        Log("net join: out of sync from the trace mismatch at pass %u (until the host's save loads here or a new area is equal)", pass);
+        uint8_t world = 0;
+        uint32_t replayed = 0;
+        lockstep::ReplayedPass(&world, &replayed);
+        SendMsg(link::ToHost(), proto::SyncVerdict{0, proto::SyncStatus::OutOfSync, 0, false, false, static_cast<uint16_t>(std::min(Other().sync.repairs, 0xffffu)),
+                                                world, pass});
+    }
+    Other().sync.status = proto::SyncStatus::OutOfSync;
+}
+bool ResyncFailedHere(char const* why) {
+    if (!g.load.startPending || !g.load.startResync) return false;
+    ClientResyncGiveUp(why);
+    return true;
+}
+void AskLadderResync() { SendMsg(link::ToHost(), proto::ResyncRequest{proto::ResyncAsk::Ladder}); }
+AfterStepTwo StepTwoFailed(uint32_t, uint32_t, std::string const&) { return AfterStepTwo::Resync; }
+void ItemsDiffer(std::vector<ItemApart> const&) {}
+bool ClientInLoad() { return !g.clientWelcomed || !Other().load.settled || g.load.holding; }
+bool ClientInResync() { return g.resync.clientPhase != State::Resync::ClientPhase::None || g.join.awaitingSave; }
+bool HostCouldPause() { return Other().present.hostCouldPause; }
 
 void ExistsCommand(std::string const& arg) {
     ExistsCommandHere(arg);
-}
-
-void Diverged(char const* why, uint64_t place) {
-    ClientDiverged(why, place);
-}
-
-bool DivergedHere(char const* why) {
-    if (g.host) return HostDiverged(why), true;
-    if (!g.clientWelcomed) return false;
-    ClientDiverged(why);
-    return true;
 }
 
 void HostOnModeChanged();
 
 namespace {
 
-void ClientTraceMismatch(uint32_t pass, uint64_t place) {
-    if (Other().sync.status != proto::SyncStatus::OutOfSync) {
-        Log("net join: out of sync from the trace mismatch at pass %u (until the host's save loads here)", pass);
-        uint8_t world = 0;
-        uint32_t replayed = 0;
-        lockstep::ReplayedPass(&world, &replayed);
-        Send(g.clientToHost, proto::SyncVerdict{0, proto::SyncStatus::OutOfSync, 0, false, false, static_cast<uint16_t>(std::min(Other().sync.repairs, 0xffffu)),
-                                                world, pass});
-    }
-    Other().sync.status = proto::SyncStatus::OutOfSync;
-    g.sync.where = "the trace at pass " + std::to_string(pass);
-    ClientDiverged(g.sync.where.c_str(), place, "a trace mismatch");
-}
-
 bool LevelNothingBringsHere();
 
-void ClientOnStateCheck(proto::StateCheck const& msg) {
-    ++Other().sync.checks;
-    Other().sync.verdictMs = NowMs();
-    lockstep::NotePositionedCheck();
+}
+
+void CheckComes(proto::StateCheck const& msg) {
     g_checkCompanions.fill(0);
     proto::CheckCompanion const* own = nullptr;
     for (proto::CheckCompanion const& c : msg.companions) {
@@ -6258,11 +5148,20 @@ void ClientOnStateCheck(proto::StateCheck const& msg) {
     if (!own && g.join.world.granted && !s_ownMissing)
         Log("net join: WARNING the host's check has no entry for our slot %d while we drive: our companion's part not compared", OwnSlot());
     s_ownMissing = !own && g.join.world.granted;
-    Fingerprint f = ComputeFingerprint();
+}
+
+namespace {
+proto::CheckCompanion const* OwnCheckCompanion(proto::StateCheck const& msg) {
+    proto::CheckCompanion const* own = nullptr;
+    for (proto::CheckCompanion const& c : msg.companions)
+        if (c.slot == OwnSlot()) own = &c;
+    return own;
+}
+}
+
+uint32_t DifferingParts(proto::StateCheck const& msg, uint32_t* stays) {
     uint32_t mismatch = 0;
-    for (int i = 0; i < proto::kStateParts; ++i)
-        if (f.hash[i] != msg.hash[i]) mismatch |= 1 << i;
-    if (ClientTimersDiffer(msg)) mismatch |= proto::kPartTimers;
+    proto::CheckCompanion const* const own = OwnCheckCompanion(msg);
     if (ClientActorsDiffer(msg.actors)) mismatch |= proto::kPartActors;
     mismatch |= ClientPlacementDiffers(msg);
     mismatch |= ClientInputDiffers(msg);
@@ -6270,26 +5169,28 @@ void ClientOnStateCheck(proto::StateCheck const& msg) {
     mismatch |= partyselect::CheckDiffers(msg.party);
     mismatch |= screens::CheckDiffers(msg.menu, own ? own->personal : 0, own ? own->personalList : 0);
     if (hud_slots::MedigelCheckDiffers()) mismatch |= proto::kPartUi;
-    if (journal::CheckDiffers(msg.journal)) ClientDiverged("the journal's saved state or the quests' marks differ from the host's");
-    if (codex::CheckDiffers(msg.codex)) ClientDiverged("the codex's saved state or its pages' marks differ from the host's");
-    if (areamap::CheckDiffers(msg.areaMap)) ClientDiverged("the area map's destination differs from the host's");
+    if (journal::CheckDiffers(msg.journal)) ladder::Diverged("the journal's saved state or the quests' marks differ from the host's");
+    if (codex::CheckDiffers(msg.codex)) ladder::Diverged("the codex's saved state or its pages' marks differ from the host's");
+    if (areamap::CheckDiffers(msg.areaMap)) ladder::Diverged("the area map's destination differs from the host's");
     bool const existsDiffer = ClientExistsDiffer(msg);
-    if (existsDiffer) mismatch |= proto::kPartObjects;
+    if (existsDiffer) mismatch |= proto::kPartObjects, *stays |= proto::kPartObjects;
     if (LevelNothingBringsHere()) mismatch |= proto::kPartLevels;
     if (lockstep::RequestsDifferHere()) mismatch |= proto::kPartLevels;
-    if (!msg.hostDiverged.empty()) ClientDiverged(("the host's: " + msg.hostDiverged).c_str());
+    return mismatch;
+}
+
+uint32_t DifferingReplays(proto::StateCheck const& msg) {
+    uint32_t mismatch = 0;
+    proto::CheckCompanion const* const own = OwnCheckCompanion(msg);
     ClientCheckHeldRemovals(msg.bodies);
     if (ClientStatusesDiffer(msg)) {
         mismatch |= proto::kPartStatuses;
-        ClientDiverged("a synced pawn's statuses differ from the host's", g.sync.statusPlace);
+        ladder::Diverged("a synced pawn's statuses differ from the host's", g.sync.statusPlace);
     }
     if (ClientAnimsDiffer(msg)) {
         mismatch |= proto::kPartAnim;
-        ClientDiverged("a synced pawn's anim switch flags differ from the host's", g.sync.animPlace);
+        ladder::Diverged("a synced pawn's anim switch flags differ from the host's", g.sync.animPlace);
     }
-    if (g.sync.diverged) mismatch |= proto::kPartDiverged;
-    if (g_testRedChecks)
-        --g_testRedChecks, mismatch |= proto::kPartScripts, Log("net test: this check's scripts part taken as differing (%u more)", g_testRedChecks);
     if (own && own->snapshot) {
         SentWeapon const& w = g_sentWeapon[own->snapshot % kSentWeapons];
         uint8_t const action = own->action & 0x7f, slot = own->quickSlot & 0x7f;
@@ -6335,97 +5236,53 @@ void ClientOnStateCheck(proto::StateCheck const& msg) {
         if (!differ.empty()) mismatch |= proto::kPartOptions, Log("net join:   options: %s", differ.c_str());
     }
     LevelsInFlightLines("the host's", msg.sequence);
-    if (mismatch & (proto::kPartScripts | proto::kPartObjects)) WriteCheckItems(msg.sequence, "client", CheckItems());
-    proto::SyncStatus status = mismatch ? proto::SyncStatus::OutOfSync : proto::SyncStatus::InSync;
-    char const* text = !mismatch ? "in sync" : g.sync.repairPending ? "still out of sync after the host's values" : "OUT OF SYNC";
-    if (mismatch || Other().sync.status != status || Other().sync.checks <= 2)
-        Log("net join: check at pass %u of world %u: %s%s%s", msg.at.gap, static_cast<unsigned>(msg.at.kismetWorld), text, mismatch ? ": " : "",
-            mismatch ? PartNames(mismatch).c_str() : "");
-    if (mismatch && mismatch != Other().sync.mismatch) {
-        Log("net join:   dead pawns: host %u, ours %u", msg.deathCount, f.deathCount);
-        std::string list;
-        if (mismatch & proto::kPartSquad) {
-            for (std::string const& m : f.squad) list += " " + m;
-            Log("net join:   our squad:%s", list.c_str());
-        }
-        if (mismatch & proto::kPartDeaths) {
-            list.clear();
-            for (std::string const& d : f.deaths) list += " " + d;
-            Log("net join:   our dead pawns:%s", list.c_str());
-        }
-        if (mismatch & proto::kPartLevels) {
-            list.clear();
-            for (std::string const& l : f.levels) list += " " + l;
-            Log("net join:   our levels:%s", list.c_str());
-        }
-        if (mismatch & proto::kPartTimers)
-            for (size_t i = 0; i < g.sync.timerIssues.size() && i < 20; ++i) Log("net join:   %s", g.sync.timerIssues[i].c_str());
-        if (mismatch & proto::kPartActors)
-            for (size_t i = 0; i < g.sync.actorIssues.size() && i < 20; ++i) Log("net join:   actors: %s", g.sync.actorIssues[i].c_str());
-        if (mismatch & proto::kPartStatuses)
-            for (size_t i = 0; i < g.sync.statusIssues.size() && i < 20; ++i) Log("net join:   statuses: %s", g.sync.statusIssues[i].c_str());
-        if (mismatch & proto::kPartAnim)
-            for (size_t i = 0; i < g.sync.animIssues.size() && i < 20; ++i) Log("net join:   anim: %s", g.sync.animIssues[i].c_str());
-        if (ABioWorldInfo* world = World(); mismatch & proto::kPartObjects)
-            Log("net join:   our conversation: %s", world && world->m_oCurrentConversation ? PathOf(world->m_oCurrentConversation).c_str() : "none");
-    }
-    if (status == proto::SyncStatus::InSync) {
-        if (Other().sync.status == proto::SyncStatus::OutOfSync) Log("net join: in sync again");
-        if (std::any_of(g.sync.asks.begin(), g.sync.asks.end(), [](auto const& a) { return a.landed && a.wrote; }))
-            ++Other().sync.repairs, Log("net join: repaired: in sync again after the host's values (%u repairs)", Other().sync.repairs);
-        g.sync.asks.clear(), RepairAsksChanged(), g.sync.where.clear();
-        if (g.sync.resyncAsked) g.sync.resyncAsked = false, Log("net join: the resync asked is withdrawn: in sync again");
-    } else {
-        ++g.sync.outOfSync;
-    }
-    bool askPlot = false, askScripts = false;
-    if (mismatch & proto::kPartDiverged) {
-        ClientLadderResync(g.sync.divergedWhy.c_str());
-    } else if (mismatch) {
-        for (auto& a : g.sync.asks) a.parts &= mismatch;
-        RepairAsksChanged();
-        std::string why;
-        for (auto const& a : g.sync.asks)
-            if (a.landed && msg.at.gap > a.gap && why.empty())
-                why = PartNames(a.parts) + (a.wrote     ? ": the host's values didn't bring our state back (the next check still differs)"
-                                            : a.same    ? ": the host's values were ours already (the next check still differs)"
-                                            : a.missing ? ": the host's values are of items not here (the next check still differs)"
-                                                        : ": no writer, or the host had no values for it (the next check still differs)");
-        uint32_t const fresh = mismatch & ~g.sync.repairParts;
-        if (!why.empty()) {
-            ClientLadderResync(why.c_str());
-        } else if (fresh) {
-            uint32_t const parts = fresh;
-            uint32_t itemParts = proto::kPartScripts | proto::kPartObjects;
-            askPlot = (parts & proto::kPartPlot) != 0;
-            askScripts = (parts & itemParts) != 0;
-            g.sync.plotAsked = askPlot;
-            g.sync.asks.push_back({msg.sequence, parts, existsDiffer && (parts & proto::kPartObjects)});
-            RepairAsksChanged();
-            if (fresh & proto::kPartProgression) ClientProgressionWrite();
-            if (fresh & proto::kPartObjects) ClientCollisionWrite();
-            if (UObject* profile = (fresh & proto::kPartOptions) ? SessionProfile() : nullptr)
-                for (auto const& o : g.sync.hostOptions)
-                    if (GetOptionOf(profile, o.option) != o.value) SetOptionOf(profile, o.option, o.value);
-            Log("lockstep: ladder step 2 at pass %u: the host's values of what differs (%s) at their place", msg.at.gap, PartNames(parts).c_str());
-        }
-    }
-    Other().sync.status = status;
-    Other().sync.mismatch = mismatch;
-    g.sync.reported = mismatch;
-    proto::SyncVerdict v{msg.sequence, status, mismatch, askPlot, askScripts, static_cast<uint16_t>(std::min(Other().sync.repairs, 0xffffu)), msg.at.kismetWorld,
-                         msg.at.gap};
-    Send(g.clientToHost, v);
+    return mismatch;
 }
 
-UObject* FixObject(uint32_t id, bool player, std::string const& ref) {
+void RedLines(proto::StateCheck const& msg, uint32_t mismatch) {
+    Fingerprint const& f = g_fingerprint;
+    Log("net join:   dead pawns: host %u, ours %u", msg.deathCount, f.deathCount);
+    std::string list;
+    if (mismatch & proto::kPartSquad) {
+        for (std::string const& m : f.squad) list += " " + m;
+        Log("net join:   our squad:%s", list.c_str());
+    }
+    if (mismatch & proto::kPartDeaths) {
+        list.clear();
+        for (std::string const& d : f.deaths) list += " " + d;
+        Log("net join:   our dead pawns:%s", list.c_str());
+    }
+    if (mismatch & proto::kPartLevels) {
+        list.clear();
+        for (std::string const& l : f.levels) list += " " + l;
+        Log("net join:   our levels:%s", list.c_str());
+    }
+    if (mismatch & proto::kPartActors)
+        for (size_t i = 0; i < g.sync.actorIssues.size() && i < 20; ++i) Log("net join:   actors: %s", g.sync.actorIssues[i].c_str());
+    if (mismatch & proto::kPartStatuses)
+        for (size_t i = 0; i < g.sync.statusIssues.size() && i < 20; ++i) Log("net join:   statuses: %s", g.sync.statusIssues[i].c_str());
+    if (mismatch & proto::kPartAnim)
+        for (size_t i = 0; i < g.sync.animIssues.size() && i < 20; ++i) Log("net join:   anim: %s", g.sync.animIssues[i].c_str());
+    if (ABioWorldInfo* world = World(); mismatch & proto::kPartObjects)
+        Log("net join:   our conversation: %s", world && world->m_oCurrentConversation ? PathOf(world->m_oCurrentConversation).c_str() : "none");
+}
+
+void WriteParts(uint32_t fresh) {
+    if (fresh & proto::kPartProgression) ClientProgressionWrite();
+    if (fresh & proto::kPartObjects) ClientCollisionWrite();
+    if (UObject* profile = (fresh & proto::kPartOptions) ? SessionProfile() : nullptr)
+        for (auto const& o : g.sync.hostOptions)
+            if (GetOptionOf(profile, o.option) != o.value) SetOptionOf(profile, o.option, o.value);
+}
+
+UObject* NamedObject(uint32_t id, bool player, std::string const& ref) {
     if (!id && !player && ref.empty()) return nullptr;
     if (ref == "controller:player") return LocalPlayerController();
     if (ref.rfind("controller:of:", 0) == 0) {
         std::string const pawn = ref.substr(14);
-        UObject* const o = pawn.rfind("#", 0) == 0 ? FixObject(static_cast<uint32_t>(std::stoul(pawn.substr(1))), false, "")
-                           : pawn == "@player"     ? FixObject(0, true, "")
-                                                   : FixObject(0, false, pawn);
+        UObject* const o = pawn.rfind("#", 0) == 0 ? NamedObject(static_cast<uint32_t>(std::stoul(pawn.substr(1))), false, "")
+                           : pawn == "@player"     ? NamedObject(0, true, "")
+                                                   : NamedObject(0, false, pawn);
         return o && o->IsA(APawn::StaticClass()) ? kismet::MemberAt(o, "Controller") : nullptr;
     }
     if (ref.rfind("kismet:", 0) == 0) return lockstep::KismetObject(std::stoull(ref.substr(7), nullptr, 16));
@@ -6441,50 +5298,15 @@ UObject* FixObject(uint32_t id, bool player, std::string const& ref) {
     return ActorNamed(id, ref);
 }
 
+namespace {
 UObject* ObjectByPath(std::string const& path);
 
-enum class FixResult : uint8_t { NotThisKind, Same, Written, NoWriter };
+}
 
-FixResult ClientApplyFix(UObject* o, proto::FixItem const& item) {
+check::FixResult ApplyFix(UObject* o, proto::FixItem const& item) {
+    using check::FixResult;
     std::string const& text = item.text;
-    auto set = [](auto& field, auto value) {
-        if (field == value) return FixResult::Same;
-        field = value;
-        return FixResult::Written;
-    };
     switch (item.kind) {
-        case proto::FixKind::Gate: {
-            if (!o->IsA(USeqAct_Gate::StaticClass())) return FixResult::NotThisKind;
-            auto* gate = static_cast<USeqAct_Gate*>(o);
-            unsigned long const open = item.a ? 1 : 0;
-            int const close = gate->AutoCloseCount > 0 && open ? gate->ActivateCount + item.b : gate->CurrentCloseCount;
-            if (gate->bOpen == open && gate->CurrentCloseCount == close) return FixResult::Same;
-            gate->bOpen = open;
-            gate->CurrentCloseCount = close;
-            return FixResult::Written;
-        }
-        case proto::FixKind::Enabled: {
-            if (!o->IsA(USequenceEvent::StaticClass())) return FixResult::NotThisKind;
-            auto* e = static_cast<USequenceEvent*>(o);
-            unsigned long const enabled = item.a ? 1 : 0;
-            if (e->bEnabled == enabled) return FixResult::Same;
-            e->bEnabled = enabled;
-            return FixResult::Written;
-        }
-        case proto::FixKind::Fired:
-            if (!o->IsA(USequenceEvent::StaticClass())) return FixResult::NotThisKind;
-            return set(static_cast<USequenceEvent*>(o)->TriggerCount, item.a);
-        case proto::FixKind::Bool: {
-            if (!o->IsA(USeqVar_Bool::StaticClass())) return FixResult::NotThisKind;
-            auto* b = static_cast<USeqVar_Bool*>(o);
-            bool const value = item.a != 0;
-            if ((b->bValue != 0) == value) return FixResult::Same;
-            b->bValue = value ? 1 : 0;
-            return FixResult::Written;
-        }
-        case proto::FixKind::Int:
-            if (!o->IsA(USeqVar_Int::StaticClass())) return FixResult::NotThisKind;
-            return set(static_cast<USeqVar_Int*>(o)->IntValue, item.a);
         case proto::FixKind::Switch: {
             UBioActorBehavior* b = SwitchBehavior(o);
             if (!b) return FixResult::NotThisKind;
@@ -6538,163 +5360,55 @@ FixResult ClientApplyFix(UObject* o, proto::FixItem const& item) {
             ApplyHostSquad(id, squad, member);
             return here() ? FixResult::Written : FixResult::NoWriter;
         }
-        case proto::FixKind::StrRef:
-            if (!o->IsA(UBioSeqVar_StrRef::StaticClass())) return FixResult::NotThisKind;
-            return set(static_cast<UBioSeqVar_StrRef*>(o)->m_srValue, item.a);
-        case proto::FixKind::Name: {
-            if (!o->IsA(USeqVar_Name::StaticClass())) return FixResult::NotThisKind;
-            auto& name = static_cast<USeqVar_Name*>(o)->NameValue;
-            SFXName const value(text.c_str(), item.a);
-            if (name == value) return FixResult::Same;
-            name = value;
-            return FixResult::Written;
-        }
-        case proto::FixKind::String: {
-            if (!o->IsA(USeqVar_String::StaticClass())) return FixResult::NotThisKind;
-            std::wstring wide = FromUtf8(text);
-            auto& str = static_cast<USeqVar_String*>(o)->StrValue;
-            if (std::wstring_view(str.Length() ? str.Chars() : L"", str.Length()) == wide) return FixResult::Same;
-            str = wide.c_str();
-            return FixResult::Written;
-        }
-        case proto::FixKind::Object: {
-            if (!o->IsA(USeqVar_Object::StaticClass())) return FixResult::NotThisKind;
-            UObject* value = FixObject(item.objectId, item.objectPlayer != 0, text);
-            if (!value && (item.objectId || item.objectPlayer || !text.empty()))
-                return Log("net join: the host's value %s of %s isn't here: not written", text.c_str(), PathOf(o).c_str()), FixResult::NotThisKind;
-            return set(static_cast<USeqVar_Object*>(o)->ObjValue, value);
-        }
-        case proto::FixKind::ObjectList: {
-            if (!o->IsA(USeqVar_ObjectList::StaticClass())) return FixResult::NotThisKind;
-            std::vector<UObject*> members;
-            size_t at = 0;
-            while (at <= text.size() && !text.empty()) {
-                size_t end = text.find('\n', at);
-                std::string one = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
-                UObject* member = one.rfind("#", 0) == 0 ? FixObject(static_cast<uint32_t>(std::stoul(one.substr(1))), false, "")
-                                  : one == "@player"     ? FixObject(0, true, "")
-                                                         : FixObject(0, false, one);
-                if (!member && !one.empty())
-                    return Log("net join: the host's list member %s of %s isn't here: not written", one.c_str(), PathOf(o).c_str()), FixResult::NotThisKind;
-                if (member) members.push_back(member);
-                if (end == std::string::npos) break;
-                at = end + 1;
-            }
-            auto& list = static_cast<USeqVar_ObjectList*>(o)->ObjList;
-            bool same = list.Count() == members.size();
-            for (size_t i = 0; same && i < members.size(); ++i) same = list.GetData()[i] == members[i];
-            if (same) return FixResult::Same;
-            list.Clear();
-            for (UObject* member : members) list.Add(member);
-            return FixResult::Written;
-        }
-    }
-    return FixResult::NotThisKind;
-}
-
-void ClientOnScriptFix(proto::ScriptFix const& m) {
-    std::unordered_map<uint32_t, std::pair<proto::FixItem, bool>> wanted;
-    for (proto::FixItem const& item : m.items) wanted[item.id] = {item, false};
-    struct Target {
-        UObject* o;
-        uint32_t id;
-        std::string what, ours;
-    };
-    std::vector<Target> targets;
-    ForEachStateItemRaw([&](uint8_t, UObject* o, char const* what, uint32_t, std::string const& text) {
-        uint32_t id = ScriptItemId(o, what);
-        if (wanted.count(id)) targets.push_back({o, id, what, text});
-    });
-    unsigned applied = 0, same = 0, noWriter = 0;
-    for (Target const& t : targets) {
-        auto& w = wanted[t.id];
-        FixResult const r = ClientApplyFix(t.o, w.first);
-        if (r == FixResult::NotThisKind) continue;
-        w.second = true;
-        if (r == FixResult::NoWriter) {
-            ++noWriter;
-            continue;
-        }
-        if (r == FixResult::Same) {
-            ++same;
-            continue;
-        }
-        if (applied++ < 30)
-            Log("net join: DIVERGENCE repaired: %s %s: ours %s, now the host's", ScriptIdentity(t.o).c_str(), t.what.c_str(), t.ours.c_str());
-    }
-    unsigned missing = 0;
-    for (auto const& [id, w] : wanted) missing += w.second ? 0 : 1;
-    g.sync.itemsRepaired += applied;
-    for (auto& a : g.sync.asks)
-        if (a.check == m.check) a.landed = true, a.gap = m.at.gap, a.wrote = applied, a.same = same, a.missing = missing;
-    Log("net join: the host's values of %zu items at gap %u: %u written here, %u already the host's, %u with no writer here%s", wanted.size(),
-        m.at.gap, applied, same, noWriter, missing ? (", " + std::to_string(missing) + " not here (only the host has them)").c_str() : "");
-}
-
-uint64_t OurPlayerId();
-void ClientAfterReceive(ENetPeer* peer, double now) {
-    if (g.join.hostIntroKnown && !g.join.bulkBeforeIntro.empty()) {
-        std::vector<std::vector<uint8_t>> early = std::move(g.join.bulkBeforeIntro);
-        g.join.bulkBeforeIntro.clear();
-        if (g.join.hostIntro.protocol != OurProtocol()) {
-            Log("net client: %zu bulk packets of the host's from before its intro dropped: its protocol isn't ours", early.size());
-        } else {
-            for (std::vector<uint8_t> const& bytes : early) {
-                ENetPacket* packet = enet_packet_create(bytes.data(), bytes.size(), ENET_PACKET_FLAG_RELIABLE);
-                if (!packet) continue;
-                ENetEvent e{};
-                e.type = ENET_EVENT_TYPE_RECEIVE;
-                e.peer = peer;
-                e.channelID = static_cast<uint8_t>(proto::Channel::Bulk);
-                e.packet = packet;
-                Log("net client: the host's bulk packet from before its intro read now (%zu bytes)", bytes.size());
-                ReceivePacket(e, false, now);
-                enet_packet_destroy(packet);
-            }
-        }
-    }
-    if (g.join.saveAhead && g.copiesIn.next >= g.join.saveAhead->orderedBefore) {
-        proto::SaveFile const save = std::move(*g.join.saveAhead);
-        g.join.saveAhead.reset();
-        Log("net join: resync %u: our channel 1 has the %u packets the host sent before its save: the save handled now", save.sequence,
-            save.orderedBefore);
-        ClientOnSaveFile(save);
+        default: return FixResult::NotThisKind;
     }
 }
 
-void ClientHandle(ENetEvent const& e, double now) {
-    if (e.type == ENET_EVENT_TYPE_CONNECT) {
+namespace {
+
+void ClientAfterReceive(link::Conn peer, double now) {
+    handshake::ReadEarlyBulk(peer, now);
+    if (std::optional<proto::SaveFile> const save = host_saves::TakeDue()) ClientOnSaveFile(*save);
+}
+
+void ClientHandle(link::Event const& e, double now) {
+    if (e.type == link::EventType::Connect) {
         game_build::Build const& own = game_build::Current();
-        proto::Hello hello{own.version, {}, g.join.start, LocalEnvironment()};
-        hello.companionSlot = g.join.squadIndex == kNoCompanion ? 0xFF : static_cast<uint8_t>(g.join.squadIndex);
-        hello.companionCharacter = g.join.character;
+        proto::HelloGame ask;
+        ask.gameVersion = own.version, ask.start = g.join.start, ask.environment = LocalEnvironment();
+        ask.companionSlot = g.join.squadIndex == kNoCompanion ? 0xFF : static_cast<uint8_t>(g.join.squadIndex);
+        ask.companionCharacter = g.join.character;
+        memcpy(ask.exeSha256, own.sha256, sizeof ask.exeSha256);
+        proto::Hello hello;
         hello.name = ToUtf8(names::Own());
         g.join.helloName = hello.name;
-        hello.player = OurPlayerId();
-        memcpy(hello.exeSha256, own.sha256, sizeof hello.exeSha256);
-        g.copiesIn = {};
-        g.ourDisconnects.erase(e.peer);
-        g.join.hostIntroKnown = false, g.join.droppedBeforeIntro = false, g.join.bulkBeforeIntro.clear(), g.join.saveAhead.reset();
-        if (OurProtocol() >= proto::kFirstIntroProtocol) SendIntro(e.peer);
-        Send(e.peer, hello);
+        hello.player = session::OurPlayerId();
+        if (wire::Failure why; !proto::EncodeTail(ask, hello.game, why)) {
+            Log("net client: WARNING our hello's game fields: field %s: %s: no hello; leaving", why.field, wire::FailText(why.cause));
+            return DropPeer(e.peer, proto::DisconnectReason::Format);
+        }
+        copies::Start();
+        host_saves::DropHeld();
+        handshake::PlayerConnect(e.peer);
+        SendMsg(e.peer, hello);
         Log("net client: connected, hello sent");
-        LogClockPair("our connect", &e.peer->address);
-        g.join.link = LobbyInfo::Link::Connected;
+        LogClockPair("our connect", e.peer);
+        g.join.link = session::LobbyInfo::Link::Connected;
         return;
     }
-    if (e.type == ENET_EVENT_TYPE_DISCONNECT) {
+    if (e.type == link::EventType::Disconnect) {
         if (e.data >> 16 == static_cast<uint32_t>(proto::DisconnectReason::Protocol) &&
-            !(g.join.hostIntroKnown && g.join.hostIntro.protocol != OurProtocol())) {
+            !handshake::HostIntroRefusedUs()) {
             uint16_t const hostProtocol = static_cast<uint16_t>(e.data & 0xffff);
             Log("net client: REFUSED: the host runs ME-Coop protocol v%u (its release unknown: no intro), this game v%u",
                 static_cast<unsigned>(hostProtocol), static_cast<unsigned>(OurProtocol()));
-            JoinRefused(ReleaseRefusal(nullptr, hostProtocol));
+            JoinRefused(handshake::ReleaseRefusal(nullptr, hostProtocol));
         }
-        bool ours = g.ourDisconnects.erase(e.peer) > 0;
+        bool const ours = handshake::TakeOurDisconnect(e.peer);
         LogDisconnectReason(e.data, ours, names::Host());
         Log("net client: disconnected");
-        if (g.join.link == LobbyInfo::Link::Connecting) g.join.link = LobbyInfo::Link::NoAnswer;
-        else if (g.join.link != LobbyInfo::Link::Refused) g.join.link = LobbyInfo::Link::Lost;
+        if (g.join.link == session::LobbyInfo::Link::Connecting) g.join.link = session::LobbyInfo::Link::NoAnswer;
+        else if (g.join.link != session::LobbyInfo::Link::Refused) g.join.link = session::LobbyInfo::Link::Lost;
         if (g.clientWelcomed && !ours) {
             using R = proto::DisconnectReason;
             uint32_t const reason = e.data >> 16;
@@ -6703,7 +5417,7 @@ void ClientHandle(ENetEvent const& e, double now) {
                                  reason == static_cast<uint32_t>(R::Crashed) || reason == static_cast<uint32_t>(R::Format) ||
                                  reason == static_cast<uint32_t>(R::StoryEnd);
             if (!e.data || reason == static_cast<uint32_t>(R::Dropped)) PartnerEndedNotice(text::W(text::Id::PlayerLostConnection, {names::Host()}), "signaloff", names::Host());
-            else if (reason == static_cast<uint32_t>(R::Format)) FormatEndedNotice();
+            else if (reason == static_cast<uint32_t>(R::Format)) notice::BuildsDisagree();
             else if (!ownNote) PartnerEndedNotice(text::W(text::Id::PlayerLeft, {names::Host()}), "left", names::Host());
             ClientMainMenuOwed(!e.data || reason == static_cast<uint32_t>(R::Dropped) ? "the link to the host lost"
                                : reason == static_cast<uint32_t>(R::StoryEnd)        ? "the host's story ended"
@@ -6713,22 +5427,21 @@ void ClientHandle(ENetEvent const& e, double now) {
         g.clientWelcomed = false;
         return;
     }
-    if (e.type != ENET_EVENT_TYPE_RECEIVE) return;
+    if (e.type != link::EventType::Receive) return;
     bool ordered = e.channelID == static_cast<uint8_t>(proto::Channel::Ordered);
-    if (!ordered || CopiesOrderedArrived(e)) ReceivePacket(e, false, now);
-    enet_packet_destroy(e.packet);
+    if (!ordered || CopiesOrderedArrived(e)) handshake::PlayerPacket(e.peer, e.channelID, e.packet.data(), e.packet.size(), now);
     if (ordered || e.channelID == static_cast<uint8_t>(proto::Channel::Copies)) CopiesDrain(e.peer, now);
     ClientAfterReceive(e.peer, now);
 }
 
 void OnMessage(proto::PlayerName const& m, Inbound const& in) {
     if (!in.host || &From(in) == &Other()) names::PartnerRenamed(m.name, in.host);
-    if (in.host) From(in).name = ToUtf8(names::Filter(FromUtf8(m.name)));
+    if (in.host) From(in).who().name = ToUtf8(names::Filter(FromUtf8(m.name)));
 }
 
-std::string RosterText(proto::Roster const& r, int ownSlot) {
+std::string RosterText(RosterHere const& r, int ownSlot) {
     std::string out;
-    for (proto::RosterPlayer const& p : r.players) {
+    for (RosterEntry const& p : r.players) {
         char const* const link = p.link == proto::RosterLink::InWorld ? "in our world" : p.link == proto::RosterLink::Silent ? "silent" : "joining";
         char const* const activity = p.activity == proto::PartnerActivity::Looting   ? ", looting"
                                      : p.activity == proto::PartnerActivity::Hacking ? ", hacking"
@@ -6741,47 +5454,42 @@ std::string RosterText(proto::Roster const& r, int ownSlot) {
     return out.empty() ? std::string("no players") : out;
 }
 
-static_assert(proto::kMaxRosterPlayers >= kSlots, "the Roster holds every slot");
-
-proto::Roster HostRoster() {
-    proto::Roster r;
+RosterHere HostRoster() {
+    RosterHere r;
     for (Peer const& p : g.peers) {
-        if (!p.conn) continue;
-        proto::RosterPlayer e;
+        if (!p.who().conn) continue;
+        RosterEntry e;
         e.slot = static_cast<uint8_t>(p.slot);
-        e.name = p.name;
+        e.name = p.who().name;
         e.companion = p.remote.pawn.Get() && !p.remote.suspended ? p.character : std::string();
-        e.link = HeardSilentMs(g.host, p.conn) >= 3000      ? proto::RosterLink::Silent
+        e.link = link::HeardSilentMs(p.who().conn) >= 3000      ? proto::RosterLink::Silent
                  : !WithoutWorld(p) && p.load.settled ? proto::RosterLink::InWorld
                                                       : proto::RosterLink::Joining;
         e.activity = p.pause.remoteActivity;
         e.page = screens::PlayerPage(p.slot);
-        e.join = p.joinOrder;
+        e.join = p.who().joinOrder;
         r.players.push_back(std::move(e));
     }
     return r;
 }
 
 void HostSendRoster() {
-    if (!g.host) return;
-    proto::Roster r = HostRoster();
-    for (Peer& p : g.peers) {
-        if (!p.conn) continue;
-        std::string const text = RosterText(r, p.slot);
-        if (text == p.rosterSent && p.leavesOwed.empty()) continue;
-        r.left = p.leavesOwed;
-        if (!Send(p.conn, r)) continue;
-        p.rosterSent = text;
-        for (proto::RosterLeave const& l : p.leavesOwed)
-            Log("net host: the roster to slot %d tells player %d's leave (reason %u)", p.slot, l.slot + 1, static_cast<unsigned>(l.reason));
-        p.leavesOwed.clear();
-        Log("net host: the roster to slot %d: %s", p.slot, text.c_str());
+    if (!HostRole()) return;
+    RosterHere const here = HostRoster();
+    std::vector<proto::RosterPlayer> players;
+    for (RosterEntry const& e : here.players) {
+        proto::RosterPlayer& out = players.emplace_back(static_cast<proto::RosterPlayer const&>(e));
+        if (wire::Failure why; !proto::EncodeTail(static_cast<proto::RosterPlayerGame const&>(e), out.game, why))
+            return Log("net host: WARNING slot %d's roster entry's game fields: field %s: %s: no roster sent", e.slot, why.field,
+                       wire::FailText(why.cause));
     }
+    roster::Send(std::move(players), [&](int slot) { return RosterText(here, slot); },
+                 [](link::Conn conn, proto::Roster const& r) { return SendMsg(conn, r); });
 }
 
 void ClientJoinedNotice() {
     if (!Other().load.settled) return;
-    for (proto::RosterPlayer const& p : g.join.roster.players) {
+    for (RosterEntry const& p : g.join.roster.players) {
         if (p.slot < 1 || p.slot > kSlots || !g.join.joinedPending[p.slot] || p.link != proto::RosterLink::InWorld) continue;
         g.join.joinedPending[p.slot] = false;
         Log("net client: player %d joined the session and is in the host's world", p.slot + 1);
@@ -6789,34 +5497,21 @@ void ClientJoinedNotice() {
     }
 }
 
-void OnMessage(proto::Roster const& m, Inbound const&) {
-    bool seen[kSlots + 1] = {};
-    for (proto::RosterPlayer const& p : m.players) {
-        if (p.slot < 1 || p.slot > kSlots || seen[p.slot])
-            return Log("net client: WARNING the host's roster names slot %u, out of range or twice: not taken", static_cast<unsigned>(p.slot));
-        seen[p.slot] = true;
+void OnMessage(proto::Roster const& message, Inbound const& in) {
+    if (!roster::SlotsOk(message)) return;
+    RosterHere m;
+    for (proto::RosterPlayer const& p : message.players) {
+        RosterEntry& e = m.players.emplace_back();
+        static_cast<proto::RosterPlayer&>(e) = p;
+        e.game.clear();
+        if (!ReadGameTail(p.game, static_cast<proto::RosterPlayerGame&>(e), "roster entry", in.peer)) return;
     }
-    auto const entry = [](proto::Roster const& r, int slot) -> proto::RosterPlayer const* {
-        for (proto::RosterPlayer const& p : r.players)
-            if (p.slot == slot) return &p;
-        return nullptr;
-    };
-    for (int slot = 1; slot <= kSlots && g.clientWelcomed && g.join.slot; ++slot) {
-        if (slot == g.join.slot) continue;
-        proto::RosterPlayer const* const was = entry(g.join.roster, slot);
-        proto::RosterPlayer const* const now = entry(m, slot);
-        if (was && !now) {
-            g.join.joinedPending[slot] = false;
-            auto const why = std::find_if(m.left.begin(), m.left.end(), [&](proto::RosterLeave const& l) { return l.slot == slot; });
-            if (why == m.left.end())
-                Log("net client: WARNING the host's roster dropped player %d with no reason: our LEFT says it left", slot + 1);
-            proto::LeaveReason const reason = why != m.left.end() ? why->reason : proto::LeaveReason::Left;
-            Log("net client: player %d left the session (%s; its link was %s)", slot + 1,
-                reason == proto::LeaveReason::Crashed ? "its game crashed" : reason == proto::LeaveReason::LostConnection ? "the link lost" : "it left",
-                was->link == proto::RosterLink::Silent ? "silent" : "up");
-            notice::PartnerLeft(reason, names::Slot(slot, was->name));
-        }
-        if (now && (!was || was->join != now->join) && Other().load.settled) g.join.joinedPending[slot] = true;
+    if (g.clientWelcomed && g.join.slot) {
+        std::vector<proto::RosterPlayer> const was(g.join.roster.players.begin(), g.join.roster.players.end());
+        roster::Changes const changes = roster::Compare(was, message, g.join.slot);
+        for (roster::Left const& l : changes.left) g.join.joinedPending[l.slot] = false, notice::PartnerLeft(l.reason, names::Slot(l.slot, l.name));
+        if (Other().load.settled)
+            for (int const slot : changes.joined) g.join.joinedPending[slot] = true;
     }
     g.join.roster = m;
     ClientJoinedNotice();
@@ -6826,12 +5521,21 @@ void OnMessage(proto::Roster const& m, Inbound const&) {
     Log("net client: the host's roster: %s", text.c_str());
 }
 
-void OnMessage(proto::HostLoading const& m, Inbound const&) {
+void OnMessage(proto::RedItems const& m, Inbound const& in) {
+    check::OnRedItems(m, From(in).slot);
+}
+void OnMessage(proto::RedNames const& m, Inbound const&) {
+    check::OnRedNames(m);
+}
+
+void OnMessage(proto::HostLoading const& m, Inbound const& in) {
+    proto::HostLoadingGame where;
+    if (!ReadGameTail(m.game, where, "host loading", in.peer)) return;
     bool const fresh = !g_hostLoadingAtMs;
     g_hostLoadingAtMs = std::max(NowMs(), 1.0);
     if (fresh) g_hostLoadingSinceMs = g_hostLoadingAtMs;
     static unsigned lines = 0;
-    if (fresh && lines++ < 20) Log("net client: the host's game blocks on a load (after its pass %u): our notice names it after a second of its silence", m.pass);
+    if (fresh && lines++ < 20) Log("net client: the host's game blocks on a load (after its pass %u): our notice names it after a second of its silence", where.pass);
 }
 
 void ClientHostLoadDone(uint64_t echoUs) {
@@ -6842,24 +5546,26 @@ void ClientHostLoadDone(uint64_t echoUs) {
     g_hostLoadingAtMs = 0;
 }
 
-void OnMessage(proto::Welcome const& welcome, Inbound const&) {
-    CompareEnvironment(welcome.environment, "host");
+void OnMessage(proto::Welcome const& welcome, Inbound const& in) {
+    proto::WelcomeGame host;
+    if (!ReadGameTail(welcome.game, host, "welcome", in.peer)) return;
+    CompareEnvironment(host.environment, "host");
     g_existsDiffer.clear(), g_existsWhere.clear(), g_existsNewWorld = false;
-    if (g.clientToHost) enet_peer_timeout(g.clientToHost, 32, PeerTimeoutMs(), PeerTimeoutMs());
+    if (PlayerRole()) link::SetTimeout(link::ToHost(), 32, silence::LinkTimeoutMs(), silence::LinkTimeoutMs());
     ForgetHostSaves("left by an earlier session: a new welcome");
     rec::ReceiveSessionStart();
     lockstep::SessionStart();
-    Other().present = {}, rec::SetHostClockOffsetUs(0);
+    Other().present = {}, heartbeat::Restart(Other().slot), rec::SetHostClockOffsetUs(0);
     g.clientWasDriven = false;
     if (welcome.accepted) ClientCaptureOwnOptions();
     g.clientProgression = {};
     g.clientWelcomed = welcome.accepted;
     if (welcome.accepted) notice::DropEnded("the host welcomed us: a new session");
     if (welcome.accepted) g_mainMenu = {};
-    g.ladderAsk = {};
+    ladder::ForgetRepeats();
     g.load.meetKnown = false;
-    g.join.link = g.clientWelcomed ? LobbyInfo::Link::Accepted : LobbyInfo::Link::Refused;
-    if (welcome.accepted) g.join.start = welcome.start, g.join.refused = {};
+    g.join.link = g.clientWelcomed ? session::LobbyInfo::Link::Accepted : session::LobbyInfo::Link::Refused;
+    if (welcome.accepted) g.join.start = host.start, g.join.refused = {};
     if (welcome.accepted) names::SetPartner(welcome.name);
     g.join.slot = 0, g.join.roster = {}, g.join.rosterText.clear();
     if (welcome.accepted && welcome.slot >= 1 && welcome.slot <= kSlots) g.join.slot = welcome.slot;
@@ -6869,13 +5575,17 @@ void OnMessage(proto::Welcome const& welcome, Inbound const&) {
         Log("net join: our name changed since our hello: sent to the host");
         SendOwnName();
     }
-    if (welcome.accepted && g.clientToHost) reach::JoinedHost(g.client, g.clientToHost->address.host, g.clientToHost->address.port);
-    RefusedJoin const release = ReleaseRefusal(g.join.hostIntroKnown ? &g.join.hostIntro : nullptr, proto::kVersion);
+    if (welcome.accepted && PlayerRole()) reach::JoinedHost(link::RawHost(link::Connecting()), link::AddressOf(link::ToHost()).host, link::AddressOf(link::ToHost()).port);
+    RefusedJoin const release = handshake::ReleaseRefusal(handshake::HostIntro(), proto::kCoreVersion);
     game_build::Build const& own = game_build::Current();
-    Log("net client: welcome (%s)", g.clientWelcomed                                          ? "accepted"
-                                    : welcome.refusal == proto::Refusal::UnsupportedBuild ? "REFUSED: the host doesn't support our game build"
-                                    : welcome.refusal == proto::Refusal::GameVersion      ? "REFUSED: the host runs another game version"
-                                    : welcome.refusal == proto::Refusal::SessionFull      ? "REFUSED: the host plays with another player 2"
+    using GR = proto::GameRefusal;
+    bool const knownGameRefusal = welcome.refusal == proto::Refusal::Game && welcome.gameRefusal >= static_cast<uint8_t>(GR::GameVersion) &&
+                                  welcome.gameRefusal <= static_cast<uint8_t>(GR::UnsupportedBuild);
+    GR const gameRefusal = knownGameRefusal ? static_cast<GR>(welcome.gameRefusal) : GR::None;
+    Log("net client: welcome (%s)", g.clientWelcomed                                    ? "accepted"
+                                    : gameRefusal == GR::UnsupportedBuild           ? "REFUSED: the host doesn't support our game build"
+                                    : gameRefusal == GR::GameVersion                ? "REFUSED: the host runs another game version"
+                                    : welcome.refusal == proto::Refusal::SessionFull ? "REFUSED: the host plays with another player 2"
                                     : welcome.refusal == proto::Refusal::ModRelease
                                         ? ("REFUSED: the host runs " + release.theirs + ", we run " + release.ours).c_str()
                                         : "refused");
@@ -6883,10 +5593,11 @@ void OnMessage(proto::Welcome const& welcome, Inbound const&) {
         RefusedJoin r;
         using K = RefusedJoin::Kind;
         if (welcome.refusal == proto::Refusal::ModRelease) r = release;
-        else if (welcome.refusal == proto::Refusal::GameVersion)
-            r.kind = K::GameVersion, r.theirs = game_build::VersionText(welcome.gameVersion), r.ours = game_build::VersionText(own.version);
+        else if (gameRefusal == GR::GameVersion)
+            r.kind = K::GameVersion, r.theirs = game_build::VersionText(host.gameVersion), r.ours = game_build::VersionText(own.version);
         else if (welcome.refusal == proto::Refusal::SessionFull) r.kind = K::SessionFull;
-        else r.kind = K::UnsupportedBuild, r.ours = game_build::VersionText(own.version);
+        else if (gameRefusal == GR::UnsupportedBuild) r.kind = K::UnsupportedBuild, r.ours = game_build::VersionText(own.version);
+        else r = release;
         r.name = welcome.name;
         JoinRefused(r);
     }
@@ -6898,7 +5609,7 @@ void OnMessage(proto::Welcome const& welcome, Inbound const&) {
     g.join.ownWorld = g.clientWelcomed;
     g.join.newCareer = false;
     if (g.join.awaitingHostLoad) Log("net join: waiting for the host's next load (nothing synced until then)");
-    else if (g.clientWelcomed && g.load.ready) SendMapReady(g.clientToHost);
+    else if (g.clientWelcomed && g.load.ready) SendMapReady(link::ToHost());
     if (g.clientWelcomed && g.join.active)
         conversation::SetRole(conversation::Role::Client), BlocksNewSession(), progression::NewSession(), screens::NewSession(), agree::NewSession(),
             galaxy::NewSession(), focus::NewSession(), journal::NewSession(), codex::NewSession(), areamap::NewSession(), readscreen::NewSession();
@@ -6963,97 +5674,61 @@ void ClientOnAnnounce(proto::ActorAnnounce const& m) {
     g.clientActors[m.id] = a;
 }
 
-constexpr double kHeartbeatMs = 100;
-constexpr double kClockWindowMs = 30000;
-
-void SendHeartbeat(Peer& o, ENetPeer* peer, bool hosting, double now) {
-    if (!peer || now < o.present.nextSendMs) return;
-    o.present.nextSendMs = now + kHeartbeatMs;
+void SendHeartbeat(Peer& o, link::Conn peer, bool hosting, double now) {
+    if (!peer || !heartbeat::Due(o.slot, now)) return;
     proto::Heartbeat m;
-    m.sentUs = rec::ClockUs64();
-    m.echoUs = o.present.theirSentUs, m.echoReceivedUs = o.present.receivedUs;
-    m.fpsTenths = static_cast<uint16_t>(std::clamp(overlay::FrameRate() * 10.0f, 0.0f, 65535.0f));
+    proto::HeartbeatGame story;
+    heartbeat::Fill(o.slot, hosting, rec::ClockUs64(), overlay::FrameRate(), hosting ? PingMs(peer) : 0, m);
     if (hosting) {
-        m.gameTime = GameTime();
-        m.hostCouldPause = PlayerCouldPause();
-        unsigned ping = 0;
-        double loss = -1;
-        HostLinkFigures(o, &ping, &loss);
-        m.linkPingMs = static_cast<uint16_t>(std::min(ping, 65535u));
-        m.lossTenths = loss < 0 ? proto::Heartbeat::kNoLoss : static_cast<uint16_t>(std::min(loss * 10 + 0.5, 1000.0));
+        story.gameTime = GameTime();
+        story.hostCouldPause = PlayerCouldPause();
         uint32_t world = 0, pass = 0;
         bool inPass = false;
-        if (rec::Position(&world, &pass, &inPass)) m.kismetWorld = static_cast<uint8_t>(world), m.pass = pass;
+        if (rec::Position(&world, &pass, &inPass)) story.kismetWorld = static_cast<uint8_t>(world), story.pass = pass;
     } else {
         uint8_t world = 0;
         uint32_t pass = 0;
         float replayed = 0;
-        if (lockstep::ReplayedPass(&world, &pass)) m.kismetWorld = world, m.pass = pass;
-        if (lockstep::ReplayedGameTime(&replayed)) m.gameTime = replayed;
-        m.datagramsIn = o.present.theirDatagramsIn, m.simulatedLost = o.present.theirSimulatedLost;
-        m.prevSentUs = o.present.ourPrevSentUs, m.prevDatagramsOut = o.present.ourPrevDatagramsOut;
+        if (lockstep::ReplayedPass(&world, &pass)) story.kismetWorld = world, story.pass = pass;
+        if (lockstep::ReplayedGameTime(&replayed)) story.gameTime = replayed;
     }
-    Send(peer, m);
-    ENetHost* ours = hosting ? g.host : g.client;
-    if (ours) enet_host_flush(ours);
-    if (hosting) HostNoteSent(o, m.sentUs);
-    else if (ours) o.present.ourPrevSentUs = m.sentUs, o.present.ourPrevDatagramsOut = LinkDatagramsOut(ours, peer);
+    if (wire::Failure why; !proto::EncodeTail(story, m.game, why))
+        return Log("net: WARNING our heartbeat's game fields: field %s: %s: not sent", why.field, wire::FailText(why.cause));
+    SendMsg(peer, m);
+    link::Host ours = hosting ? link::Listening() : link::Connecting();
+    if (ours) link::Flush(ours);
+    if (ours) heartbeat::Flushed(o.slot, peer, hosting, m.sentUs);
 }
 void SendHeartbeat(double now) {
-    if (g.host) {
+    if (HostRole()) {
         for (Peer& p : g.peers)
-            if (p.conn) SendHeartbeat(p, p.conn, true, now);
+            if (p.who().conn) SendHeartbeat(p, p.who().conn, true, now);
         return;
     }
-    SendHeartbeat(g.peers[0], g.join.active && g.clientWelcomed ? g.clientToHost : nullptr, false, now);
+    SendHeartbeat(g.peers[0], g.join.active && g.clientWelcomed ? link::ToHost() : nullptr, false, now);
 }
 
 void OnMessage(proto::Heartbeat const& m, Inbound const& in) {
-    uint64_t now = static_cast<uint64_t>(std::max(g_eventReleaseMs, g_eventAtMs) * 1000.0);
+    inbox::Current const& event = inbox::Handling();
+    heartbeat::Receipt const receipt{static_cast<uint64_t>(std::max(event.releaseMs, event.atMs) * 1000.0), event.datagramsIn, event.simulatedLost, NowMs()};
+    proto::HeartbeatGame story;
+    if (!ReadGameTail(m.game, story, "heartbeat", in.peer)) return;
+    int const slot = From(in).slot;
     Present& p = From(in).present;
-    p.theirSentUs = m.sentUs, p.receivedUs = now;
-    p.gameTime = m.gameTime, p.kismetWorld = m.kismetWorld, p.pass = m.pass, p.fpsTenths = m.fpsTenths;
-    if (!g.host) p.hostCouldPause = m.hostCouldPause;
-    if (g.host) {
-        Peer* const owner = PeerOf(in.peer);
-        if (!owner) return;
-        Peer& player = *owner;
-        if (m.datagramsIn && m.echoUs) HostNoteLoss(player, m.echoUs, m.datagramsIn - m.simulatedLost);
-        HostNoteTheirs(player, m.sentUs, g_eventDatagramsIn - g_eventSimulatedLost);
-        if (m.prevSentUs && m.prevDatagramsOut) HostNoteLossIn(player, m.prevSentUs, m.prevDatagramsOut);
+    heartbeat::Came(slot, HostRole(), m, receipt);
+    p.gameTime = story.gameTime, p.kismetWorld = story.kismetWorld, p.pass = story.pass;
+    if (!HostRole()) p.hostCouldPause = story.hostCouldPause;
+    if (HostRole()) {
+        if (Peer* const owner = PeerOf(in.peer)) heartbeat::MeasureLoss(owner->slot, in.peer, m, receipt);
         return;
     }
-    p.theirDatagramsIn = g_eventDatagramsIn, p.theirSimulatedLost = g_eventSimulatedLost;
     ClientHostLoadDone(m.echoUs);
-    p.hostLinkPingMs = m.linkPingMs, p.hostLossTenths = m.lossTenths;
     uint8_t world = 0;
     uint32_t pass = 0;
-    if (m.kismetWorld && lockstep::ReplayedPass(&world, &pass) && world == m.kismetWorld) {
-        g.join.world.hostGameTime = m.gameTime;
-        g.join.world.hostKismetWorld = m.kismetWorld, g.join.world.hostPass = m.pass;
+    if (story.kismetWorld && lockstep::ReplayedPass(&world, &pass) && world == story.kismetWorld) {
+        brake::SetHost({story.gameTime, static_cast<uint8_t>(story.kismetWorld), story.pass});
     }
-    if (!m.echoUs || !m.echoReceivedUs) return;
-    int64_t t0 = static_cast<int64_t>(m.echoUs), t1 = static_cast<int64_t>(m.echoReceivedUs), t2 = static_cast<int64_t>(m.sentUs),
-            t3 = static_cast<int64_t>(now);
-    int64_t delay = (t3 - t0) - (t2 - t1);
-    if (delay < 0) return;
-    double nowMs = NowMs();
-    p.samples.push_back({nowMs, ((t1 - t0) + (t2 - t3)) / 2, delay});
-    while (!p.samples.empty() && nowMs - p.samples.front().atMs > kClockWindowMs) p.samples.pop_front();
-    auto best = std::min_element(p.samples.begin(), p.samples.end(), [](auto const& a, auto const& b) { return a.delayUs < b.delayUs; });
-    bool first = !p.offsetKnown;
-    p.offsetKnown = true, p.errorUs = best->delayUs / 2;
-    p.offsetUs = std::llabs(best->offsetUs) <= p.errorUs ? 0 : best->offsetUs;
-    rec::SetHostClockOffsetUs(p.offsetUs);
-    if (first || nowMs >= p.nextLogMs) {
-        p.nextLogMs = nowMs + 60000;
-        std::vector<int64_t> trips;
-        for (auto const& sample : p.samples) trips.push_back(sample.delayUs);
-        std::sort(trips.begin(), trips.end());
-        auto at = [&](double q) { return trips[std::min(trips.size() - 1, static_cast<size_t>(q * trips.size()))] / 1000.0; };
-        Log("net join: the host's clock is ours %+.1f ms (+-%.1f ms; of %zu pairs in the last %.0f s, round trip %.1f ms, p50 %.1f, p99 %.1f)",
-            p.offsetUs / 1000.0, p.errorUs / 1000.0, p.samples.size(), kClockWindowMs / 1000, best->delayUs / 1000.0, at(0.5), at(0.99));
-    }
+    if (heartbeat::PairClocks(slot, m, receipt)) rec::SetHostClockOffsetUs(heartbeat::HostClock(slot).offsetUs);
 }
 
 void OnMessage(proto::Pointing const& m, Inbound const&) {
@@ -7066,7 +5741,7 @@ void OnMessage(proto::ClientPointer const& m, Inbound const& in) {
 }
 
 void OnMessage(proto::ScreenRequest const& m, Inbound const& in) {
-    if (!g.host) return;
+    if (!HostRole()) return;
     Peer* const from = PeerOf(in.peer);
     if (!from) return counters::Add("screens host: a request from no admitted player's connection");
     int const before = std::exchange(g.answering, from->slot);
@@ -7077,12 +5752,12 @@ void OnMessage(proto::ScreenRequest const& m, Inbound const& in) {
 }
 
 void OnMessage(proto::ScreenAnswer const& m, Inbound const&) {
-    if (!g.host && !partyselect::OnAnswer(m) && !galaxy::OnAnswer(m)) screens::OnAnswer(m);
+    if (!HostRole() && !partyselect::OnAnswer(m) && !galaxy::OnAnswer(m)) screens::OnAnswer(m);
 }
 
 void OnMessage(proto::MenuSound const& m, Inbound const& in) {
     menusound::OnPartner(m);
-    if (Peer* const from = g.host ? PeerOf(in.peer) : nullptr; from && WorldLive()) SendRelay(m, *from);
+    if (Peer* const from = HostRole() ? PeerOf(in.peer) : nullptr; from && WorldLive()) SendRelay(m, *from);
 }
 
 template <class M>
@@ -7097,7 +5772,7 @@ bool SenderOwnsKey(M const& m, Inbound const& in, Peer** sender, char const* wha
 }
 template <class M>
 void OnCastEdge(M const& m, Inbound const& in) {
-    if (g.host) {
+    if (HostRole()) {
         Peer* sender = nullptr;
         if (!SenderOwnsKey(m, in, &sender, "cast edge")) {
             if constexpr (std::is_same_v<M, proto::CastStart>)
@@ -7115,12 +5790,12 @@ void OnMessage(proto::CastEnd const& m, Inbound const& in) { OnCastEdge(m, in); 
 void OnMessage(proto::ProjectileEnd const& m, Inbound const& in) { OnCastEdge(m, in); }
 void OnMessage(proto::CastHit const& m, Inbound const& in) {
     Peer* sender = nullptr;
-    if (!g.host || !SenderOwnsKey(m, in, &sender, "cast hit")) return counters::Add("casts host: a partner's cast hit not ours to take");
+    if (!HostRole() || !SenderOwnsKey(m, in, &sender, "cast hit")) return counters::Add("casts host: a partner's cast hit not ours to take");
     casts::OnPartnerEdge(m);
 }
 template <class M>
 void OnGrenadeEdge(M const& m, Inbound const& in) {
-    if (g.host) {
+    if (HostRole()) {
         Peer* sender = nullptr;
         if (!SenderOwnsKey(m, in, &sender, "grenade edge")) return counters::Add("grenades host: a partner's grenade edge not ours to take");
         return grenades::OnPartnerEdge(m);
@@ -7134,7 +5809,7 @@ void OnMessage(proto::GrenadeStick const& m, Inbound const& in) { OnGrenadeEdge(
 void OnMessage(proto::GrenadeExplode const& m, Inbound const& in) { OnGrenadeEdge(m, in); }
 void OnMessage(proto::GrenadeEnd const& m, Inbound const& in) { OnGrenadeEdge(m, in); }
 void OnMessage(proto::GrenadeAnswer const& m, Inbound const&) {
-    if (!g.host) grenades::OnAnswer(m);
+    if (!HostRole()) grenades::OnAnswer(m);
 }
 void OnMessage(proto::CastImpact const& m, Inbound const& in) {
     ClientStamped(m, in);
@@ -7145,11 +5820,11 @@ void OnMessage(proto::StatusPut const& m, Inbound const& in) {
 
 template <class M>
 void RelayHack(M const& m, Inbound const& in) {
-    if (Peer* const from = g.host ? PeerOf(in.peer) : nullptr; from && WorldLive()) SendRelay(m, *from);
+    if (Peer* const from = HostRole() ? PeerOf(in.peer) : nullptr; from && WorldLive()) SendRelay(m, *from);
 }
 void OnMessage(proto::HackOpen const& m, Inbound const& in) {
     proto::HackOpen stamped = m;
-    if (g.host) stamped.slot = static_cast<uint8_t>(From(in).slot);
+    if (HostRole()) stamped.slot = static_cast<uint8_t>(From(in).slot);
     RelayHack(stamped, in);
     hackwatch::OnMessage(stamped);
 }
@@ -7177,13 +5852,13 @@ void OnMessage(proto::HackHover const& m, Inbound const& in) {
 template <class M>
 bool ForOurCar(M const& m, char const* dropped) {
     APlayerController* pc = LocalPlayerController();
-    if (InVehicle(pc) && m.car && (g.host ? HostIdOf(pc->Pawn) : ClientActorId(pc->Pawn)) == m.car) return true;
+    if (InVehicle(pc) && m.car && (HostRole() ? HostIdOf(pc->Pawn) : ClientActorId(pc->Pawn)) == m.car) return true;
     counters::Add(dropped);
     return false;
 }
 template <class M>
 bool RelayCar(M const& m, Inbound const& in, int seat) {
-    if (!g.host) return true;
+    if (!HostRole()) return true;
     Peer* const from = PeerOf(in.peer);
     if (!from || from->slot != seat) return counters::Add("net host: a car message from a player not in its seat dropped"), false;
     if (WorldLive()) SendRelay(m, *from);
@@ -7209,27 +5884,27 @@ void OnMessage(proto::ShotAims const& m, Inbound const& in) {
     }
 }
 void OnMessage(proto::PhysicsFlight const& m, Inbound const& in) {
-    if (!g.host) physobj::OnFlight(m, in.world & proto::kWorldGeneration);
+    if (!HostRole()) physobj::OnFlight(m, in.world & proto::kWorldGeneration);
 }
 void OnMessage(proto::PhysicsRest const& m, Inbound const& in) {
-    if (!g.host) physobj::OnRest(m, in.world & proto::kWorldGeneration);
+    if (!HostRole()) physobj::OnRest(m, in.world & proto::kWorldGeneration);
 }
 void OnMessage(proto::AiOutputs const& m, Inbound const&) {
-    if (!g.host) aicosmetics::OnHost(m);
+    if (!HostRole()) aicosmetics::OnHost(m);
 }
 void OnMessage(proto::CarUse const& m, Inbound const& in) {
-    if (g.host && in.peer == From(in).conn) mako::OnPartnerUse(m, From(in).slot);
+    if (HostRole() && in.peer == From(in).who().conn) mako::OnPartnerUse(m, From(in).slot);
 }
 void OnMessage(proto::CarUseAnswer const& m, Inbound const&) {
-    if (!g.host) mako::OnUseAnswer(m);
+    if (!HostRole()) mako::OnUseAnswer(m);
 }
 
 void OnMessage(proto::Agree const& m, Inbound const& in) {
-    if (g.host && in.peer == From(in).conn) agree::OnPartner(m, PlayerWorldTag(From(in).slot, in.world), static_cast<uint8_t>(From(in).slot));
+    if (HostRole() && in.peer == From(in).who().conn) agree::OnPartner(m, PlayerWorldTag(From(in).slot, in.world), static_cast<uint8_t>(From(in).slot));
 }
 
 void OnMessage(proto::AgreeState const& m, Inbound const&) {
-    if (!g.host) agree::OnHost(m);
+    if (!HostRole()) agree::OnHost(m);
 }
 
 void OnMessage(proto::PlotState const& m, Inbound const& in) {
@@ -7274,7 +5949,7 @@ bool EquipWaits(proto::EquipEvents const& m, bool driven, uint8_t world, uint32_
 }
 
 void OnMessage(proto::EquipEvents const& m, Inbound const&) {
-    if (g.host) return;
+    if (HostRole()) return;
     if (!Other().load.settled) return counters::Add("net join: the host's equipment events before our sync point dropped");
     uint8_t world = 0;
     uint32_t pass = 0;
@@ -7289,7 +5964,7 @@ void OnMessage(proto::EquipEvents const& m, Inbound const&) {
 }
 
 void OnMessage(proto::EquipAsk const& m, Inbound const& in) {
-    if (!g.host || !DrivenBy(From(in), in.peer)) return counters::Add("net host: a partner's equipment events ask not ours to take");
+    if (!HostRole() || !DrivenBy(From(in), in.peer)) return counters::Add("net host: a partner's equipment events ask not ours to take");
     HostOnEquipAsk(From(in), m);
 }
 
@@ -7327,7 +6002,7 @@ bool ClientNoOmniGelBox(uint8_t type) {
 }
 
 void OnMessage(proto::UseOutcome const& m, Inbound const&) {
-    if (g.host) return;
+    if (HostRole()) return;
     using K = proto::UseOutcomeKind;
     Log("net join: use %u: the host's outcome: kind %u, omni-gel spent %d, experience %d", m.interaction, static_cast<unsigned>(m.kind), m.omniGel, m.xp);
     if (m.kind != K::NoOmniGel) return;
@@ -7361,12 +6036,12 @@ void OnMessage(proto::MenuTalents const& m, Inbound const&) {
 }
 
 void OnMessage(proto::MenuPointer const& m, Inbound const&) {
-    if (g.host) return;
+    if (HostRole()) return;
     mirror::OnOtherMenuPointer(m);
 }
 
 void OnMessage(proto::MenuPartnerInput const& m, Inbound const& in) {
-    if (!g.host) return;
+    if (!HostRole()) return;
     Peer& from = From(in);
     if (mirror::OnPartnerMenuInput(from.slot, m)) {
         proto::MenuPointer p;
@@ -7376,13 +6051,7 @@ void OnMessage(proto::MenuPartnerInput const& m, Inbound const& in) {
 }
 
 void OnMessage(proto::SaveFile const& m, Inbound const&) {
-    if (g.copiesIn.next < m.orderedBefore) {
-        counters::Add("net join: the host's save ahead of its channel 1, held");
-        Log("net join: resync %u: the host's save came ahead of its channel 1 (%u of the %u packets sent before it here): held until they're in",
-            m.sequence, g.copiesIn.next, m.orderedBefore);
-        g.join.saveAhead = m;
-        return;
-    }
+    if (host_saves::Hold(m)) return counters::Add("net join: the host's save ahead of its channel 1, held");
     ClientOnSaveFile(m);
 }
 
@@ -7439,7 +6108,7 @@ void OnMessage(proto::GameOptions const& m, Inbound const& in) {
 }
 
 void OnMessage(proto::HostOptions const& m, Inbound const&) {
-    if (g.host || !g.clientWelcomed) return;
+    if (HostRole() || !g.clientWelcomed) return;
     std::vector<proto::GameOption> changed;
     if (!ClientSetHostOptions(m.options, &changed))
         return Log("net join: WARNING the host's gameplay options at once: our profile isn't known; ours stay");
@@ -7457,117 +6126,11 @@ void OnMessage(proto::ControlOffer const& m, Inbound const& in) {
     ClientStamped(m, in);
 }
 
-void OnMessage(proto::Copies const& m, Inbound const&) {
-    CopiesIn& c = g.copiesIn;
-    ++c.received;
-    for (proto::CopiedPacket const& p : m.packets) {
-        if (p.number < c.next || c.ahead.count(p.number)) {
-            ++c.stale;
-            continue;
-        }
-        if (c.ahead.size() < 1024) c.ahead.emplace(p.number, p.packet);
-    }
-}
+void OnMessage(proto::Copies const& m, Inbound const&) { copies::Take(m); }
 
 void OnMessage(proto::Pass const& m, Inbound const& in) {
     rec::Received(m, in.packet);
-    lockstep::Received(m, g_eventAtMs);
-}
-
-void OnMessage(proto::Event const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Event>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::Plot const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Plot>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::Levels const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Levels>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::Trigger const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Trigger>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::Nested const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Nested>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::Clock const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Clock>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::SubPass const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::SubPass>(), m.gap, m.kismetWorld, in.packet, static_cast<unsigned>(m.item.inputs.size() + m.item.trace.size()));
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::Transition const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Transition>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::Preload const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Preload>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::Matinee const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Matinee>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::Draw const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Draw>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::Squad const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Squad>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::Collision const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Collision>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::Skip const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Skip>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::UiClose const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::UiClose>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::ScreenCommand const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::ScreenCommand>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::UnitRuns const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::UnitRuns>(), m.gap, m.kismetWorld, in.packet, 0);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::Collect const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Collect>(), m.gap, m.kismetWorld, in.packet, 0);
-    collect::HostCollected();
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
-}
-
-void OnMessage(proto::Expect const& m, Inbound const& in) {
-    rec::ReceivedGap(proto::RowOf<proto::Expect>(), m.gap, m.kismetWorld, in.packet, 1);
-    lockstep::ReceivedGap(m.kismetWorld, m.gap, m.item);
+    lockstep::Received(m, inbox::Handling().atMs);
 }
 
 void OnMessage(proto::WorldBegin const& m, Inbound const&) {
@@ -7595,8 +6158,7 @@ void OnMessage(proto::Snapshot const& h, Inbound const& in) {
     Snapshot s;
     s.sequence = h.sequence;
     s.hostTimeMs = h.hostTimeMs;
-    g.join.world.hostGameTime = h.gameTime;
-    g.join.world.hostKismetWorld = h.kismetWorld, g.join.world.hostPass = h.pass;
+    brake::SetHost({h.gameTime, static_cast<uint8_t>(h.kismetWorld), h.pass});
     s.kismetWorld = static_cast<uint8_t>(h.kismetWorld), s.pass = h.pass;
     s.healRemaining = h.healRemaining, s.healTotal = h.healTotal;
     s.actors.assign(h.actors.begin(), h.actors.end());
@@ -7628,10 +6190,10 @@ void ClientReleaseDelayed(double now) {
 }
 
 bool PlaceAsOtherHasIt(AActor* actor, FVector const& loc) {
-    return GWorld && *GWorld && FarMoveActorTarget()(*GWorld, actor, &loc, 0, 1, 0) != 0;
+    return riders::FarMove(actor, loc, false);
 }
 
-enum class Drove { Moved, Failed, NotHere };
+using Drove = riders::Put;
 
 unsigned g_desiredSpeedLines = 0;
 void ApplyDesiredSpeed(APawn* pawn, float desiredSpeed) {
@@ -7647,24 +6209,8 @@ void ApplyDesiredSpeed(APawn* pawn, float desiredSpeed) {
 }
 
 Drove DrivePawn(APawn* pawn, Placement const& at, FRotator const& rot, FVector const& vel, float desiredSpeed, bool sprint) {
-    bool moved = false;
-    if (!at.baseKey) {
-        moved = PlaceAsOtherHasIt(pawn, at.place);
-    } else {
-        AActor* const mover = MoverHere(at.baseKey);
-        if (!mover) return Drove::NotHere;
-        if (pawn->Base != mover) {
-            AActor_execSetBase_Parms parms;
-            parms.NewBase = mover;
-            parms.NewFloor = {0, 0, 1};
-            CallFunction(pawn, L"SetBase", &parms, true);
-        }
-        FVector world;
-        WorldOf(at, &world);
-        moved = GWorld && *GWorld && FarMoveActorTarget()(*GWorld, pawn, &world, 0, 1, 1) != 0;
-        if (moved && !pawn->bHardAttach && pawn->Physics != proto::kPhysicsInterpolating)
-            pawn->RelativeLocation = {pawn->Location.X - mover->Location.X, pawn->Location.Y - mover->Location.Y, pawn->Location.Z - mover->Location.Z};
-    }
+    Drove const drove = riders::Stand(pawn, at);
+    if (drove == Drove::NotHere) return drove;
     alignas(16) unsigned char parms[32] = {};
     reinterpret_cast<AActor_execSetRotation_Parms*>(parms)->NewRotation = rot;
     CallSimple(pawn, L"SetRotation", parms);
@@ -7678,7 +6224,7 @@ Drove DrivePawn(APawn* pawn, Placement const& at, FRotator const& rot, FVector c
     }
     ApplyDesiredSpeed(pawn, desiredSpeed);
     animbranch::DrivenSprint(pawn, sprint);
-    return moved ? Drove::Moved : Drove::Failed;
+    return drove;
 }
 
 bool InLoadingMovie(ABioPlayerController* pc) {
@@ -7693,7 +6239,7 @@ uint8_t StoryModeCode() {
     uint8_t code = InVehicle(pc) ? proto::kStoryModeVehicle : 0;
     if (!pc || !pc->GameModeManager) return code;
     auto& modes = pc->GameModeManager->GameModes;
-    auto active = [&](int mode) {
+    auto active = [&](unsigned mode) {
         USFXGameModeBase* m = modes.Count() > mode ? modes.GetData()[mode] : nullptr;
         return m && m->bIsActive;
     };
@@ -7739,12 +6285,12 @@ bool LocalConversation() {
 
 void HostSendPointing() {
     proto::Pointing m;
-    if (pointing::HostDue(g.convRun, g.host && g.host->connectedPeers > 0, &m)) SendAll(m);
+    if (pointing::HostDue(g.convRun, HostRole() && link::ConnectedCount(link::Listening()) > 0, &m)) SendAll(m);
 }
 
 void ClientSendPointer(bool partner) {
     proto::ClientPointer m;
-    if (pointing::ClientDue(partner, &m)) Send(g.clientToHost, m);
+    if (pointing::ClientDue(partner, &m)) SendMsg(link::ToHost(), m);
 }
 
 UBioGlobalVariableTable* PlotTable() {
@@ -7799,7 +6345,7 @@ std::string PlotName(int kind, int index) {
 wrap::Wrapped g_restoreProfile{L"Function SFXGame.BioGamerProfile.RestoreGamerProfilePlotManagerVariables"};
 bool g_clearRestore = false;
 void RestoreProfileWrapper(UObject* self, FFrame* stack, void* result) {
-    bool block = !g.host && g.join.active && g.clientWelcomed && g_clearCurrentGame && stack && stack->Node == g_clearCurrentGame;
+    bool block = !HostRole() && g.join.active && g.clientWelcomed && g_clearCurrentGame && stack && stack->Node == g_clearCurrentGame;
     g_clearRestore = block;
     g_restoreProfile.original(self, stack, result);
     g_clearRestore = false;
@@ -7844,13 +6390,12 @@ bool ClientOwnPlotWrite(int kind, int index, uint32_t raw) {
 }
 
 bool OnPlotWrite(int kind, int index, uint32_t raw, unsigned long) {
-    return g.host ? true : ClientOwnPlotWrite(kind, index, raw);
+    return HostRole() ? true : ClientOwnPlotWrite(kind, index, raw);
 }
 
 void ClientOnPlotState(proto::PlotState const& m) {
     UBioGlobalVariableTable* t = PlotTable();
     if (!t) return Log("net join: no plot table to compare the host's with");
-    g.sync.plotAsked = false;
     unsigned differ = 0, shown = 0;
     auto diff = [&](auto& array, std::vector<uint32_t> const& words, char kind) {
         unsigned n = std::min<unsigned>(static_cast<unsigned>(words.size()), array.Count());
@@ -7908,7 +6453,7 @@ std::string CurrentTriggerKey() {
 }
 
 bool ClientMirrorsTrigger() {
-    return g_currentTrigger && !g.host && g.join.active && g.clientWelcomed && lockstep::Driven();
+    return g_currentTrigger && !HostRole() && g.join.active && g.clientWelcomed && lockstep::Driven();
 }
 
 void AreasEnsure() {
@@ -8026,12 +6571,12 @@ void ClientWallTick() {
     AreasEnsure();
     FVector now = p->Location;
     if (!g.wall.have || g.wall.epoch != g.join.epoch) {
-        g.wall.have = true, g.wall.epoch = g.join.epoch, g.wall.last = PlaceNow(p), g.wall.lastHidden = false, g.wall.blocking = false;
+        g.wall.have = true, g.wall.epoch = g.join.epoch, g.wall.last = riders::Now(p), g.wall.lastHidden = false, g.wall.blocking = false;
         return;
     }
     FVector rel{}, last{};
-    if (!PlaceIn(p, g.wall.last.baseKey, &rel) || !WorldOf(g.wall.last, &last)) {
-        g.wall.last = PlaceNow(p), g.wall.lastHidden = false, g.wall.blocking = false;
+    if (!riders::In(p, g.wall.last.baseKey, &rel) || !WorldOf(g.wall.last, &last)) {
+        g.wall.last = riders::Now(p), g.wall.lastHidden = false, g.wall.blocking = false;
         return;
     }
     float const rx = rel.X - g.wall.last.place.X, ry = rel.Y - g.wall.last.place.Y, rz = rel.Z - g.wall.last.place.Z;
@@ -8045,7 +6590,7 @@ void ClientWallTick() {
     std::vector<std::string> shown = ShownAreas(current);
     AreaHit at = AreaAt(now, shown, true);
     if (at.verdict != AreaVerdict::Hidden || AreaAt(last, shown, true).verdict == AreaVerdict::Hidden) {
-        g.wall.last = PlaceNow(p), g.wall.lastHidden = at.verdict == AreaVerdict::Hidden, g.wall.blocking = false;
+        g.wall.last = riders::Now(p), g.wall.lastHidden = at.verdict == AreaVerdict::Hidden, g.wall.blocking = false;
         return;
     }
     FVector to = last, vel = p->Velocity;
@@ -8057,14 +6602,14 @@ void ClientWallTick() {
     reinterpret_cast<AActor_execSetLocation_Parms*>(parms)->NewLocation = to;
     CallSimple(p, L"SetLocation", parms);
     p->Velocity = vel;
-    g.wall.last = PlaceNow(p);
+    g.wall.last = riders::Now(p);
     ++g.wall.frames;
     if (!g.wall.blocking && g.wall.stops++ < 50)
         Log("net join: wall: area %s isn't shown (the host's trigger %s shows %s); our companion stays at (%.0f, %.0f, %.0f), %.0f units from Shepard",
             at.area.c_str(), PathOf(current).c_str(), JoinAreas(shown).c_str(), p->Location.X, p->Location.Y, p->Location.Z,
             DistanceToShepard(p));
     g.wall.blocking = true;
-    notice::Answer(text::W(text::Id::AreaNotLoaded), text::W(text::Id::AreaNotLoadedLine), notice::kShortMs, {}, "info");
+    notice::Answer(text::W(text::GameId::AreaNotLoaded), text::W(text::GameId::AreaNotLoadedLine), notice::kShortMs, {}, "info");
 }
 
 bool SetLocationTested(APawn* pawn, FVector const& at) {
@@ -8081,7 +6626,7 @@ bool PlaceNextToShepard(APawn* pawn, APawn* shepard) {
     for (float d : kDegrees) {
         float r = yaw + d * (3.14159265f / 180.0f);
         if (SetLocationTested(pawn, {shepard->Location.X + 100 * std::cos(r), shepard->Location.Y + 100 * std::sin(r), shepard->Location.Z})) {
-            if (NamedKeyOf(shepard->Base)) {
+            if (movers::KeyOf(shepard->Base)) {
                 AActor_execSetBase_Parms parms;
                 parms.NewBase = shepard->Base;
                 parms.NewFloor = {0, 0, 1};
@@ -8255,7 +6800,7 @@ void ReferencersLines(UObject* target, char const* what) {
 
 void LevelStateLines(ULevelStreaming* l, char const* why, bool scan = false) {
     levelstate::Line(l, why);
-    if (g.host) return;
+    if (HostRole()) return;
     char const* package = l->PackageName.GetName();
     size_t const length = package ? strlen(package) : 0;
     for (auto& [id, a] : g.clientActors) {
@@ -8301,16 +6846,15 @@ void LevelStateTick(double now) {
             LevelStateLines(l, "the world's control: a load in flight");
         }
         bool const notIn = ((level.bits & 3) && !(level.bits & 4)) || ((level.bits & 2) && !(level.bits & 8));
-        level.nothingBrings = notIn && collect::Calls() != level.collectCallsAtAsk && !lockstep::HostCollectionAhead(l->PackageName.GetName() ? l->PackageName.GetName() : "") &&
-                             levelstate::NothingBrings(l);
+        level.nothingBrings = notIn && levelstate::NeverComes(l, level.collectCallsAtAsk);
         if (!level.nothingBrings) continue;
         char const* name = l->PackageName.GetName() ? l->PackageName.GetName() : "?";
         if (!level.nothingLogged) {
             level.nothingLogged = true;
             LevelStateLines(l, live ? "nothing brings it" : "nothing brings it, before our start point");
-            if (g.host && live) Log("net levels: WARNING level %s: nothing here brings it, and the host has no ladder", name);
+            if (HostRole() && live) Log("net levels: WARNING level %s: nothing here brings it, and the host has no ladder", name);
         }
-        if (!g.host) ClientDiverged(("level " + std::string(name) + ": nothing here brings it").c_str());
+        if (!HostRole()) ladder::Diverged(("level " + std::string(name) + ": nothing here brings it").c_str());
         else if (!live) HostLoadFailed("a level of our new world that nothing here brings");
     }
 }
@@ -8321,54 +6865,20 @@ bool LevelNothingBringsHere() {
     return false;
 }
 
-struct MoverIndex {
-    struct Entry {
-        ObjRef<AActor> actor;
-        ObjRef<ULevelStreaming> level;
-    };
-    std::unordered_map<uint32_t, Entry> byKey;
-    std::unordered_map<AActor*, uint32_t> keyOf;
-    std::unordered_set<uint32_t> collided;
+struct MoverNotes {
     std::unordered_map<uint32_t, AActor*> lastBase;
-    std::unordered_map<uint32_t, SampleOf> departed;
-    std::unordered_map<uint32_t, uint32_t> aheadFixed;
+    riderrule::Absences absences;
     std::unordered_set<uint32_t> heldLogged, loudLogged;
     unsigned loudLines = 0;
-    unsigned levels = 0, lines = 0;
-    double longestMs = 0;
+    unsigned lines = 0;
 } g_movers;
 
-void MoversAddLevel(UObject* levelObject, ULevelStreaming* streaming) {
-    if (!levelObject || !levelObject->IsA(ULevel::StaticClass())) return;
-    double const start = NowMs();
-    auto const& actors = static_cast<ULevel*>(levelObject)->Actors;
-    unsigned named = 0;
-    for (unsigned i = 0; i < actors.Count(); ++i) {
-        AActor* const a = actors.GetData()[i];
-        if (!a || !a->IsA(AInterpActor::StaticClass()) || a->bStatic || a->bDeleteMe || !kismet::IsLoadedActor(a) || !static_cast<AInterpActor*>(a)->bPawnCanBaseOn) continue;
-        uint32_t const key = ActorKeyHash(proto::ActorKind::LevelActor, PathOf(a));
-        if (g_movers.collided.count(key)) continue;
-        auto const [it, added] = g_movers.byKey.try_emplace(key);
-        if (key == 0 || (!added && !it->second.actor.Is(a))) {
-            Log("net movers: WARNING the name %08x of %s is taken or empty: no mover by it is named", key, PathOf(a).c_str());
-            g_movers.collided.insert(key);
-            if (!added) g_movers.keyOf.erase(it->second.actor.Raw());
-            g_movers.byKey.erase(it);
-            continue;
-        }
-        it->second.actor = a, it->second.level = streaming;
-        g_movers.keyOf[a] = key;
-        g_movers.aheadFixed.erase(key);
-        ++named;
-    }
-    double const ms = NowMs() - start;
-    g_movers.longestMs = std::max(g_movers.longestMs, ms);
-    ++g_movers.levels;
-    if (named) Log("net movers: %s: %u of %u actors named in %.2f ms (%zu in all)", PathOf(levelObject).c_str(), named, actors.Count(), ms, g_movers.byKey.size());
+void MoversAddLevel(UObject* level, ULevelStreaming* streaming) {
+    movers::AddLevel(level, streaming, [](uint32_t key) { g_movers.absences.Came(key); });
 }
 
 bool OurKismetPosition(SampleOf* at) {
-    if (g.host) {
+    if (HostRole()) {
         uint32_t world = 0;
         bool inPass = false;
         if (!rec::Position(&world, &at->pass, &inPass)) return false;
@@ -8379,20 +6889,11 @@ bool OurKismetPosition(SampleOf* at) {
 }
 
 void MoversRemoveLevel(void const* streaming) {
-    unsigned gone = 0;
     SampleOf now;
     bool const known = OurKismetPosition(&now);
-    for (auto it = g_movers.byKey.begin(); it != g_movers.byKey.end();) {
-        if (it->second.level.Raw() != streaming) {
-            ++it;
-            continue;
-        }
-        if (known) g_movers.departed[it->first] = now;
-        g_movers.keyOf.erase(it->second.actor.Raw());
-        it = g_movers.byKey.erase(it);
-        ++gone;
-    }
-    if (gone) Log("net movers: %u named no more, a level hidden or gone (%zu in all)", gone, g_movers.byKey.size());
+    movers::RemoveLevel(streaming, [&](uint32_t key) {
+        if (known) g_movers.absences.Left(key, {now.kismetWorld, now.pass});
+    });
 }
 
 void MoverNameLine(uint32_t id, APawn* pawn) {
@@ -8402,72 +6903,17 @@ void MoverNameLine(uint32_t id, APawn* pawn) {
     last = base;
     if (!base || base->bStatic || g_movers.lines >= 200) return;
     ++g_movers.lines;
-    auto const known = g_movers.keyOf.find(base);
-    auto const entry = known != g_movers.keyOf.end() ? g_movers.byKey.find(known->second) : g_movers.byKey.end();
-    if (entry != g_movers.byKey.end() && entry->second.actor.Is(base)) Log("net movers: id %u stands on %s: named %08x", id, PathOf(base).c_str(), known->second);
+    movers::Index const& index = movers::All();
+    auto const known = index.keyOf.find(base);
+    auto const entry = known != index.keyOf.end() ? index.byKey.find(known->second) : index.byKey.end();
+    if (entry != index.byKey.end() && entry->second.actor.Is(base)) Log("net movers: id %u stands on %s: named %08x", id, PathOf(base).c_str(), known->second);
     else Log("net movers: id %u stands on %s, a movable base not named: it would go as a world place", id, FullName(base).c_str());
 }
 
-AActor* MoverHere(uint32_t key) {
-    auto it = key ? g_movers.byKey.find(key) : g_movers.byKey.end();
-    if (it == g_movers.byKey.end()) return nullptr;
-    AActor* const mover = it->second.actor.Get();
-    if (!mover || IsPendingKill(mover)) return nullptr;
-    if (it->second.level.Raw()) {
-        ULevelStreaming* const level = it->second.level.Get();
-        if (!level || !level->bIsVisible) return nullptr;
-    }
-    return mover;
-}
-
-bool WorldOf(Placement const& at, FVector* world) {
-    if (!at.baseKey) return *world = at.place, true;
-    AActor* const mover = MoverHere(at.baseKey);
-    if (!mover) return false;
-    placement::Axes const axes = placement::AxesOf(mover->Rotation.Pitch, mover->Rotation.Yaw, mover->Rotation.Roll);
-    float const rel[3] = {at.place.X, at.place.Y, at.place.Z};
-    float offset[3];
-    placement::FromFrame(axes, rel, offset);
-    *world = {mover->Location.X + offset[0], mover->Location.Y + offset[1], mover->Location.Z + offset[2]};
-    return true;
-}
-
-uint32_t NamedKeyOf(AActor* base) {
-    auto const known = base ? g_movers.keyOf.find(base) : g_movers.keyOf.end();
-    return known != g_movers.keyOf.end() && MoverHere(known->second) == base ? known->second : 0;
-}
-
 void FillPlace(APawn* pawn, float place[3], uint32_t* baseKey) {
-    AActor* const base = pawn->Base;
-    if (uint32_t const key = NamedKeyOf(base)) {
-        placement::Axes const axes = placement::AxesOf(base->Rotation.Pitch, base->Rotation.Yaw, base->Rotation.Roll);
-        float const offset[3] = {pawn->Location.X - base->Location.X, pawn->Location.Y - base->Location.Y, pawn->Location.Z - base->Location.Z};
-        placement::ToFrame(axes, offset, place);
-        *baseKey = key;
-        return;
-    }
-    place[0] = pawn->Location.X, place[1] = pawn->Location.Y, place[2] = pawn->Location.Z;
-    *baseKey = 0;
-}
-
-Placement PlaceNow(APawn* pawn) {
-    Placement at;
-    float place[3];
-    FillPlace(pawn, place, &at.baseKey);
-    at.place = {place[0], place[1], place[2]};
-    return at;
-}
-
-bool PlaceIn(APawn* pawn, uint32_t key, FVector* place) {
-    if (!key) return *place = pawn->Location, true;
-    AActor* const mover = MoverHere(key);
-    if (!mover) return false;
-    placement::Axes const axes = placement::AxesOf(mover->Rotation.Pitch, mover->Rotation.Yaw, mover->Rotation.Roll);
-    float const offset[3] = {pawn->Location.X - mover->Location.X, pawn->Location.Y - mover->Location.Y, pawn->Location.Z - mover->Location.Z};
-    float rel[3];
-    placement::ToFrame(axes, offset, rel);
-    *place = {rel[0], rel[1], rel[2]};
-    return true;
+    Placement const at = riders::Now(pawn);
+    place[0] = at.place.X, place[1] = at.place.Y, place[2] = at.place.Z;
+    *baseKey = at.baseKey;
 }
 
 bool LevelInFlightHere() {
@@ -8477,81 +6923,21 @@ bool LevelInFlightHere() {
 }
 
 void MoverAbsent(APawn* pawn, uint32_t key, SampleOf const& of, uint32_t id, char const* who) {
-    auto const entry = g_movers.byKey.find(key);
-    AActor* const named = entry != g_movers.byKey.end() ? entry->second.actor.Raw() : nullptr;
-    if (pawn->Base && pawn->Base != named) {
-        AActor_execSetBase_Parms parms;
-        parms.NewFloor = {0, 0, 1};
-        CallFunction(pawn, L"SetBase", &parms, true);
-    }
+    riders::StepOff(pawn, key);
     SampleOf our;
-    char const* hold = nullptr;
-    if (!OurKismetPosition(&our) || of.kismetWorld != our.kismetWorld) {
-        hold = "its sample is of another Kismet world, or ours isn't known";
-    } else if (!g.host && (of.pass > our.pass || g_movers.aheadFixed.count(key))) {
-        auto const [it, first] = g_movers.aheadFixed.try_emplace(key, of.pass);
-        if (our.pass < it->second) hold = "its sample is ahead of our replay";
-        else g_movers.aheadFixed.erase(it);
-        (void)first;
-    }
-    if (!hold && LevelInFlightHere()) hold = "a level is in flight here";
-    if (!hold) {
-        auto const gone = g_movers.departed.find(key);
-        if (gone != g_movers.departed.end() && gone->second.kismetWorld == of.kismetWorld && of.pass < gone->second.pass)
-            hold = "its sample is from before that mover left here";
-    }
+    bool const known = OurKismetPosition(&our);
+    char const* const hold = g_movers.absences.Awaited(key, {of.kismetWorld, of.pass}, {known, {our.kismetWorld, our.pass}, !HostRole(), LevelInFlightHere()});
     if (hold) {
         if (g_movers.heldLogged.insert(key).second)
             Log("net movers: %s id %u: its sample names mover %08x, not here: held (%s)", who, id, key, hold);
         return;
     }
-    if (g.host) {
+    if (HostRole()) {
         if (g_movers.loudLogged.insert(key).second && g_movers.loudLines++ < 20)
             Log("net movers: WARNING %s id %u: its sample names mover %08x, which isn't here and nothing brings: it stands where it is", who, id, key);
         return;
     }
-    ClientDiverged("the host's sample names a mover that isn't here, and nothing brings it");
-}
-
-std::unordered_set<AActor*> MatineeMoved() {
-    std::unordered_set<AActor*> moved;
-    kismet::ForEachLoadedOp([&](USequenceOp* op) {
-        if (!op->IsA(USeqAct_Interp::StaticClass())) return true;
-        auto* m = static_cast<USeqAct_Interp*>(op);
-        if (!m->bIsPlaying || m->bPaused) return true;
-        for (unsigned i = 0; i < m->GroupInst.Count(); ++i)
-            if (UInterpGroupInst* inst = m->GroupInst.GetData()[i]; inst && inst->GroupActor) moved.insert(inst->GroupActor);
-        return true;
-    });
-    return moved;
-}
-
-bool PlacementCompared(AActor* mover, AActor* crosshair) {
-    if (mover == crosshair) return false;
-    AActor* const base = mover->Base;
-    return !base || base->bStatic || base->bWorldGeometry;
-}
-
-void FillMoverPlaces(std::vector<proto::MoverPlace>* out) {
-    double const start = NowMs();
-    std::unordered_set<AActor*> const moved = MatineeMoved();
-    AActor* const crosshair = galaxy::Crosshair();
-    size_t atRest = 0;
-    for (auto const& [key, entry] : g_movers.byKey) {
-        AActor* const a = MoverHere(key);
-        if (!a || !PlacementCompared(a, crosshair)) continue;
-        proto::MoverPlace& m = out->emplace_back();
-        m.key = key;
-        m.place[0] = a->Location.X, m.place[1] = a->Location.Y, m.place[2] = a->Location.Z;
-        m.rotation[0] = a->Rotation.Pitch, m.rotation[1] = a->Rotation.Yaw, m.rotation[2] = a->Rotation.Roll;
-        m.atRest = moved.count(a) ? 0 : 1;
-        atRest += m.atRest;
-        if (out->size() >= proto::kMaxList) break;
-    }
-    static size_t s_movers = ~size_t{0};
-    if (out->size() != s_movers)
-        s_movers = out->size(), Log("net: the placement's movers: %zu named here and compared, %zu at rest, %.0f us", out->size(), atRest,
-                                    (NowMs() - start) * 1000);
+    ladder::Diverged("the host's sample names a mover that isn't here, and nothing brings it");
 }
 
 void RecordDrivenBase(uint32_t id, APawn* pawn, uint32_t sampledKey) {
@@ -8561,39 +6947,18 @@ void RecordDrivenBase(uint32_t id, APawn* pawn, uint32_t sampledKey) {
         parms.NewFloor = {0, 0, 1};
         CallFunction(pawn, L"SetBase", &parms, true);
     }
-    g.join.world.driveBases[id] = {sampledKey, NamedKeyOf(pawn->Base)};
+    g.join.world.driveBases[id] = {sampledKey, movers::KeyOf(pawn->Base)};
 }
 void DropDrivenBase(uint32_t id) { g.join.world.driveBases.erase(id); }
 
 uint16_t ClientPlacementDiffers(proto::StateCheck const& msg) {
     bool differ = false;
     unsigned& lines = g.join.world.placementLines;
-    std::unordered_set<AActor*> const moved = MatineeMoved();
-    AActor* const crosshair = galaxy::Crosshair();
-    for (proto::MoverPlace const& h : msg.movers) {
-        AActor* const a = MoverHere(h.key);
-        if (!a || !PlacementCompared(a, crosshair)) continue;
-        bool const atRest = !moved.count(a);
-        if (atRest != (h.atRest != 0)) {
-            differ = true;
-            if (lines++ < 20)
-                Log("net join:   placement: mover %08x (%s) %s here, %s on the host", h.key, PathOf(a).c_str(), atRest ? "at rest" : "moving",
-                    h.atRest ? "at rest" : "moving");
-            continue;
-        }
-        if (!atRest) continue;
-        float const dx = a->Location.X - h.place[0], dy = a->Location.Y - h.place[1], dz = a->Location.Z - h.place[2];
-        bool const placeDiffers = dx * dx + dy * dy + dz * dz > kRoundingUnits * kRoundingUnits;
-        bool const turnDiffers = a->Rotation.Pitch != h.rotation[0] || a->Rotation.Yaw != h.rotation[1] || a->Rotation.Roll != h.rotation[2];
-        if (placeDiffers || turnDiffers) {
-            differ = true;
-            if (lines++ < 20)
-                Log("net join:   placement: mover %08x (%s) at rest at (%.1f, %.1f, %.1f) rotation (%d, %d, %d) here, (%.1f, %.1f, %.1f) "
-                    "rotation (%d, %d, %d) on the host", h.key, PathOf(a).c_str(), a->Location.X, a->Location.Y, a->Location.Z,
-                    a->Rotation.Pitch, a->Rotation.Yaw, a->Rotation.Roll, h.place[0], h.place[1], h.place[2], h.rotation[0], h.rotation[1],
-                    h.rotation[2]);
-        }
-    }
+    movers::Compare(msg.movers, [&](movers::Difference const& d) {
+        if (d.what == movers::Difference::What::OnlyHosts || d.what == movers::Difference::What::OnlyHere) return;
+        differ = true;
+        if (lines++ < 20) Log("net join:   placement: %s", movers::Text(d).c_str());
+    });
     for (auto const& [id, bases] : g.join.world.driveBases)
         if (bases.first != bases.second) {
             differ = true;
@@ -8626,13 +6991,14 @@ void LevelWatchTick() {
         w.world = world, w.pcGeneration = g.load.pcGeneration;
         w.levels.clear(), w.order.clear();
         w.stateControlled = false, w.statesOwed = false;
-        g_movers.byKey.clear(), g_movers.keyOf.clear(), g_movers.collided.clear(), g_movers.lastBase.clear(), g_movers.departed.clear();
-        g_movers.aheadFixed.clear(), g_movers.heldLogged.clear(), g_movers.loudLogged.clear(), g_movers.loudLines = 0;
+        movers::NewWorld(), g_movers.lastBase.clear(), g_movers.absences.NewWorld();
+        g_movers.heldLogged.clear(), g_movers.loudLogged.clear(), g_movers.loudLines = 0;
         g_movers.lines = 0;
         MoversAddLevel(world->Outer, nullptr);
         physobj::NewWorld();
         physobj::AddLevel(world->Outer, nullptr);
         doorfollow::NewWorld();
+        ownsteps::NewWorld();
     }
     std::string asked, done;
     auto add = [](std::string& list, char const* what, char const* name, double sinceMs) {
@@ -8682,7 +7048,7 @@ void LevelWatchTick() {
         if (!(bits & 2) && (was & 2)) add(asked, "hide", name, -1);
         if (!(bits & 1) && (was & 1)) add(asked, "unload", name, -1);
         if ((bits & 4) && !(was & 4)) add(done, "loaded", name, level.askedLoadMs ? now - level.askedLoadMs : -1);
-        if ((bits & 8) && !(was & 8)) g_lastLevelShownMs = now, add(done, "shown", name, level.askedShowMs ? now - level.askedShowMs : -1), MoversAddLevel(l->LoadedLevel, l), physobj::AddLevel(l->LoadedLevel, l);
+        if ((bits & 8) && !(was & 8)) add(done, "shown", name, level.askedShowMs ? now - level.askedShowMs : -1), MoversAddLevel(l->LoadedLevel, l), physobj::AddLevel(l->LoadedLevel, l);
         if (!(bits & 8) && (was & 8)) add(done, "hidden", name, -1), MoversRemoveLevel(l), physobj::RemoveLevel(l);
         if (!(bits & 4) && (was & 4)) add(done, "unloaded", name, -1);
     }
@@ -8702,7 +7068,7 @@ void LevelWatchTick() {
     if (moved && !cameOrWent) Log("net levels: the list's order changed (%u of %u places), the same levels", moved, places);
     if (asked.empty() && done.empty()) return;
     char tail[128] = "";
-    if (g.host) {
+    if (HostRole()) {
         size_t at = 0;
         for (Peer const& p : g.peers)
             if (float const apart = DistanceToShepard(p.remote.pawn.Get()); apart >= 0 && at < sizeof tail)
@@ -8748,21 +7114,21 @@ void RestoreRequests(HeldRequests const& h, UObject* trigger, char const* call) 
             names.c_str());
 }
 bool HoldsTriggerRequests(bool prefetch) {
-    return !g.host && !prefetch && ClientMirrorsTrigger();
+    return !HostRole() && !prefetch && ClientMirrorsTrigger();
 }
 
 void TriggerWrapper(wrap::Wrapped& w, UObject* self, FFrame* stack, void* result) {
     w.original(self, stack, result);
-    if (g.host) HostCatchUpCheck();
+    if (HostRole()) HostCatchUpCheck();
 }
 void DoTouchWrapper(UObject* self, FFrame* stack, void* result) {
-    bool prefetch = !g.host && lockstep::PrefetchActive() && !lockstep::InUnit() && !g_applyingHostTrigger;
+    bool prefetch = !HostRole() && lockstep::PrefetchActive() && !lockstep::InUnit() && !g_applyingHostTrigger;
     rec::TouchRequests const before = rec::RequestsBeforeTouch();
     HeldRequests const held = HoldRequests(HoldsTriggerRequests(prefetch));
     TriggerWrapper(g_doTouch, self, stack, result);
     RestoreRequests(held, self, "DoTouch");
     rec::TouchMadeRequests(before);
-    if (g.host) rec::OnHostTrigger();
+    if (HostRole()) rec::OnHostTrigger();
     if (!prefetch) return;
     APlayerController* pc = LocalPlayerController();
     AWorldInfo* world = pc ? pc->WorldInfo : nullptr;
@@ -8786,7 +7152,7 @@ void DoUntouchWrapper(UObject* self, FFrame* stack, void* result) {
     TriggerWrapper(g_doUntouch, self, stack, result);
     RestoreRequests(held, self, "DoUntouch");
     rec::TouchMadeRequests(before);
-    if (g.host) rec::OnHostTrigger();
+    if (HostRole()) rec::OnHostTrigger();
 }
 void RetouchWrapper(UObject* self, FFrame* stack, void* result) {
     rec::TouchRequests const before = rec::RequestsBeforeTouch();
@@ -8861,7 +7227,7 @@ std::vector<std::pair<ULevel*, unsigned>> LevelActorCounts() {
 }
 
 void SpawnActorFromTypeWrapper(UObject* self, FFrame* stack, void* result) {
-    proto::NativeSpawner const by = g.host && !g.load.inMapLoad ? NativeSpawnerOf(stack) : proto::NativeSpawner{};
+    proto::NativeSpawner const by = HostRole() && !g.load.inMapLoad ? NativeSpawnerOf(stack) : proto::NativeSpawner{};
     if (by != proto::NativeSpawner{}) {
         NativeSpawnInFlight spawn;
         spawn.by = by, spawn.counts = LevelActorCounts();
@@ -8875,15 +7241,15 @@ void SpawnActorFromTypeWrapper(UObject* self, FFrame* stack, void* result) {
         AActor* const kept = inFlight.keyed.Held();
         Log("net host: WARNING the native spawn keyed inside its call (n %u, %s) came back None (its Destroyed event came: %d)", inFlight.n,
             kept ? PathOf(kept).c_str() : "collected", kept && HostDestroyedNow(kept) ? 1 : 0);
-        return HostDiverged("a native spawn keyed inside its call came back None");
+        return ladder::HostDiverged("a native spawn keyed inside its call came back None");
     }
-    if (!g.host || !spawned || g.load.inMapLoad) return;
+    if (!HostRole() || !spawned || g.load.inMapLoad) return;
     UBioActorType* const type = by != proto::NativeSpawner{} ? ActorTypeOf(spawned) : nullptr;
     if (type) {
         bool const inside = inFlight.keyed.Kept();
         if (inside && !inFlight.keyed.Is(spawned)) {
             Log("net host: WARNING the native spawn keyed inside its call (n %u) isn't its result %s", inFlight.n, PathOf(spawned).c_str());
-            HostDiverged("a native spawn keyed inside its call isn't its result");
+            ladder::HostDiverged("a native spawn keyed inside its call isn't its result");
         }
         uint32_t const n = inside ? inFlight.n : rec::NoteNativeSpawn(spawned);
         proto::ActorSpawned const m = inside ? inFlight.stamped : StampNativeSpawn(spawned, by, n, type);
@@ -8900,7 +7266,7 @@ void SpawnActorFromTypeWrapper(UObject* self, FFrame* stack, void* result) {
     if (HostActor* known = HostEntryOf(pawn)) {
         if (type) {
             Log("net host: WARNING id %u (%s) got its entry inside its keyed native spawn", known->id, known->path.c_str());
-            HostDiverged("a keyed native spawn got its table entry inside its call");
+            ladder::HostDiverged("a keyed native spawn got its table entry inside its call");
         }
         return;
     }
@@ -8972,6 +7338,12 @@ struct Combat {
     AActor* replayTarget = nullptr;
     UObject* replayGuard = nullptr;
     unsigned hitsRecorded = 0, hitsTakenInUnit = 0, hitsAppliedLate = 0, unitDeaths = 0, unitHitsNone = 0;
+    struct DeathChoice {
+        UObject* behavior;
+        bool animation;
+    };
+    std::vector<DeathChoice> deathChoices;
+    unsigned deathChoicesTaken = 0;
     bool unitGuard = false;
     bool applyingLateHit = false;
     bool tellingUnitDeaths = false;
@@ -9006,7 +7378,7 @@ void ClientSendHit(AActor* target, AActor_eventTakeDamage_Parms const& p, int pl
     m.place = place >= 0 ? static_cast<uint8_t>(place) : proto::kNoWeaponPlace;
     if (place < 0 && weaponOfDamage && weaponOfDamage->IsA(ABioWeapon::StaticClass()) && g_combat.hitsWeaponNoPlace++ < 5)
         Log("net join: WARNING a hit by %s, a weapon at none of our companion's places: sent without its place", FullName(weaponOfDamage).c_str());
-    Send(g.clientToHost, m);
+    SendMsg(link::ToHost(), m);
     ++g_combat.hitsSent;
     counters::Add("net join: hit", "", "%.1f", p.DamageAmount);
     if (g_combat.logged++ < 12)
@@ -9017,13 +7389,13 @@ void ClientSendHit(AActor* target, AActor_eventTakeDamage_Parms const& p, int pl
 UFunction* g_fireOn = nullptr;
 UFunction* g_fireOff = nullptr;
 
-void SendFireState(ENetPeer* peer, uint32_t id, uint8_t place, bool firing, AActor* weapon) {
+void SendFireState(link::Conn peer, uint32_t id, uint8_t place, bool firing, AActor* weapon) {
     proto::FireState m{id, place, firing, {}};
     ReadWeaponHeat(weapon, m.weapon);
     if (auto it = g.shotsOut.find(id); firing && it != g.shotsOut.end() && it->second.weapon == weapon) m.shot = it->second.shot;
     if (firing) m.burst = g.fireBursts[id] + 1;
-    if (g.host && !peer) SendAll(m);
-    else Send(peer, m);
+    if (HostRole() && !peer) SendAll(m);
+    else SendMsg(peer, m);
     ++g_combat.fireSent;
     if (g_combat.fireOutDropped) return;
     if (firing) g.fireBursts[id] = m.burst;
@@ -9036,7 +7408,7 @@ void NoteOwnShot(uint32_t id, AActor* weapon, proto::ShotAim const* shot) {
     g.shotsOut[id] = {weapon, *shot};
 }
 
-void SendShotAims(ENetPeer* peer, std::vector<proto::ActorState> const& states) {
+void SendShotAims(link::Conn peer, std::vector<proto::ActorState> const& states) {
     proto::ShotAims m;
     for (proto::ActorState const& s : states) {
         auto const own = g.shotsOut.find(s.id);
@@ -9047,14 +7419,14 @@ void SendShotAims(ENetPeer* peer, std::vector<proto::ActorState> const& states) 
     }
     if (!peer) {
         unsigned players = 0;
-        for (Peer const& q : g.peers) players += q.conn ? 1 : 0;
+        for (Peer const& q : g.peers) players += q.who().conn ? 1 : 0;
         for (Peer const& q : g.peers)
-            if (players > 1 && q.conn && q.remote.id)
+            if (players > 1 && q.who().conn && q.remote.id)
                 if (auto it = g.shotsIn.find(q.remote.id); it != g.shotsIn.end() && m.shots.size() < proto::kMaxShotAims)
                     m.shots.push_back({it->first, it->second.burst, it->second.shot});
     }
     if (m.shots.empty()) return;
-    if (peer) Send(peer, m);
+    if (peer) SendMsg(peer, m);
     else SendAll(m);
     ++g_shotAimsSent, g_shotAimEntriesSent += static_cast<unsigned>(m.shots.size());
 }
@@ -9184,8 +7556,8 @@ namespace {
 
 void OnFireEvent(UObject* self, bool firing) {
     if (g_combat.applyingFire || !self->IsA(ABioWeaponRanged::StaticClass())) return;
-    bool const host = g.host && g.host->connectedPeers > 0;
-    bool const client = !g.host && g.join.active && g.clientWelcomed && g.join.world.granted;
+    bool const host = HostRole() && link::ConnectedCount(link::Listening()) > 0;
+    bool const client = !HostRole() && g.join.active && g.clientWelcomed && g.join.world.granted;
     if (!host && !client) return;
     auto* weapon = static_cast<ABioWeaponRanged*>(self);
     APawn* pawn = weapon->Instigator;
@@ -9196,7 +7568,7 @@ void OnFireEvent(UObject* self, bool firing) {
     if (pawn->IsA(ABioVehicleBase::StaticClass()) && pawn == mako::OurCar()) return;
     if (firing && weapon->m_bOverheated) return void(++g_combat.fire.overheated);
     uint32_t id = 0;
-    ENetPeer* peer = nullptr;
+    link::Conn peer = nullptr;
     auto const sent = g_combat.fireSentState.find(weapon);
     bool const offOwed = !firing && sent != g_combat.fireSentState.end() && sent->second;
     if (host) {
@@ -9206,7 +7578,7 @@ void OnFireEvent(UObject* self, bool firing) {
         if (!id) return void(++g_combat.fire.notSynced);
         if (!PartnerTakes<proto::FireState>()) return void(++g_combat.fire.noWorld);
     } else if ((!g.join.world.ownStory || offOwed) && g.join.world.companion.Is(pawn)) {
-        id = g.join.world.controlledId, peer = g.clientToHost;
+        id = g.join.world.controlledId, peer = link::ToHost();
     }
     if (!id) return;
     auto it = g_combat.fireSentState.find(weapon);
@@ -9231,7 +7603,7 @@ void CombatNewWorld() {
     g.shotsIn.clear(), g.shotsOut.clear();
     shots::NewWorld();
     g_combat.gone.clear();
-    g_combat.replayGuard = nullptr, g_combat.unitGuard = false, g_combat.unitHits.clear();
+    g_combat.replayGuard = nullptr, g_combat.unitGuard = false, g_combat.unitHits.clear(), g_combat.deathChoices.clear();
     g_combat.damageLogged = 0;
     g_combat.fire = {}, g_combat.fireLinesById.clear();
     if (!g_combat.pendingDamage.empty())
@@ -9250,10 +7622,10 @@ void CountFireNotSent(proto::Row const& row) {
 }
 
 void OnFireStateReceived(Peer& from, proto::FireState const& m, bool taken) {
-    if (!m.firing && (!g.host || m.id == from.remote.id)) g.shotsIn.erase(m.id);
+    if (!m.firing && (!HostRole() || m.id == from.remote.id)) g.shotsIn.erase(m.id);
     if (!taken) return void(++g_combat.fire.notTaken);
     APawn* pawn = nullptr;
-    if (g.host) {
+    if (HostRole()) {
         if (m.id == from.remote.id) pawn = from.remote.pawn.Get();
         else if (g_combat.fire.noCopy++ < 10)
             Log("net host: WARNING a fire edge of id %u, not the companion of its sender (slot %d, id %u): dropped", m.id, from.slot, from.remote.id);
@@ -9264,9 +7636,9 @@ void OnFireStateReceived(Peer& from, proto::FireState const& m, bool taken) {
     if (!pawn) return;
     ABioWeapon* weapon = WeaponAtPlace(pawn, m.place);
     if (!weapon || !weapon->IsA(ABioWeaponRanged::StaticClass())) {
-        bool const ownGear = g.host || g.join.world.companion.Is(pawn);
+        bool const ownGear = HostRole() || g.join.world.companion.Is(pawn);
         if (g_combat.fire.emptyPlace++ < 10) {
-            if (g.host)
+            if (HostRole())
                 Log("net host: WARNING a fire edge of id %u at place 0x%x, where our %s has %s: not applied", m.id, m.place, PathOf(pawn).c_str(),
                     weapon ? FullName(weapon).c_str() : "no ranged weapon");
             else
@@ -9276,8 +7648,8 @@ void OnFireStateReceived(Peer& from, proto::FireState const& m, bool taken) {
         if (!ownGear) Diverged("a fire edge's weapon place is empty here");
         return;
     }
-    Peer const* const owner = g.host ? DriverOf(pawn) : nullptr;
-    bool const controlledHere = g.host ? !owner || owner->remote.suspended : g.join.world.companion.Is(pawn) && PlayingOurCompanion();
+    Peer const* const owner = HostRole() ? DriverOf(pawn) : nullptr;
+    bool const controlledHere = HostRole() ? !owner || owner->remote.suspended : g.join.world.companion.Is(pawn) && PlayingOurCompanion();
     if (m.weapon.known && !controlledHere) {
         proto::WeaponHeat ours;
         ReadWeaponHeat(weapon, ours);
@@ -9309,7 +7681,7 @@ void OnFireStateReceived(Peer& from, proto::FireState const& m, bool taken) {
     g_combat.applyingFire = false;
     ++g_combat.fireApplied, ++g_combat.fire.applied;
     if (g_combat.fireLinesById[m.id]++ < 4) Log("net: fire %s of id %u applied to %s at place 0x%x", m.firing ? "on" : "off", m.id, FullName(weapon).c_str(), m.place);
-    if (g.host && SendRelay(m, from)) ++g_combat.fire.relayed;
+    if (HostRole() && SendRelay(m, from)) ++g_combat.fire.relayed;
 }
 
 void HostNoteDamage(AActor* target, AActor_eventTakeDamage_Parms const& p);
@@ -9435,10 +7807,10 @@ void ClientOnTakeDamage(AActor* self, FFrame* stack) {
             SetForceIncurred(self, hit.force);
             p->DamageAmount = hit.amount;
             p->Momentum = {hit.momentum[0], hit.momentum[1], hit.momentum[2]};
-            bool const ours = self == g.join.world.companion.Get() || self == g.join.world.shepard.Get();
-            bool const mayDie = hit.killed && !ours;
-            g_combat.replayGuard = mayDie || hit.health <= 0 ? nullptr : DamageBehavior(self);
+            g_combat.replayGuard = hit.killed || hit.health <= 0 ? nullptr : DamageBehavior(self);
             g_combat.unitGuard = g_combat.replayGuard != nullptr;
+            if (hit.killed && self->IsA(ABioPawn::StaticClass()))
+                if (UObject* const behavior = DamageBehavior(self)) g_combat.deathChoices.push_back({behavior, hit.deathAnim});
             auto* bioPawn = self->IsA(ABioPawn::StaticClass()) ? static_cast<ABioPawn*>(self) : nullptr;
             auto listed = bioPawn ? std::find_if(g_combat.unitHits.begin(), g_combat.unitHits.end(), [&](auto const& h) { return h.pawn.Get() == bioPawn; })
                                   : g_combat.unitHits.end();
@@ -9511,7 +7883,7 @@ UClass* DamageTypeByPath(std::string const& type) {
     return nullptr;
 }
 
-void HostOnHit(ENetPeer* peer, proto::Hit const& msg) {
+void HostOnHit(link::Conn peer, proto::Hit const& msg) {
     Peer& from = PeerOf(peer) ? *PeerOf(peer) : Other();
     proto::Hit const* m = &msg;
     std::string const &path = m->target, &type = m->damageType, &bone = m->bone;
@@ -9940,6 +8312,7 @@ void ReplayDamageOn(AActor* target, proto::Damage const& msg) {
 }
 
 void AfterUnitHits() {
+    g_combat.deathChoices.clear();
     if (g_combat.unitGuard) g_combat.replayGuard = nullptr, g_combat.unitGuard = false;
     if (g_combat.unitHits.empty()) return;
     auto hits = std::move(g_combat.unitHits);
@@ -9967,6 +8340,12 @@ bool HitKilled(AActor* target, bool wasDestroyed) {
     return health <= 0;
 }
 
+bool HitPlaysDeathAnim(AActor* target) {
+    if (!target || !target->IsA(ABioPawn::StaticClass())) return false;
+    UBioPawnBehavior* const b = static_cast<ABioPawn*>(target)->m_oBehavior;
+    return b && b->m_bPlayDieAnimation;
+}
+
 void ApplyHostHit(AActor* target, mecoop::record::Hit const& hit, char const* why) {
     if (!target || target->bDeleteMe) return;
     proto::Damage m{};
@@ -9990,6 +8369,7 @@ void ApplyHostHit(AActor* target, mecoop::record::Hit const& hit, char const* wh
 namespace {
 
 UFunction* g_isMin1Health = nullptr;
+UFunction* g_canPlayDeathAnimation = nullptr;
 UFunction* g_getBaseAimRotation = nullptr;
 DrivenAim const* CurrentDrivenAim(APawn* pawn) {
     if (g.drivenAim.empty()) return nullptr;
@@ -10029,7 +8409,7 @@ bool ShotAimAnswer(UObject* self, FFrame* stack, void* result) {
     FVector point{aim.point[0], aim.point[1], aim.point[2]};
     AActor* target = nullptr;
     if (aim.target) {
-        if (g.host) {
+        if (HostRole()) {
             target = ActorNamed(aim.target, {});
         } else if (auto it = g.clientActors.find(aim.target); it != g.clientActors.end()) {
             target = it->second.local.Get();
@@ -10087,6 +8467,18 @@ bool ReplayScriptOverride(UObject* self, FFrame* stack, void* result) {
     return true;
 }
 
+bool DeathChoiceScriptOverride(UObject* self, FFrame* stack, void* result) {
+    if (g_combat.deathChoices.empty() || !g_canPlayDeathAnimation || stack->Node != g_canPlayDeathAnimation || !result) return false;
+    auto const it = std::find_if(g_combat.deathChoices.begin(), g_combat.deathChoices.end(), [&](auto const& c) { return c.behavior == self; });
+    if (it == g_combat.deathChoices.end()) return false;
+    bool const animation = it->animation;
+    g_combat.deathChoices.erase(it);
+    *static_cast<uint32_t*>(result) = animation ? 1 : 0;
+    if (g_combat.deathChoicesTaken++ < 20)
+        Log("net join: %s dies as on the host: %s", FullName(self).c_str(), animation ? "its death animation" : "no death animation (thrown)");
+    return true;
+}
+
 AController* FreeHenchmanAi(APawn* pawn) {
     auto idle = [](AController* c) { return c && !c->bDeleteMe && !c->Pawn; };
     for (auto const& [id, a] : g.clientActors) {
@@ -10135,7 +8527,7 @@ AController* SpawnPassiveController(APawn* at) {
 
 void ClientEnsureForm() {
     auto& w = g.join.world;
-    if (g.host || !g.join.active || !g.clientWelcomed || !Other().load.settled || g.resync.clientPhase != State::Resync::ClientPhase::None ||
+    if (HostRole() || !g.join.active || !g.clientWelcomed || !Other().load.settled || g.resync.clientPhase != State::Resync::ClientPhase::None ||
         !w.granted || !w.taken || w.form.Get())
         return;
     APawn* const companion = w.companion.Get();
@@ -10282,6 +8674,13 @@ void PuppetGetUpEase(APawn* pawn, DrivenHold& h, uint32_t id, char const* who, P
     at.place.Z += static_cast<float>(h.easeOffset.Z * left);
 }
 
+bool SceneHolds(APawn* pawn, DrivenHold& h, Placement const& at, SampleOf const& of) {
+    FVector there;
+    if (!WorldOf(at, &there) || !staged::Holds(pawn, of.from, there)) return false;
+    h.easing = false;
+    return true;
+}
+
 ClientActor const* ShepardHostState() {
     auto it = g.clientActors.find(g.join.world.shepardId);
     return it != g.clientActors.end() && it->second.hostSequence ? &it->second : nullptr;
@@ -10318,7 +8717,7 @@ UFunction* g_possessedBy = nullptr;
 void PossessedByNote(UObject* self, FFrame* stack) {
     if (!g_possessedBy || stack->Node != g_possessedBy || g_ownPossess || g_handover || !stack->Locals) return;
     APawn* ours = g.join.world.companion.Get();
-    if (g.host) {
+    if (HostRole()) {
         ours = nullptr;
         for (Peer& p : g.peers)
             if (p.remote.pawn.Get() == self) ours = p.remote.pawn.Get();
@@ -10367,9 +8766,9 @@ void HostStasisTick(Peer const& pl) {
             "(its tick on again; physics %u, kept as None by us)", pl.remote.id, static_cast<unsigned>(p->Physics));
 }
 void HostStasisTick() {
-    if (!g.host) return;
+    if (!HostRole()) return;
     for (Peer const& p : g.peers)
-        if (p.conn) HostStasisTick(p);
+        if (p.who().conn) HostStasisTick(p);
 }
 
 std::string HostCopyText() {
@@ -10543,7 +8942,7 @@ void HostControlRequest(Peer& p, uint32_t id) {
         Log("net host: control of id %u refused: %s (slot %d)", id, refusal, p.slot);
         if (id == p.offered) p.offerTurnedDown = true;
     }
-    Send(p.conn, proto::ControlGrant{id, !refusal, picked});
+    SendMsg(p.who().conn, proto::ControlGrant{id, !refusal, picked});
 }
 
 void LogMatineeCast(char const* who) {
@@ -10631,7 +9030,7 @@ void HostSendForcedMove(Peer& p, proto::MoveReason reason) {
     proto::ForcedMove msg;
     msg.id = p.remote.id, msg.epoch = p.remote.epoch, msg.yaw = pawn->Rotation.Yaw, msg.reason = reason;
     FillPlace(pawn, msg.place, &msg.baseKey);
-    if (msg.baseKey) msg.moverPath = PathOf(MoverHere(msg.baseKey));
+    if (msg.baseKey) msg.moverPath = PathOf(movers::Here(msg.baseKey));
     if (HostActor* a = HostActorById(p.remote.id)) HostEnsureAnnounced(*a);
     g_records.Stamp(msg);
     p.remote.interp = Interp{};
@@ -10693,7 +9092,7 @@ void HostApplyRemote(Peer& pl, double now) {
     auto const ourPhysics = [](uint8_t p) { return p != 0 && p != 10 && p != 11; };
     bool const byOurGame = pawn->bJustTeleported || ourPhysics(pl.remote.hold.found);
     FVector placeNow{};
-    bool const placed = pl.remote.haveDriven && PlaceIn(pawn, pl.remote.lastDriven.baseKey, &placeNow);
+    bool const placed = pl.remote.haveDriven && riders::In(pawn, pl.remote.lastDriven.baseKey, &placeNow);
     float const dx = placed ? placeNow.X - pl.remote.lastDriven.place.X : 0, dy = placed ? placeNow.Y - pl.remote.lastDriven.place.Y : 0,
                 dz = placed ? placeNow.Z - pl.remote.lastDriven.place.Z : 0;
     float const off = std::sqrt(dx * dx + dy * dy + dz * dz);
@@ -10751,7 +9150,7 @@ void HostApplyRemote(Peer& pl, double now) {
     if (proto::ActorState const* st = pl.remote.interp.Latest(pl.remote.id)) ApplyAim(pawn, *st);
     HostDrivenAt(pl, pawn);
     if (drove != Drove::NotHere)
-        pl.remote.baseRecord = NamedKeyOf(pawn->Base), pl.remote.baseRecordSnapshot = of.snapshot;
+        pl.remote.baseRecord = movers::KeyOf(pawn->Base), pl.remote.baseRecordSnapshot = of.snapshot;
     pl.remote.lastSpeed = std::sqrt(vel.X * vel.X + vel.Y * vel.Y);
     ++pl.remote.applied;
 }
@@ -10780,7 +9179,7 @@ void JoinGranted(proto::ControlGrant const& grant) {
     bool const testRefused = g_testPossessFail && !scene && pawn && shepard && g_possessPawn;
     if (testRefused) g_testPossessFail = false;
     if (!g_possessPawn || !pawn || !shepard || (!scene && (testRefused || !g_possessPawn(pawn)))) {
-        Send(g.clientToHost, proto::ControlReturn{grant.id});
+        SendMsg(link::ToHost(), proto::ControlReturn{grant.id});
         g.join.world.requested = false, g.join.world.controlledId = 0;
         if (pawn) g.join.world.refused.insert(grant.id);
         char const* cause = !pawn ? "its pawn isn't here (gone since our request)" : !shepard ? "no Shepard here"
@@ -10918,7 +9317,7 @@ void ClientHeldMoveTick() {
     if (d == Destination::Coming) return;
     EndHeldMove(d == Destination::Shown ? "its destination is shown here" : "its destination never shows here");
     if (d == Destination::Never) {
-        ClientDiverged("the held forced move's destination never shows here");
+        ladder::Diverged("the held forced move's destination never shows here");
         Log("net join: the held forced move epoch %u at gap %u: its spot (%.0f, %.0f, %.0f) never shows here (%s): applied", msg.epoch, msg.at.gap,
             spotAt.X, spotAt.Y, spotAt.Z, waiting.empty() ? "none of the host's asks shows it" : waiting.c_str());
     }
@@ -10935,14 +9334,14 @@ void ClientOnForcedMove(proto::ForcedMove const& msg) {
     FVector spotAt;
     if (!WorldOf(at, &spotAt)) {
         EndHeldMove("superseded by a move onto a mover that isn't here");
-        ClientDiverged("the host's forced move names a mover that isn't here");
+        ladder::Diverged("the host's forced move names a mover that isn't here");
         return Log("net join: forced move epoch %u at gap %u onto %s (%08x): that mover isn't here", msg.epoch, msg.at.gap, msg.moverPath.c_str(), msg.baseKey);
     }
     std::string waiting;
     Destination const d = DestinationAt(spotAt, &waiting);
     if (d == Destination::Coming) return HoldForcedMove(msg, p, waiting, spotAt);
     if (d == Destination::Never) {
-        ClientDiverged("the host's forced move goes into an area that doesn't show here");
+        ladder::Diverged("the host's forced move goes into an area that doesn't show here");
         Log("net join: forced move epoch %u at gap %u: its spot (%.0f, %.0f, %.0f) never shows here (%s): applied", msg.epoch, msg.at.gap, spotAt.X,
             spotAt.Y, spotAt.Z, waiting.empty() ? "none of the host's asks shows it" : waiting.c_str());
     }
@@ -10965,8 +9364,8 @@ void ApplyForcedMove(proto::ForcedMove const& msg, APawn* p, Placement const& at
     ++g.join.forcedMoves;
     g.join.world.haveStood = false;
     bool const catchUp = msg.reason == proto::MoveReason::CatchUp, locked = msg.reason == proto::MoveReason::DoorsLocked;
-    if (catchUp) notice::Info(text::W(text::Id::TeleportedToShepard), text::W(text::Id::TeleportedAreaUnloaded), notice::kShortMs);
-    if (locked) notice::Info(text::W(text::Id::TeleportedToShepard), text::W(text::Id::TeleportedDoorsLocked), notice::kShortMs);
+    if (catchUp) notice::Info(text::W(text::GameId::TeleportedToShepard), text::W(text::GameId::TeleportedAreaUnloaded), notice::kShortMs);
+    if (locked) notice::Info(text::W(text::GameId::TeleportedToShepard), text::W(text::GameId::TeleportedDoorsLocked), notice::kShortMs);
     Log("net join: forced move to (%.0f, %.0f, %.0f)%s%s, epoch %u%s at gap %u (our companion was at (%.0f, %.0f, %.0f))", spotAt.X, spotAt.Y, spotAt.Z,
         msg.baseKey ? " on " : "", msg.baseKey ? msg.moverPath.c_str() : "", msg.epoch,
         catchUp ? " (left behind: brought to Shepard)" : locked ? " (shut out by a locked door: brought to Shepard)" : "", msg.at.gap, was.X, was.Y,
@@ -11021,7 +9420,7 @@ bool ClientCarVoidScriptOverride(UObject* self, UStruct* node) {
         if (driven++ < 20)
             Log("net join: WARNING our driven car %s: %s at (%.0f, %.0f, %.0f): the host's car decides, ours left the world alone",
                 PathOf(car).c_str(), event, car->Location.X, car->Location.Y, car->Location.Z);
-        ClientDiverged("our driven car left the world on its own");
+        ladder::Diverged("our driven car left the world on its own");
         return true;
     }
     counters::Add("net join: our copy of the host's car", event);
@@ -11034,7 +9433,7 @@ bool ClientCarVoidScriptOverride(UObject* self, UStruct* node) {
             PathOf(car).c_str(), event, car->Location.X, car->Location.Y, car->Location.Z, static_cast<unsigned>(car->Physics),
             out ? "outside" : "inside", killZ);
     }
-    ClientDiverged("our copy of the host's car left the world on its own");
+    ladder::Diverged("our copy of the host's car left the world on its own");
     return true;
 }
 
@@ -11069,7 +9468,7 @@ void ClientPuppetFallTick() {
     if (g_puppetFalls.empty()) return;
     std::vector<PuppetFall> falls;
     falls.swap(g_puppetFalls);
-    if (g.host || !ClientInSession()) return;
+    if (HostRole() || !ClientInSession()) return;
     alignas(16) unsigned char parms[32] = {};
     for (PuppetFall const& f : falls) {
         APawn* const p = f.pawn.Get();
@@ -11117,7 +9516,7 @@ void ClientPuppetFallTick() {
 bool VoidScriptOverride(UObject* self, FFrame* stack, void*) {
     UStruct* node = stack->Node;
     if (!node || (node != g_fellOutOfWorld && node != g_outsideWorldBounds[0] && node != g_outsideWorldBounds[1])) return false;
-    if (g.host) {
+    if (HostRole()) {
         for (Peer& p : g.peers)
             if (HostVoidScriptOverride(p, self, node)) return true;
         return false;
@@ -11292,11 +9691,11 @@ void ClientVoidTick() {
     }
     f.putAt = p->Location, f.havePutAt = true;
     f.falling = false;
-    if (g.wall.have) g.wall.last = PlaceNow(p);
+    if (g.wall.have) g.wall.last = riders::Now(p);
     ++g.areas.voidPutBacks;
     unsigned const tryNo = ++f.tries;
     if (tryNo == 1)
-        notice::Info(text::W(text::Id::FellOutOfWorld), whereStood ? text::W(text::Id::PutBackWhereStood) : text::W(text::Id::PutBackNextToShepard), notice::kShortMs);
+        notice::Info(text::W(text::GameId::FellOutOfWorld), whereStood ? text::W(text::GameId::PutBackWhereStood) : text::W(text::GameId::PutBackNextToShepard), notice::kShortMs);
     counters::Add("net join: our companion put back", tryNo == 1 ? "a fall's first" : "again in the same fall");
     if (tryNo > 5) return;
     Log("net join: WARNING our companion fell out of the world (%s at (%.0f, %.0f, %.0f), physics was %u, nothing below for %.2f s): put "
@@ -11339,7 +9738,8 @@ void HostVoidTick(Peer& p) {
 
 void PuppetTakesHostCollision(uint32_t id, ClientActor& a, char const* when) {
     APawn* pawn = a.local.Get();
-    if (!pawn || (!a.puppet && !rec::IsNativeSpawn(pawn)) || !a.collisionKnown) return;
+    if (id == g.join.world.controlledId) return;
+    if (!pawn || (!a.puppet && !a.collisionOn.Is(pawn) && !rec::IsNativeSpawn(pawn)) || !a.collisionKnown) return;
     if (a.markedDead || IsDead(pawn)) return;
     uint8_t const ours = CollisionBits(pawn), host = a.hostCollision & (kActorCollision | proto::kCollideWorld);
     if (ours == host) return;
@@ -11356,6 +9756,8 @@ void ApplyHostCollisionHere(uint32_t id, uint8_t bits) {
     if (it == g.clientActors.end()) return Diverged("the host's collision for a pawn we don't know");
     ClientActor& a = it->second;
     a.hostCollision = bits, a.collisionKnown = true;
+    APawn* const pawn = ClientActorFor(id);
+    a.collisionOn = pawn && id != g.join.world.controlledId && !a.markedDead && !IsDead(pawn) ? pawn : nullptr;
     PuppetTakesHostCollision(id, a, "at its item");
 }
 
@@ -11404,7 +9806,7 @@ void MakePuppet(uint32_t id, ClientActor& a) {
     CallSimple(pawn, L"OnStreamingLevelLeavingStasis", parms);
     DropAi(pawn);
     AttachPassive(a);
-    PuppetTakesHostCollision(id, a, "at its make");
+    if (!a.collisionOn.Is(a.local.Get())) PuppetTakesHostCollision(id, a, "at its make");
     bool const ourCar = pawn->Controller && pawn->Controller == LocalPlayerController() && pawn->IsA(ABioVehicleBase::StaticClass());
     memset(parms, 0, sizeof parms);
     if (!ourCar) CallSimple(pawn, L"SetPhysics", parms);
@@ -11467,7 +9869,7 @@ void RestorePuppet(uint32_t id, ClientActor& a) {
 }
 
 void ClientHoldUnnamed() {
-    if (g.host || !g.join.active || !g.clientWelcomed || !Other().load.settled || g_handover || !WorldLive()) return;
+    if (HostRole() || !g.join.active || !g.clientWelcomed || !Other().load.settled || g_handover || !WorldLive()) return;
     if (g.resync.clientPhase != State::Resync::ClientPhase::None) return;
     if (g_testKeepAis) return;
     std::unordered_map<APawn*, ClientActor*> named;
@@ -11591,7 +9993,7 @@ void EndHeldAis() {
 }
 
 void HeldLevelUnloadAsked(std::string const& package) {
-    if (g.host || g_held.empty() || g_testKeepAis) return;
+    if (HostRole() || g_held.empty() || g_testKeepAis) return;
     for (HeldPawn& h : g_held) {
         APawn* const p = h.pawn.Get();
         AController* const ai = h.ai.Get();
@@ -11671,9 +10073,10 @@ void ClientActorGone(uint32_t id, proto::GoneReason reason, std::string const& d
     ClientActor& a = it->second;
     if (id == g.join.world.controlledId && reason == proto::GoneReason::Dead) {
         APawn* const companion = g.join.world.companion.Get();
-        bool killed = companion && KillLocally(companion, false);
+        bool const killed = companion && KillLocally(companion, true);
         a.markedDead = true;
-        Log("net join: our companion (id %u) died on the host -> %s; the host's game over follows", id, killed ? "killed here" : "not here");
+        Log("net join: our companion (id %u) died on the host -> %s; the host's game over follows", id,
+            killed ? "killed here" : companion ? "was already dead" : "not here");
         return;
     }
     if (a.kind == proto::ActorKind::Player && reason == proto::GoneReason::Dead) {
@@ -11849,7 +10252,7 @@ UObject* MakeOwnedSquad(uint32_t id, uint64_t nameHash, char const* className) {
 
 AController* OurCompanionForm(APawn** companion) {
     if (companion) *companion = nullptr;
-    if (g.host || !g.join.active) return nullptr;
+    if (HostRole() || !g.join.active) return nullptr;
     AController* const form = g.join.world.form.Get();
     APawn* const pawn = g.join.world.companion.Get();
     if (!form || form->bDeleteMe || !pawn) return nullptr;
@@ -11928,6 +10331,7 @@ void JoinApplyPuppets(double now) {
         bool make = !a.puppet || a.retaken;
         if (make && a.hostSequence <= a.handedBack) continue;
         if (make) MakePuppet(id, a), ClientApplySquad(id, a);
+        staged::Watch(pawn);
         if (APawn* car = pawn->Base && pawn->bHardAttach && pawn->Base->IsA(ABioVehicleBase::StaticClass()) ? static_cast<APawn*>(pawn->Base) : nullptr;
             car && car->Controller && car->Controller == LocalPlayerController()) {
             if (proto::ActorState const* st = a.puppet ? g.interp.Latest(id) : nullptr) {
@@ -11990,7 +10394,7 @@ void JoinApplyPuppets(double now) {
                 continue;
             }
             FVector placeNow;
-            if (a.haveDriven && PlaceIn(pawn, a.lastDriven.baseKey, &placeNow)) {
+            if (a.haveDriven && riders::In(pawn, a.lastDriven.baseKey, &placeNow)) {
                 float const dx = placeNow.X - a.lastDriven.place.X, dy = placeNow.Y - a.lastDriven.place.Y, dz = placeNow.Z - a.lastDriven.place.Z;
                 float const moved = std::sqrt(dx * dx + dy * dy + dz * dz);
                 if (moved > 0.1f) {
@@ -12013,10 +10417,14 @@ void JoinApplyPuppets(double now) {
                 a.cover.appliedSeq = seq;
                 if (g_testCoverRefused && a.cover.known) --g_testCoverRefused, a.cover.asking = true, a.cover.askingWhy |= 1;
             }
-            PuppetGetUpEase(pawn, a.hold, id, "puppet", at);
-            if (DrivePawn(pawn, at, rot, vel, of.desiredSpeed, of.sprint) != Drove::Moved) ++g.setLocationFailed;
-            RecordDrivenBase(id, pawn, at.baseKey);
-            a.lastDriven = PlaceNow(pawn), a.lastYaw = pawn->Rotation.Yaw, a.haveDriven = true;
+            if (SceneHolds(pawn, a.hold, at, of)) {
+                DropDrivenBase(id);
+            } else {
+                PuppetGetUpEase(pawn, a.hold, id, "puppet", at);
+                if (DrivePawn(pawn, at, rot, vel, of.desiredSpeed, of.sprint) != Drove::Moved) ++g.setLocationFailed;
+                RecordDrivenBase(id, pawn, at.baseKey);
+            }
+            a.lastDriven = riders::Now(pawn), a.lastYaw = pawn->Rotation.Yaw, a.haveDriven = true;
             ++a.applied;
             if (proto::ActorState const* st = g.interp.Latest(id)) {
                 ApplyWeaponState(pawn, *st, a.requestedSlot, a.requestedAction);
@@ -12162,6 +10570,7 @@ void JoinSpectateScene(bool scene) {
 void JoinSpectate(double now) {
     bool scene = JoinInScene();
     JoinSpectateScene(scene);
+    if (scene) staged::Watch(g.join.world.shepardId ? Shepard() : nullptr);
     if (scene) return JoinApplyPuppets(now);
     ++g.join.spectatePasses;
     if (APawn* shepard = g.join.world.shepardId ? Shepard() : nullptr) {
@@ -12175,6 +10584,7 @@ void JoinSpectate(double now) {
             ClientApplyShepardWeapon(shepard);
         } else if (g.interp.Sample(g.join.world.shepardId, now, &at, &rot, &vel, &hostPhysics, &of) && hostPhysics != proto::kPhysicsInterpolating) {
             ClientApplyShepardCover(shepard);
+            if (SceneHolds(shepard, g.join.world.shepardHold, at, of)) return ++g.join.spectateDriven, DropDrivenBase(g.join.world.shepardId), ClientApplyShepardWeapon(shepard), JoinApplyPuppets(now);
             PuppetGetUpEase(shepard, g.join.world.shepardHold, g.join.world.shepardId, "Shepard", at);
             Drove const drove = DrivePawn(shepard, at, rot, vel, of.desiredSpeed, of.sprint);
             if (drove == Drove::NotHere) MoverAbsent(shepard, at.baseKey, of, g.join.world.shepardId, "Shepard"), DropDrivenBase(g.join.world.shepardId);
@@ -12205,7 +10615,7 @@ void JoinOnModeChanged() {
 }
 
 void ModeChangedAfterHandover() {
-    if (g.host) HostOnModeChanged();
+    if (HostRole()) HostOnModeChanged();
     else if (g.join.active) JoinOnModeChanged();
 }
 
@@ -12300,10 +10710,11 @@ void JoinTick(double now) {
     if (!g.join.world.requested && Other().load.settled && g.join.squadIndex != kNoCompanion) {
         if (uint32_t id = JoinOffered()) {
             ClientActor& a = g.clientActors[id];
+            a.collisionOn = nullptr;
             g.join.world.controlledId = id;
             g.join.world.requested = true;
             if (a.puppet) RestorePuppet(id, a);
-            Send(g.clientToHost, proto::ControlRequest{id});
+            SendMsg(link::ToHost(), proto::ControlRequest{id});
             Log("net join: requesting control of id %u (%s, the host's squad[%u]): the host's offer", id, a.path.c_str(), a.squadIndex);
         }
     }
@@ -12348,7 +10759,7 @@ void JoinTick(double now) {
                     "back to the host's AI, asked again at the host's next offer of it or a new world",
                     was.c_str(), PathOf(companion).c_str());
                 JoinRelease("our companion couldn't be possessed", false);
-                Send(g.clientToHost, proto::ControlReturn{id});
+                SendMsg(link::ToHost(), proto::ControlReturn{id});
                 g.join.world.requested = false, g.join.world.controlledId = 0, g.join.world.hostLetGo = false;
                 g.join.world.refused.insert(id);
                 return;
@@ -12357,7 +10768,7 @@ void JoinTick(double now) {
     } else if (pc) {
         g.join.world.repossessTried = false;
     }
-    if (companion->Physics == 1 && !NamedKeyOf(companion->Base) && !OutOfWorldNow(companion))
+    if (companion->Physics == 1 && !movers::KeyOf(companion->Base) && !OutOfWorldNow(companion))
         g.join.world.stood = companion->Location, g.join.world.haveStood = true;
     if (!g.join.world.hostStory && now >= g.join.nextSendMs) {
         g.join.nextSendMs = now + kSnapshotIntervalMs;
@@ -12373,8 +10784,8 @@ void JoinTick(double now) {
         st->rotation[0] = p->Rotation.Pitch, st->rotation[1] = p->Rotation.Yaw, st->rotation[2] = p->Rotation.Roll;
         st->velocity[0] = p->Velocity.X, st->velocity[1] = p->Velocity.Y, st->velocity[2] = p->Velocity.Z;
         FillPawnState(p, *st, true);
-        Send(g.clientToHost, h);
-        SendShotAims(g.clientToHost, h.actors);
+        SendMsg(link::ToHost(), h);
+        SendShotAims(link::ToHost(), h.actors);
         ++g.join.sent;
         UCylinderComponent const* const cyl = p->CylinderComponent;
         g_sentWeapon[h.sequence % kSentWeapons] = {h.sequence, st->weaponSlot, st->actionState, st->baseKey, static_cast<uint8_t>(st->cover & 0x0F),
@@ -12396,6 +10807,7 @@ void JoinTick(double now) {
         } else if (g.interp.Sample(g.join.world.shepardId, now, &at, &rot, &vel, &hostPhysics, &of) && hostPhysics != proto::kPhysicsInterpolating) {
             ClientApplyShepardCover(s);
             ClientApplyShepardWeapon(s);
+            if (SceneHolds(s, g.join.world.shepardHold, at, of)) return ++g.join.shepardApplied, DropDrivenBase(g.join.world.shepardId), JoinApplyPuppets(now);
             PuppetGetUpEase(s, g.join.world.shepardHold, g.join.world.shepardId, "Shepard", at);
             Drove const drove = DrivePawn(s, at, rot, vel, of.desiredSpeed, of.sprint);
             if (drove != Drove::NotHere) RecordDrivenBase(g.join.world.shepardId, s, at.baseKey);
@@ -12424,26 +10836,21 @@ char const* ActivityName(proto::PartnerActivity a) {
 
 void PauseReceived(Peer& p, proto::PauseState const& msg) {
     bool brake = msg.paused && msg.panel == "CatchingUp";
-    if (g.host && brake && !(p.pause.remote && p.pause.remotePanel == "CatchingUp")) {
+    if (HostRole() && brake && !(p.pause.remote && p.pause.remotePanel == "CatchingUp")) {
         double now = NowMs();
-        auto& starts = p.brake.hostStarts;
-        starts.push_back(now);
-        while (!starts.empty() && now - starts.front() > 60000) starts.pop_front();
-        bool cant = starts.size() >= 3;
-        if (cant && !p.brake.cantKeepUp) Log("net brake: the client's %zu brakes within a minute: its game can't keep up", starts.size());
-        p.brake.cantKeepUp = cant;
+        if (p.brakes.Began(now)) Log("net brake: the client's %zu brakes within a minute: its game can't keep up", p.brakes.starts.size());
     }
     if (msg.activity != p.pause.remoteActivity)
-        Log("net pause: the %s's activity now %s", g.host ? "client" : "host", ActivityName(msg.activity));
+        Log("net pause: the %s's activity now %s", HostRole() ? "client" : "host", ActivityName(msg.activity));
     p.pause.remoteActivity = msg.activity;
     bool const wheelChanged = msg.wheel != p.pause.remoteWheel || (msg.wheel && msg.mode != p.pause.remoteWheelMode);
     p.pause.remoteWheel = msg.wheel, p.pause.remoteWheelMode = msg.wheel ? msg.mode : 0;
     if (wheelChanged)
-        Log("net pause: the %s's menu %s (mode %u)", g.host ? "client" : "host", msg.wheel ? "open" : "closed", static_cast<unsigned>(msg.mode));
+        Log("net pause: the %s's menu %s (mode %u)", HostRole() ? "client" : "host", msg.wheel ? "open" : "closed", static_cast<unsigned>(msg.mode));
     if (msg.paused == p.pause.remote && !msg.paused) return void(++g.pause.received);
     if (msg.paused && p.pause.remote && msg.mode == p.pause.remoteMode && msg.panel == p.pause.remotePanel && msg.unit == p.pause.remoteUnit &&
         (msg.unit != proto::PausedUnit::Menu || msg.opener == p.pause.remoteOpener) && msg.kismetWorld == p.pause.remoteKismetWorld &&
-        msg.pass == p.pause.remotePass && (g.host || msg.by == p.pause.remoteBy))
+        msg.pass == p.pause.remotePass && (HostRole() || msg.by == p.pause.remoteBy))
         return void(++g.pause.received);
     p.pause.remote = msg.paused;
     p.pause.remoteMode = p.pause.remote ? msg.mode : 0;
@@ -12451,22 +10858,22 @@ void PauseReceived(Peer& p, proto::PauseState const& msg) {
     p.pause.remoteKismetWorld = msg.kismetWorld, p.pause.remotePass = msg.pass;
     p.pause.remoteUnit = p.pause.remote ? msg.unit : proto::PausedUnit::None;
     p.pause.remoteOpener = p.pause.remoteUnit == proto::PausedUnit::Menu ? msg.opener : 0;
-    p.pause.remoteBy = !g.host && p.pause.remote ? msg.by : 0;
+    p.pause.remoteBy = !HostRole() && p.pause.remote ? msg.by : 0;
     p.pause.remoteCountdownTickMs = p.pause.remoteBy && msg.countdownMs ? GetTickCount64() + msg.countdownMs : 0;
     g.pause.unitLogged.clear(), g.pause.unitDiverged = false;
     g.pause.waitingLogged = false;
     ++g.pause.received;
     if (p.pause.remoteBy) Log("net pause: the host's pause is player %d's, relayed", p.pause.remoteBy + 1);
-    Log("net pause: %s %s%s, after its pass %u of Kismet world %u%s%s", g.host ? "client" : "host", p.pause.remote ? "paused" : "resumed",
+    Log("net pause: %s %s%s, after its pass %u of Kismet world %u%s%s", HostRole() ? "client" : "host", p.pause.remote ? "paused" : "resumed",
         p.pause.remote ? (" (mode " + std::to_string(msg.mode) + ", panel " + (p.pause.remotePanel.empty() ? "-" : p.pause.remotePanel) + ")").c_str() : "",
         msg.pass, msg.kismetWorld, p.pause.remoteUnit == proto::PausedUnit::Box ? ", its paused unit (a box)" : p.pause.remoteUnit == proto::PausedUnit::Screen ? ", its paused unit (the squad screen)" : p.pause.remoteUnit == proto::PausedUnit::Menu ? ", its followed menu, opener " : "",
         p.pause.remoteUnit == proto::PausedUnit::Menu ? std::to_string(p.pause.remoteOpener).c_str() : "");
 }
 
-void SendMapReady(ENetPeer* peer) {
+void SendMapReady(link::Conn peer) {
     proto::MapReady const m{g.load.startResync, g.load.map, g.load.meetWorld, g.load.meetKnown};
-    if (g.host && !peer) SendAll(m);
-    else Send(peer, m);
+    if (HostRole() && !peer) SendAll(m);
+    else SendMsg(peer, m);
 }
 
 bool PeerHere(Peer const& p) {
@@ -12474,7 +10881,7 @@ bool PeerHere(Peer const& p) {
 }
 
 bool OtherSideHere() {
-    if (!g.host) return PeerHere(g.peers[0]);
+    if (!HostRole()) return PeerHere(g.peers[0]);
     int waited = 0;
     for (Peer const& p : g.peers) {
         if (!SyncWaitsFor(p)) continue;
@@ -12491,13 +10898,13 @@ Peer const* PeerNotHere() {
 }
 
 void OnMapReady(Peer& p, proto::MapReady const& m) {
-    if (g.host && p.load.waitLoading) Log("net host: the client's map ready from before its load of our save");
+    if (HostRole() && p.load.waitLoading) Log("net host: the client's map ready from before its load of our save");
     p.load.remoteMap = m.map;
     p.load.remoteResync = m.resync;
     p.load.remoteWorld = m.hostWorld, p.load.remoteWorldKnown = m.hostWorldKnown;
     Log("net: the other side's map %s is ready (resync %u, the host's Kismet world %s)", p.load.remoteMap.c_str(), m.resync,
         m.hostWorldKnown ? std::to_string(m.hostWorld).c_str() : "not known yet");
-    if (g.host && g_playersAdmitted > 1) Log("net host: that map ready is player %d's", p.slot + 1);
+    if (HostRole() && session::Admitted() > 1) Log("net host: that map ready is player %d's", p.slot + 1);
     if (PeerHere(p) && (m.map != g.load.map || m.resync != g.load.startResync))
         Log("net: WARNING the other side's world runs the host's Kismet world %u as ours does, on map %s (resync %u), ours %s (resync %u)", m.hostWorld,
             m.map.c_str(), m.resync, g.load.map.c_str(), g.load.startResync);
@@ -12512,11 +10919,11 @@ bool MenuMap(std::string const& map) {
 }
 
 void BeginWorld(std::string const& map, uint32_t resync, bool otherComes) {
-    if (!g.host && g.join.active) ClientNewWorld();
-    if (g.host) HostLootNewWorld();
-    if (g.host) g.zoneSave = {};
+    if (!HostRole() && g.join.active) ClientNewWorld();
+    if (HostRole()) HostLootNewWorld();
+    if (HostRole()) g.zoneSave = {};
     for (Peer& p : g.peers) p.pause.remoteActivity = proto::PartnerActivity::None;
-    if (g.host)
+    if (HostRole())
         for (Peer& p : g.peers)
             if (p.world.peerKnown) p.world.stalePeer = p.world.peer, p.world.stalePeerKnown = true, p.world.peerKnown = false, p.world.droppedStalePeer = 0;
     g.load.ready = false;
@@ -12526,7 +10933,7 @@ void BeginWorld(std::string const& map, uint32_t resync, bool otherComes) {
     g.load.startPending = true, g.load.startResync = resync, g.load.startWait = otherComes, g.load.minStepDue = false, g.load.lateLogged = false, g.load.noPawnLogged = false,
     g.load.hostLoadFailed = false;
     g.load.startCancel.clear();
-    if (g.host) g.load.meetWorld = static_cast<uint8_t>(rec::KismetWorld()), g.load.meetKnown = true;
+    if (HostRole()) g.load.meetWorld = static_cast<uint8_t>(rec::KismetWorld()), g.load.meetKnown = true;
     Log("net: %s: a new world (resync %u)%s", map.c_str(), resync, otherComes ? "; the other side's comes to the same start point" : "");
 }
 
@@ -12596,7 +11003,7 @@ void ClientApplySync() {
             g.join.world.shepard = a.local;
     }
     if (Peer::World& w = Other().world; w.pendingKnown) w.peer = w.pendingPeer, w.peerKnown = true, w.pendingKnown = false;
-    Send(g.clientToHost, proto::SyncAck{g.load.syncPending});
+    SendMsg(link::ToHost(), proto::SyncAck{g.load.syncPending});
     Log("net join: sync %u applied: %u of %u actors here%s%s", g.load.syncPending, resolved, total,
         missing.empty() ? "" : lockstep::Driven() ? ", not here yet (our replay behind the host's passes):" : ", WARNING not here:", missing.c_str());
     g.load.syncPending = 0;
@@ -12616,16 +11023,16 @@ void LoadTick(double now) {
         g.load.clearing = false;
         std::string worldPath = PathOf(world);
         std::string worldMap = worldPath.substr(0, worldPath.find('.'));
-        bool sameMap = worldMap == g.load.map, hosting = g.host && g.host->connectedPeers > 0;
+        bool sameMap = worldMap == g.load.map, hosting = HostRole() && link::ConnectedCount(link::Listening()) > 0;
         using C = proto::WorldCause;
         C cause = g.load.cause;
         Log("net: a new player controller on %s (our map %s; %s)", worldMap.c_str(), g.load.map.c_str(), CauseText(cause));
-        if (cause == C::MapChange || cause == C::NewCareer) g.ladderAsk = {};
+        if (cause == C::MapChange || cause == C::NewCareer) ladder::ForgetRepeats();
         if (sameMap) {
             g.deadPaths.clear();
             g.deathRecord.clear();
         }
-        bool connected = g.host ? hosting && Other().conn && !PartnerWithoutWorld()
+        bool connected = HostRole() ? hosting && Other().who().conn && !PartnerWithoutWorld()
                                 : g.clientWelcomed && !g.join.awaitingSave && !g.join.awaitingHostLoad;
         if (hosting && cause == C::Resync) {
             if (g.resync.hostLoadIssued) g.resync.hostLoaded = true;
@@ -12633,21 +11040,21 @@ void LoadTick(double now) {
             std::string const& loaded = !g.resync.ownName.empty() ? g.resync.ownName : !g.resync.issuedLoad.empty() ? g.resync.issuedLoad : g.resync.name;
             Log("net host: resync %u: our load of %s is done (%.0f ms)", g.resync.sequence, loaded.c_str(), NowMs() - g.resync.hostLoadMs);
             BeginWorld(worldMap, g.resync.sequence, true);
-        } else if (cause == C::Unshared && hosting && Other().conn && !PartnerWithoutWorld() && !MenuMap(worldMap)) {
+        } else if (cause == C::Unshared && hosting && Other().who().conn && !PartnerWithoutWorld() && !MenuMap(worldMap)) {
             BeginWorld(worldMap, 0, false);
             HostResyncStart("our game loaded a save", false, true);
-        } else if (!g.host && cause == C::Resync) {
-            if (!g.resync.loadAnswersLadder && g.ladderAsk.set) {
+        } else if (!HostRole() && cause == C::Resync) {
+            if (!g.resync.loadAnswersLadder && ladder::RepeatKnown()) {
                 Log("net join: resync %u isn't the answer to our ladder ask (the host's own load, a join's or an asked one's): a later divergence repeats none before it",
                     g.resync.sequence);
-                g.ladderAsk = {};
+                ladder::ForgetRepeats();
             }
             ClientSaveLoaded();
             BeginWorld(worldMap, g.resync.sequence, true);
         } else {
             bool const meet = connected && (cause == C::MapChange || cause == C::NewCareer) && g.resync.phase == State::Resync::Phase::None;
             BeginWorld(worldMap, 0, meet);
-            if (g.host && meet && cause == C::MapChange && !MenuMap(worldMap)) HostZoneSaveDue(worldMap);
+            if (HostRole() && meet && cause == C::MapChange && !MenuMap(worldMap)) HostZoneSaveDue(worldMap);
         }
     }
     static APlayerController* lastPc = nullptr;
@@ -12675,20 +11082,20 @@ void LoadTick(double now) {
         g.load.clearing = false;
         Log("net: map %s loading", map.c_str());
     }
-    bool connected = g.host ? Other().conn != nullptr : g.clientWelcomed;
+    bool connected = HostRole() ? Other().who().conn != nullptr : g.clientWelcomed;
     if (!g.load.ready && !g.load.startPending && MapLoaded(world, pc)) {
         g.load.ready = true;
         Log("net: map %s ready", map.c_str());
-        if (connected) SendMapReady(g.host ? nullptr : g.clientToHost);
+        if (connected) SendMapReady(HostRole() ? nullptr : link::ToHost());
     }
-    if (connected && (g.host ? AnyUnsettled() : !Other().load.settled) && g.load.ready) {
+    if (connected && (HostRole() ? AnyUnsettled() : !Other().load.settled) && g.load.ready) {
         bool ownLoadDue = g.resync.phase == State::Resync::Phase::Sent && !g.resync.hostLoaded;
-        if (g.host && !g.load.syncSent && OtherSideHere() && !ownLoadDue) HostSendSync();
-        if (!g.host && g.load.syncPending) ClientApplySync();
+        if (HostRole() && !g.load.syncSent && OtherSideHere() && !ownLoadDue) HostSendSync();
+        if (!HostRole() && g.load.syncPending) ClientApplySync();
     }
-    bool unsettled = !g.host && !Other().load.settled;
-    if (g.host)
-        for (Peer const& p : g.peers) unsettled |= p.conn && !p.load.settled && !p.awaitsLoad;
+    bool unsettled = !HostRole() && !Other().load.settled;
+    if (HostRole())
+        for (Peer const& p : g.peers) unsettled |= p.who().conn && !p.load.settled && !p.awaitsLoad;
     bool hold = connected && pc->Pawn && unsettled && !g.join.awaitingHostLoad;
     if (hold && !g.load.holding) g.load.holdSinceMs = now;
     if (hold != g.load.holding)
@@ -12696,29 +11103,6 @@ void LoadTick(double now) {
                        : !unsettled ? ("sync point done after " + std::to_string(static_cast<int>(now - g.load.holdSinceMs)) + " ms, going on").c_str()
                                         : "not holding (no pawn yet, or no partner)");
     g.load.holding = hold;
-}
-
-bool ClientLag(double* lag) {
-    float replayed = 0;
-    if (g.host || !Other().load.settled || g.join.world.hostGameTime < 0 || !lockstep::ReplayedGameTime(&replayed)) return false;
-    *lag = g.join.world.hostGameTime - replayed;
-    return true;
-}
-
-constexpr double kBrakeOnS = 2.0;
-constexpr double kStallBrakeS = 10.0;
-
-void ClientBrakeTick() {
-    double lag = Other().brake.lag;
-    bool can = Other().brake.cantWhy.empty() && Other().brake.lagKnown;
-    if (!Other().brake.asking && can && lag > kBrakeOnS) {
-        Other().brake.asking = true, ++Other().brake.asked;
-        Log("net brake: lag %.2f s (our replay behind the host's passes): asking it to wait (brake %u)", lag, Other().brake.asked);
-    } else if (Other().brake.asking && (!can || Other().brake.caughtUp)) {
-        Other().brake.asking = false;
-        std::string why = can ? "caught up: our replay ran the host's last pass" : "released: " + (Other().brake.lagKnown ? Other().brake.cantWhy : "our lag unknown");
-        Log("net brake: lag %.2f s (%s)", lag, why.c_str());
-    }
 }
 
 struct OurMenu {
@@ -12769,30 +11153,30 @@ char const* CloseMenuNow(char const* why) {
 }
 
 bool PauseLoading() {
-    return !g.load.ready || (!g.host && g.resync.clientPhase == State::Resync::ClientPhase::Loading) ||
-           (g.host && g.resync.hostLoadIssued && !g.resync.hostLoaded);
+    return !g.load.ready || (!HostRole() && g.resync.clientPhase == State::Resync::ClientPhase::Loading) ||
+           (HostRole() && g.resync.hostLoadIssued && !g.resync.hostLoaded);
 }
 
 char const* HostPartnerPauseNotYet(Peer const& p) {
     bool brake = _stricmp(p.pause.remotePanel.c_str(), "CatchingUp") == 0;
-    if (!PlayerCouldPause()) return "our player couldn't pause here";
+    if (!heldleave::Stands() && !PlayerCouldPause()) return "our player couldn't pause here";
     if (!p.load.settled) return "a load or sync point here";
     if (brake && g.resync.phase != State::Resync::Phase::None) return "a resync (it releases the brake)";
     return nullptr;
 }
 
 Peer& PauseHolder() {
-    if (g.host) {
+    if (HostRole()) {
         for (Peer& p : g.peers)
-            if (p.conn && p.pause.remote && !HostPartnerPauseNotYet(p)) return p;
+            if (p.who().conn && p.pause.remote && !HostPartnerPauseNotYet(p)) return p;
         for (Peer& p : g.peers)
-            if (p.conn && p.pause.remote) return p;
+            if (p.who().conn && p.pause.remote) return p;
     }
     return Other();
 }
 
 bool PauseConnected() {
-    return g.host ? g.host->connectedPeers > 0 : g.clientWelcomed;
+    return HostRole() ? link::ConnectedCount(link::Listening()) > 0 : g.clientWelcomed;
 }
 
 bool ReplayAtHostPause() {
@@ -12803,15 +11187,15 @@ bool ReplayAtHostPause() {
 
 bool AllPlayersMenuOrWatching() {
     for (Peer const& p : g.peers)
-        if (p.conn && !(p.remote.id == 0 || p.pause.remoteWheel)) return false;
+        if (p.who().conn && !(p.remote.id == 0 || p.pause.remoteWheel)) return false;
     return true;
 }
 
 bool MenuDue(bool open) {
     if (!open) return false;
     if (!PauseConnected()) return true;
-    if (g.host)
-        return AllPlayersMenuOrWatching() || std::any_of(g.peers.begin(), g.peers.end(), [](Peer const& p) { return p.conn && p.pause.partnerHolds; });
+    if (HostRole())
+        return AllPlayersMenuOrWatching() || std::any_of(g.peers.begin(), g.peers.end(), [](Peer const& p) { return p.who().conn && p.pause.partnerHolds; });
     return Other().pause.remote && Other().pause.remoteUnit == proto::PausedUnit::Wheels && lockstep::Driven() && ReplayAtHostPause() && !lockstep::Stalled();
 }
 
@@ -12837,9 +11221,9 @@ bool MenuPauseResolve() {
     return true;
 }
 
-bool MenuPauseScriptOverride(UObject* self, FFrame* stack, void* result) {
+bool MenuPauseScriptOverride(UObject* self, FFrame* stack, void*  ) {
     if (!g_menuPause.pauseGame || stack->Node != g_menuPause.pauseGame) return false;
-    if ((!g.host && !g.client) || !stack->Locals || !self->IsA(AWorldInfo::StaticClass())) return false;
+    if ((!HostRole() && !PlayerRole()) || !stack->Locals || !self->IsA(AWorldInfo::StaticClass())) return false;
     UStruct* caller = stack->PreviousFrame ? stack->PreviousFrame->Node : nullptr;
     int which = -1;
     for (int i = 0; i < 6 && caller; ++i)
@@ -12854,7 +11238,7 @@ bool MenuPauseScriptOverride(UObject* self, FFrame* stack, void* result) {
         if (due && !world->bPlayersOnly) world->bPlayersOnly = 1, g.pause.ours = true;
     } else if (g.pause.ours) {
         APlayerController* pc = LocalPlayerController();
-        if (g.host && g.pause.applied && g.pause.form == State::Pause::Form::Menu && pc) {
+        if (HostRole() && g.pause.applied && g.pause.form == State::Pause::Form::Menu && pc) {
             world->Pauser = pc->PlayerReplicationInfo, g.pause.form = State::Pause::Form::Pauser;
             Log("net pause: the client's pause goes on as Pauser at our %s's close", menu);
         }
@@ -12884,15 +11268,15 @@ void LogPauseSent(proto::PauseState const& m, char const* to, char const* relay)
 void HostSendPauses(proto::PauseState const& own, bool owed) {
     bool const several = PlayersIn() > 1;
     for (Peer& q : g.peers) {
-        if (!q.conn) continue;
-        proto::PauseState m = HostReportFor(q, own, g.pause.stallApplied);
+        if (!q.who().conn) continue;
+        proto::PauseState m = HostReportFor(q, own, g.pause.stallApplied || heldleave::Stands());
         if (SameReport(m, q.pause.sent) && !owed) continue;
         if (m.paused && q.pause.sent.paused) {
             proto::PauseState a = m;
             a.activity = q.pause.sent.activity;
             if (SameReport(a, q.pause.sent)) m.kismetWorld = q.pause.sent.kismetWorld, m.pass = q.pause.sent.pass;
         }
-        Send(q.conn, m);
+        SendMsg(q.who().conn, m);
         q.pause.sent = m;
         ++g.pause.sent;
         std::string const to = several ? " to player " + std::to_string(q.slot + 1) : std::string();
@@ -12924,13 +11308,13 @@ proto::PauseState HostReportFor(Peer const& q, proto::PauseState const& own, boo
         return m;
     }
     for (Peer const& p : g.peers) {
-        if (&p == &q || !p.conn) continue;
-        bool const holds = p.pause.partnerHolds, silent = stallHolds && p.stall.held;
+        if (&p == &q || !p.who().conn) continue;
+        bool const holds = p.pause.partnerHolds, silent = stallHolds && silence::Of(p.slot).held;
         if (!holds && !silent) continue;
         m.paused = true, m.by = static_cast<uint8_t>(p.slot), m.unit = proto::PausedUnit::None, m.opener = 0;
         m.mode = holds ? p.pause.remoteMode : 0;
         m.panel = holds ? p.pause.remotePanel : "NotResponding";
-        if (!holds && p.stall.deadlineMs > NowMs()) m.countdownMs = static_cast<uint32_t>(p.stall.deadlineMs - NowMs());
+        if (!holds && silence::Of(p.slot).deadlineMs > NowMs()) m.countdownMs = static_cast<uint32_t>(silence::Of(p.slot).deadlineMs - NowMs());
         return m;
     }
     return m;
@@ -12942,10 +11326,10 @@ void PauseTick() {
     if (!world) return;
     bool connected = PauseConnected();
 
-    if (!g.host && Other().pause.remote && Other().pause.remoteUnit == proto::PausedUnit::Menu) screens::HostMenuUp(Other().pause.remoteOpener, Other().pause.remotePanel.c_str());
-    if (!g.host && Other().pause.remote && Other().pause.remoteUnit == proto::PausedUnit::Screen) screens::HostMenuUp(0, "PartySelect");
+    if (!HostRole() && Other().pause.remote && Other().pause.remoteUnit == proto::PausedUnit::Menu) screens::HostMenuUp(Other().pause.remoteOpener, Other().pause.remotePanel.c_str());
+    if (!HostRole() && Other().pause.remote && Other().pause.remoteUnit == proto::PausedUnit::Screen) screens::HostMenuUp(0, "PartySelect");
 
-    bool const session = g.host || g.client;
+    bool const session = HostRole() || PlayerRole();
     if (g.pause.ours && !world->bPlayersOnly) {
         g.pause.ours = false;
         Log("net pause: our menu's hold was cleared by another writer (players-only 0 with ours set): ours dropped, the rule applies anew");
@@ -12957,7 +11341,7 @@ void PauseTick() {
         menu = ReadOurMenu(pc);
     }
     if (!menu.current && !menu.covered) g.pause.wasCovered = false;
-    if (!g.host && connected && Other().pause.remote && Other().pause.remoteUnit != proto::PausedUnit::Wheels && menu.current) {
+    if (!HostRole() && connected && Other().pause.remote && Other().pause.remoteUnit != proto::PausedUnit::Wheels && menu.current) {
         if (char const* closed = CloseMenuNow("the host's pause")) Log("net pause: our %s closed at the host's pause", closed);
         menu = ReadOurMenu(pc);
     }
@@ -12965,60 +11349,61 @@ void PauseTick() {
         if (char const* closed = CloseMenuNow("the partner isn't responding")) Log("net pause: our %s closed at the silent-partner pause", closed);
         menu = ReadOurMenu(pc);
     }
-    if (!g.host && Other().pause.remote && Other().pause.remoteUnit == proto::PausedUnit::Wheels && !menu.current && !g.pause.wheelsIgnoredLogged) {
+    if (!HostRole() && Other().pause.remote && Other().pause.remoteUnit == proto::PausedUnit::Wheels && !menu.current && !g.pause.wheelsIgnoredLogged) {
         g.pause.wheelsIgnoredLogged = true;
         Log("net pause: the host's both-menus hold ignored: our menu isn't open");
     }
     if (!(Other().pause.remote && Other().pause.remoteUnit == proto::PausedUnit::Wheels)) g.pause.wheelsIgnoredLogged = false;
-    if (session && menu.current && world->bPlayersOnly && !g.pause.ours && !(!g.host && (lockstep::PlayersOnlyByReplay() || screens::HoldsUs()))) {
+    if (session && menu.current && world->bPlayersOnly && !g.pause.ours && !(!HostRole() && (lockstep::PlayersOnlyByReplay() || screens::HoldsUs()))) {
         g.pause.ours = true;
         Log("net pause: our open %s's players-only from before the session adopted as our hold", MenuName(menu.current));
     }
-    if (g.host)
-        for (Peer& p : g.peers) p.pause.partnerHolds = connected && p.conn && p.pause.remote && !PauseLoading() && !HostPartnerPauseNotYet(p);
+    if (HostRole())
+        for (Peer& p : g.peers) p.pause.partnerHolds = connected && p.who().conn && p.pause.remote && !PauseLoading() && !HostPartnerPauseNotYet(p);
     if (session) {
         bool const due = MenuDue(menu.current != 0);
         if (due && !world->bPlayersOnly) {
             world->bPlayersOnly = 1, g.pause.ours = true;
             uint8_t replayedWorld = 0;
             uint32_t replayed = 0;
-            if (!g.host) lockstep::ReplayedPass(&replayedWorld, &replayed);
+            if (!HostRole()) lockstep::ReplayedPass(&replayedWorld, &replayed);
             uint32_t kismetWorld = 0, pass = 0;
             bool inPass = false;
-            if (g.host) rec::Position(&kismetWorld, &pass, &inPass);
+            if (HostRole()) rec::Position(&kismetWorld, &pass, &inPass);
             Log("net pause: our %s holds the world now (%s): our pass %u of world %u, the host's %u of world %u", MenuName(menu.current),
-                !connected ? "alone" : !g.host ? "both menus open: at the host's pass" : AllPlayersMenuOrWatching() ? "every player's menu open or watching" : "a player's pause",
-                g.host ? pass : replayed, g.host ? kismetWorld : static_cast<uint32_t>(replayedWorld), g.host ? pass : Other().pause.remotePass,
-                g.host ? kismetWorld : static_cast<uint32_t>(Other().pause.remoteKismetWorld));
+                !connected ? "alone" : !HostRole() ? "both menus open: at the host's pass" : AllPlayersMenuOrWatching() ? "every player's menu open or watching" : "a player's pause",
+                HostRole() ? pass : replayed, HostRole() ? kismetWorld : static_cast<uint32_t>(replayedWorld), HostRole() ? pass : Other().pause.remotePass,
+                HostRole() ? kismetWorld : static_cast<uint32_t>(Other().pause.remoteKismetWorld));
         } else if (g.pause.ours && !due) {
             world->bPlayersOnly = 0, g.pause.ours = false;
             Log("net pause: our %s's hold lifted (the rule no longer holds the world)", MenuName(menu.current));
         }
     }
 
-    bool local = world->bPlayersOnly && !g.pause.ours && !(g.host && AnyUseFroze()) &&
-                 !(!g.host && (lockstep::PlayersOnlyByReplay() || screens::HoldsUs()));
+    bool const asking = heldleave::Holds();
+    bool local = world->bPlayersOnly && !g.pause.ours && !asking && !(HostRole() && AnyUseFroze()) &&
+                 !(!HostRole() && (lockstep::PlayersOnlyByReplay() || screens::HoldsUs()));
     uint8_t mode = 0;
     std::string panel;
     if (local) PauseReason(pc, &mode, &panel);
-    bool ownGameOver = local && !g.host && _stricmp(panel.c_str(), "GameOver") == 0;
+    bool ownGameOver = local && !HostRole() && _stricmp(panel.c_str(), "GameOver") == 0;
     if (ownGameOver) local = false, mode = 0, panel.clear();
     bool sendPaused = local;
-    if (g.host && kismetbox::CreditsRunning()) sendPaused = false, mode = 0, panel.clear();
-    if (!g.host) ClientBrakeTick();
-    if (!g.host && Other().brake.asking && !local) sendPaused = true, mode = 0, panel = "CatchingUp";
-    bool ownLoadHold = g.host && g.resync.ownLoad &&
+    if (HostRole() && kismetbox::CreditsRunning()) sendPaused = false, mode = 0, panel.clear();
+    brake::Tick();
+    if (!HostRole() && brake::Now().asking && !local) sendPaused = true, mode = 0, panel = "CatchingUp";
+    bool ownLoadHold = HostRole() && g.resync.ownLoad &&
                        (g.resync.phase == State::Resync::Phase::WaitAble || g.resync.phase == State::Resync::Phase::Saving);
     if (ownLoadHold && !local) sendPaused = true, mode = 0, panel = "Resync";
     uint8_t unitWorld = 0;
     uint32_t unitPass = 0, unitOpener = 0;
-    proto::PausedUnit unit = g.host && local ? screens::HostPausedUnit(&unitWorld, &unitPass, &unitOpener) : proto::PausedUnit::None;
-    if (g.host && g.pause.ours && !local && AllPlayersMenuOrWatching()) {
+    proto::PausedUnit unit = HostRole() && local ? screens::HostPausedUnit(&unitWorld, &unitPass, &unitOpener) : proto::PausedUnit::None;
+    if (HostRole() && g.pause.ours && !local && AllPlayersMenuOrWatching()) {
         sendPaused = true;
         PauseReason(pc, &mode, &panel);
-        if (std::any_of(g.peers.begin(), g.peers.end(), [](Peer const& p) { return p.conn && p.pause.remoteWheel; })) unit = proto::PausedUnit::Wheels;
+        if (std::any_of(g.peers.begin(), g.peers.end(), [](Peer const& p) { return p.who().conn && p.pause.remoteWheel; })) unit = proto::PausedUnit::Wheels;
     }
-    if (g.host && local && unit == proto::PausedUnit::None) unit = kismetbox::HostPausedUnit(&unitWorld, &unitPass);
+    if (HostRole() && local && unit == proto::PausedUnit::None) unit = kismetbox::HostPausedUnit(&unitWorld, &unitPass);
     if (unit == proto::PausedUnit::None) unitWorld = 0, unitPass = 0;
     if (unit == proto::PausedUnit::Menu)
         if (UBioSFPanel* top = screens::HostPanel(); top && top->nmTag.GetName()) panel = top->nmTag.GetName();
@@ -13031,7 +11416,7 @@ void PauseTick() {
     proto::PartnerActivity const activity = hackwatch::OwnPanelUp() ? proto::PartnerActivity::Hacking
                                             : loot::OwnScreenUp()   ? proto::PartnerActivity::Looting
                                                                     : proto::PartnerActivity::None;
-    if (g.host && g_testPauseSkip && kismetbox::HostBoxAnswers() != g_testPauseSkipAnswers) {
+    if (HostRole() && g_testPauseSkip && kismetbox::HostBoxAnswers() != g_testPauseSkipAnswers) {
         g_testPauseSkipLeft = std::exchange(g_testPauseSkip, 0u);
         Log("net test: our box answered: our next %u pause ticks send no report", g_testPauseSkipLeft);
     }
@@ -13041,7 +11426,7 @@ void PauseTick() {
                               (sendPaused && (mode != g.pause.localMode || panel != g.pause.localPanel || unit != g.pause.localUnit ||
                                               unitOpener != g.pause.localOpener || unitWorld != g.pause.localUnitWorld || unitPass != g.pause.localUnitPass));
     bool const ownDue = pauseChanged || activity != g.pause.localActivity || g.pause.activityOwed;
-    if (connected && !skipReport && (ownDue || g.host)) {
+    if (connected && !skipReport && (ownDue || HostRole())) {
         bool const owed = g.pause.activityOwed;
         if (ownDue) {
             g.pause.localSent = sendPaused, g.pause.localMode = mode, g.pause.localPanel = panel, g.pause.localUnit = unit, g.pause.localOpener = unitOpener;
@@ -13056,15 +11441,15 @@ void PauseTick() {
         m.unit = sendPaused ? unit : proto::PausedUnit::None;
         m.opener = m.unit == proto::PausedUnit::Menu ? unitOpener : 0;
         uint32_t kismetWorld = 0;
-        if (bool inPass = false; g.host && rec::Position(&kismetWorld, &m.pass, &inPass)) m.kismetWorld = static_cast<uint8_t>(kismetWorld);
+        if (bool inPass = false; HostRole() && rec::Position(&kismetWorld, &m.pass, &inPass)) m.kismetWorld = static_cast<uint8_t>(kismetWorld);
         if (m.unit != proto::PausedUnit::None && m.unit != proto::PausedUnit::Wheels) m.kismetWorld = unitWorld, m.pass = unitPass;
-        if (g.host) {
+        if (HostRole()) {
             HostSendPauses(m, owed);
         } else {
             lockstep::ReplayedPass(&m.kismetWorld, &m.pass);
             if (!pauseChanged && sendPaused) m.kismetWorld = g.pause.sentKismetWorld, m.pass = g.pause.sentPass;
             g.pause.sentKismetWorld = m.kismetWorld, g.pause.sentPass = m.pass;
-            Send(g.clientToHost, m);
+            SendMsg(link::ToHost(), m);
             ++g.pause.sent;
             LogPauseSent(m, "", "");
             if (pauseChanged && !sendPaused) ControlsWatch("our pause's end");
@@ -13074,8 +11459,8 @@ void PauseTick() {
     bool loading = PauseLoading();
     char const* notYet = nullptr;
     Peer& pp = PauseHolder();
-    bool const wheels = pp.pause.remote && !g.host && pp.pause.remoteUnit == proto::PausedUnit::Wheels;
-    bool const unitPause = pp.pause.remote && !g.host && pp.pause.remoteUnit != proto::PausedUnit::None && !wheels && lockstep::Driven();
+    bool const wheels = pp.pause.remote && !HostRole() && pp.pause.remoteUnit == proto::PausedUnit::Wheels;
+    bool const unitPause = pp.pause.remote && !HostRole() && pp.pause.remoteUnit != proto::PausedUnit::None && !wheels && lockstep::Driven();
     bool unitHold = false;
     if (unitPause) {
         uint8_t replayedWorld = 0;
@@ -13101,20 +11486,22 @@ void PauseTick() {
             Diverged("the host's paused unit isn't held here by a copy of its UI");
         }
     }
-    if (pp.pause.remote && !g.host && lockstep::Driven() && !unitPause && !wheels) {
+    g.pause.unitHold = unitHold;
+    if (pp.pause.remote && !HostRole() && lockstep::Driven() && !unitPause && !wheels) {
         uint8_t replayedWorld = 0;
         uint32_t replayed = 0;
         bool there = lockstep::ReplayedPass(&replayedWorld, &replayed) && replayedWorld == pp.pause.remoteKismetWorld && replayed >= pp.pause.remotePass;
-        if (!there && !lockstep::Stalled()) notYet = "our replay hasn't run the host's pass yet";
+        bool const relayedBrake = pp.pause.remoteBy != 0 && _stricmp(pp.pause.remotePanel.c_str(), "CatchingUp") == 0;
+        if (relayedBrake ? (!there || brake::Now().asking) : (!there && !lockstep::Stalled())) notYet = "our replay hasn't run the host's pass yet";
     }
-    if (pp.pause.remote && g.host) notYet = HostPartnerPauseNotYet(pp);
+    if (pp.pause.remote && HostRole()) notYet = HostPartnerPauseNotYet(pp);
     if (pp.pause.remote && notYet && !g.pause.waitingLogged) {
         g.pause.waitingLogged = true;
-        Log("net pause: the %s's pause not applied yet: %s", g.host ? "client" : "host", notYet);
+        Log("net pause: the %s's pause not applied yet: %s", HostRole() ? "client" : "host", notYet);
     }
-    bool want = connected && !loading && pp.pause.remote && !local && !ownGameOver && !wheels && (unitPause ? unitHold : !notYet) &&
-                !(!g.host && screens::HoldsUs());
-    bool const menuForm = want && g.host && menu.current && g.pause.ours;
+    bool want = connected && !loading && pp.pause.remote && !local && !asking && !ownGameOver && !wheels && (unitPause ? unitHold : !notYet) &&
+                !(!HostRole() && screens::HoldsUs());
+    bool const menuForm = want && HostRole() && menu.current && g.pause.ours;
     if (menuForm) {
         if (!g.pause.applied || g.pause.form != State::Pause::Form::Menu) {
             if (g.pause.applied && world->Pauser == pc->PlayerReplicationInfo) world->Pauser = nullptr;
@@ -13127,20 +11514,20 @@ void PauseTick() {
         g.pause.applied = true;
         uint8_t replayedWorld = 0;
         uint32_t replayed = 0;
-        if (!g.host && lockstep::ReplayedPass(&replayedWorld, &replayed))
+        if (!HostRole() && lockstep::ReplayedPass(&replayedWorld, &replayed))
             Log("net pause: the host's pause applied here at our replayed pass %u of world %u (the host paused after pass %u of world %u)", replayed,
                 replayedWorld, pp.pause.remotePass, pp.pause.remoteKismetWorld);
-        else Log("net pause: the %s's pause applied here", g.host ? "client" : "host");
+        else Log("net pause: the %s's pause applied here", HostRole() ? "client" : "host");
     } else if (want && g.pause.applied && g.pause.form == State::Pause::Form::Menu) {
         g.pause.form = State::Pause::Form::Pauser;
     } else if (!want && g.pause.applied) {
         if (g.pause.form == State::Pause::Form::Pauser && world->Pauser == pc->PlayerReplicationInfo && !g.pause.stallApplied) world->Pauser = nullptr;
         g.pause.applied = false;
-        Log("net pause: the %s's pause lifted here", g.host ? "client" : "host");
+        Log("net pause: the %s's pause lifted here", HostRole() ? "client" : "host");
     }
 
     constexpr bool kStallInScenes = true;
-    bool const stallWant = AnyStallHeld() && connected && !loading && !local && !ownGameOver && !(!g.host && screens::HoldsUs()) &&
+    bool const stallWant = AnyStallHeld() && connected && !loading && !local && !asking && !ownGameOver && !(!HostRole() && screens::HoldsUs()) &&
                            (kStallInScenes || !InTalkOrCutscene());
     if (stallWant && !g.pause.stallApplied) {
         bool const already = world->Pauser != nullptr;
@@ -13157,17 +11544,13 @@ void PauseTick() {
     }
 }
 
-netsim::Sim g_netSim;
-
 unsigned g_sceneHoldFrames = 0;
 
-double g_orderedHoldMs = 0, g_orderedHoldUntil = 0;
-
-unsigned SceneHoldFor(ENetHost* h, ENetEvent const& e) {
-    if (!g_sceneHoldFrames || h != g.client || e.type != ENET_EVENT_TYPE_RECEIVE || e.channelID != static_cast<uint8_t>(proto::Channel::Ordered) ||
+unsigned SceneHoldFor(link::Host h, link::Event const& e) {
+    if (!g_sceneHoldFrames || h != link::Connecting() || e.type != link::EventType::Receive || e.channelID != static_cast<uint8_t>(proto::Channel::Ordered) ||
         !e.packet)
         return 0;
-    proto::EnvelopeReader envelope(e.packet->data, e.packet->dataLength);
+    proto::EnvelopeReader envelope(e.packet.data(), e.packet.size());
     uint8_t kind = 0;
     uint8_t const* payload = nullptr;
     size_t length = 0;
@@ -13182,17 +11565,14 @@ unsigned SceneHoldFor(ENetHost* h, ENetEvent const& e) {
     return frames;
 }
 
-unsigned PingMs(ENetPeer const* peer) {
-    netsim::Conditions const& c = g_netSim.Get();
-    return peer ? peer->roundTripTime + static_cast<unsigned>(2 * (c.baseMs + c.jitterMs)) : 0;
-}
+unsigned PingMs(link::Conn peer) { return inbox::RoundTripMs(peer); }
 
 struct LinkWatch {
-    ENetPeer const* peer = nullptr;
+    link::Conn peer = nullptr;
     double sinceMs = 0;
     uint32_t epoch = 0, sent = 0, lost = 0;
     uint64_t sentCommands = 0, resends = 0, resendsTotal = 0;
-    uint32_t lowestThrottle = ENET_PEER_PACKET_THROTTLE_SCALE, worstRtt = 0;
+    uint32_t lowestThrottle = link::kThrottleScale, worstRtt = 0;
     uint32_t datagramsOut = 0, datagramsIn = 0;
     unsigned snapshotsOut = 0, snapshotsIn = 0;
     double lastServiceMs = 0, longestGapMs = 0;
@@ -13205,10 +11585,10 @@ struct LinkWatch {
 LinkWatch g_hostLink, g_clientLink;
 constexpr size_t kHeldQueue = 50;
 
-LinkWatch& LinkOf(ENetHost const* h) {
-    return h == g.host ? g_hostLink : g_clientLink;
+LinkWatch& LinkOf(link::Host h) {
+    return h == link::Listening() ? g_hostLink : g_clientLink;
 }
-void LinkSnapshotOut(ENetHost const* h) {
+void LinkSnapshotOut(link::Host h) {
     ++LinkOf(h).snapshotsOut;
 }
 void LinkPassQueued() {
@@ -13219,290 +11599,120 @@ void LinkPassFlushed() {
     if (w.passQueuedMs) w.sendWaitMs.push_back(static_cast<float>(NowMs() - w.passQueuedMs)), w.passQueuedMs = 0;
 }
 
-constexpr unsigned kCopiesEach = 2;
-constexpr double kCopyGapMs = 8;
-unsigned g_copiesSent = 0, g_copiedPackets = 0;
-uint64_t g_copiedBytes = 0;
-
-uint64_t PacketHash(uint8_t const* data, size_t size) {
-    uint64_t h = 1469598103934665603ull;
-    for (size_t i = 0; i < size; ++i) h = (h ^ data[i]) * 1099511628211ull;
-    return h;
+bool CopiesOrderedArrived(link::Event const& e) {
+    copies::Arrived const a = copies::Original(e.packet.data(), e.packet.size(), NowMs());
+    if (a.diverged) ladder::Diverged(a.diverged);
+    return a.handle;
 }
 
-void CopiesNote(ENetPeer* peer, std::vector<uint8_t> const& bytes) {
-    CopiesOut& c = g.copiesOut[peer];
-    if (c.connectID != peer->connectID) c = {}, c.connectID = peer->connectID;
-    uint32_t number = c.next++;
-    if (bytes.size() <= proto::kMaxCopiedPacket) c.recent.push_back({number, bytes, NowMs(), 0});
+void CopiesDrain(link::Conn peer, double now) {
+    std::vector<uint8_t> bytes;
+    while (copies::Next(bytes, NowMs())) handshake::PlayerPacket(peer, static_cast<uint8_t>(proto::Channel::Ordered), bytes.data(), bytes.size(), now);
 }
 
-void CopiesSend(double now) {
-    for (auto it = g.copiesOut.begin(); it != g.copiesOut.end();) {
-        auto* peer = const_cast<ENetPeer*>(it->first);
-        CopiesOut& c = it->second;
-        if (peer->state != ENET_PEER_STATE_CONNECTED || peer->connectID != c.connectID) {
-            it = g.copiesOut.erase(it);
-            continue;
-        }
-        Peer const* const player = PeerOf(peer);
-        if (g_copiesForced == 0 || (g_copiesForced < 0 && !(player && player->lossOut.copying))) {
-            c.recent.clear();
-            ++it;
-            continue;
-        }
-        proto::Copies m;
-        size_t bytes = 16;
-        for (CopiesOut::Recent& r : c.recent) {
-            if (r.copies >= kCopiesEach || now - r.lastMs < kCopyGapMs) continue;
-            size_t cost = r.packet.size() + 8;
-            if (m.packets.size() == proto::kMaxCopies || bytes + cost > proto::kUnreliableBudget) break;
-            m.packets.push_back({r.number, r.packet}), bytes += cost;
-            ++r.copies, r.lastMs = now;
-        }
-        while (!c.recent.empty() && c.recent.front().copies >= kCopiesEach) c.recent.pop_front();
-        if (!m.packets.empty()) {
-            if (size_t sent = Send(peer, m)) ++g_copiesSent, g_copiedPackets += static_cast<unsigned>(m.packets.size()), g_copiedBytes += sent;
-        }
-        ++it;
-    }
+link::Conn LinkPeer(link::Host h) {
+    link::Conn peer = h == link::Listening() ? Other().who().conn : h == link::Connecting() ? link::ToHost() : nullptr;
+    return peer && link::Connected(peer) ? peer : nullptr;
 }
 
-bool CopiesOrderedArrived(ENetEvent const& e) {
-    CopiesIn& c = g.copiesIn;
-    uint32_t number = c.fromEnet++;
-    if (number >= c.next) {
-        if (number > c.next) {
-            Log("net client: WARNING channel 1's packet %u came with %u next: the copies' numbers disagree; copies not taken any more", number,
-                c.next);
-            c.off = true;
-            ClientDiverged("the host's copies' numbers disagree with ENet's order");
-        }
-        c.next = number + 1;
-        c.ahead.erase(c.ahead.begin(), c.ahead.upper_bound(number));
-        return true;
-    }
-    while (!c.taken.empty() && c.taken.front().number < number) c.taken.pop_front();
-    if (!c.taken.empty() && c.taken.front().number == number) {
-        double gained = NowMs() - c.taken.front().ms;
-        c.gainedSum += gained, c.gainedMax = std::max(c.gainedMax, gained), ++c.gained;
-        if (c.taken.front().hash != PacketHash(e.packet->data, e.packet->dataLength) && !c.off) {
-            Log("net client: WARNING channel 1's packet %u differs from its copy: the copies' numbers disagree; copies not taken any more", number);
-            c.off = true;
-            ClientDiverged("a copy of the host's packet we applied differs from ENet's original");
-        }
-        c.taken.pop_front();
-    }
-    return false;
-}
-
-void CopiesDrain(ENetPeer* peer, double now) {
-    CopiesIn& c = g.copiesIn;
-    while (!c.off && !c.ahead.empty() && c.ahead.begin()->first == c.next) {
-        std::vector<uint8_t> bytes = std::move(c.ahead.begin()->second);
-        c.ahead.erase(c.ahead.begin());
-        ENetPacket* packet = enet_packet_create(bytes.data(), bytes.size(), ENET_PACKET_FLAG_RELIABLE);
-        if (!packet) return;
-        c.taken.push_back({c.next, PacketHash(bytes.data(), bytes.size()), NowMs()});
-        if (c.taken.size() > 4096) c.taken.pop_front();
-        ++c.next, ++c.takenCount, ++c.takenTotal;
-        ENetEvent e{};
-        e.type = ENET_EVENT_TYPE_RECEIVE;
-        e.peer = peer;
-        e.channelID = static_cast<uint8_t>(proto::Channel::Ordered);
-        e.packet = packet;
-        ReceivePacket(e, false, now);
-        enet_packet_destroy(packet);
-    }
-}
-
-ENetPeer const* LinkPeer(ENetHost const* h) {
-    ENetPeer const* peer = h == g.host ? Other().conn : h == g.client ? g.clientToHost : nullptr;
-    return peer && peer->state == ENET_PEER_STATE_CONNECTED ? peer : nullptr;
-}
-
-void LinkSample(ENetHost const* h, double now) {
+void LinkSample(link::Host h, double now) {
     LinkWatch& w = LinkOf(h);
-    ENetPeer const* peer = LinkPeer(h);
+    link::Conn peer = LinkPeer(h);
     if (peer != w.peer) {
         uint64_t total = w.resendsTotal;
         w = {};
         w.resendsTotal = total, w.peer = peer, w.sinceMs = now, w.nextLineMs = now + 1000;
-        if (peer) w.epoch = peer->packetLossEpoch, w.sent = peer->packetsSent, w.lost = peer->packetsLost;
-        w.datagramsOut = h->totalSentPackets, w.datagramsIn = h->totalReceivedPackets, w.lastServiceMs = now;
+        if (peer) {
+            link::PeerStats const ps = link::StatsOf(peer);
+            w.epoch = ps.lossEpoch, w.sent = ps.packetsSent, w.lost = ps.packetsLost;
+        }
+        link::HostStats const hs = link::StatsOf(h);
+        w.datagramsOut = hs.datagramsOut, w.datagramsIn = hs.datagramsIn, w.lastServiceMs = now;
         w.passQueuedMs = 0;
         return;
     }
     if (!peer) return;
-    bool folded = w.epoch && peer->packetLossEpoch != w.epoch;
-    uint32_t sent = folded ? peer->packetsSent : peer->packetsSent - w.sent, lost = folded ? peer->packetsLost : peer->packetsLost - w.lost;
+    link::PeerStats const ps = link::StatsOf(peer);
+    bool folded = w.epoch && ps.lossEpoch != w.epoch;
+    uint32_t sent = folded ? ps.packetsSent : ps.packetsSent - w.sent, lost = folded ? ps.packetsLost : ps.packetsLost - w.lost;
     w.sentCommands += sent, w.resends += lost, w.resendsTotal += lost;
-    w.epoch = peer->packetLossEpoch, w.sent = peer->packetsSent, w.lost = peer->packetsLost;
-    w.lowestThrottle = std::min(w.lowestThrottle, peer->packetThrottle);
-    if (now - w.sinceMs >= 1000) w.worstRtt = std::max(w.worstRtt, peer->roundTripTime);
+    w.epoch = ps.lossEpoch, w.sent = ps.packetsSent, w.lost = ps.packetsLost;
+    w.lowestThrottle = std::min(w.lowestThrottle, ps.throttle);
+    if (now - w.sinceMs >= 1000) w.worstRtt = std::max(w.worstRtt, ps.rttMs);
 }
 
-void LinkLine(ENetHost const* h, double now) {
+void LinkLine(link::Host h, double now) {
     LinkWatch& w = LinkOf(h);
-    ENetPeer const* peer = w.peer;
+    link::Conn peer = w.peer;
     if (!peer || now < w.nextLineMs) return;
     w.nextLineMs = now + 1000;
-    uint32_t window = std::max(peer->packetThrottle * peer->windowSize / ENET_PEER_PACKET_THROTTLE_SCALE, peer->mtu);
+    link::PeerStats const ps = link::StatsOf(peer);
+    link::HostStats const hs = link::StatsOf(h);
+    uint32_t const window = ps.windowBytes;
     std::vector<float>& waits = w.sendWaitMs;
     std::sort(waits.begin(), waits.end());
     float waitP50 = waits.empty() ? 0 : waits[waits.size() / 2], waitMax = waits.empty() ? 0 : waits.back();
     Log("net link (%s): rtt %u±%u ms (worst %u), throttle %u/32 (lowest %u), resends %llu of %llu commands (%llu in all), loss %.2f %%, "
         "in flight %u of %u B in %zu commands, queued %zu reliable %zu other, datagrams out %u in %u, snapshots out %u in %u, "
         "longest service gap %.0f ms, %zu passes' records waited for our service p50 %.1f ms max %.1f",
-        h == g.host ? "the host's of the client" : "the client's of the host", peer->roundTripTime, peer->roundTripTimeVariance, w.worstRtt,
-        peer->packetThrottle, w.lowestThrottle, static_cast<unsigned long long>(w.resends), static_cast<unsigned long long>(w.sentCommands),
-        static_cast<unsigned long long>(w.resendsTotal), 100.0 * peer->packetLoss / static_cast<double>(ENET_PEER_PACKET_LOSS_SCALE), peer->reliableDataInTransit,
-        window, enet_list_size(const_cast<ENetList*>(&peer->sentReliableCommands)),
-        enet_list_size(const_cast<ENetList*>(&peer->outgoingSendReliableCommands)), enet_list_size(const_cast<ENetList*>(&peer->outgoingCommands)),
-        h->totalSentPackets - w.datagramsOut, h->totalReceivedPackets - w.datagramsIn, w.snapshotsOut, w.snapshotsIn, w.longestGapMs,
+        h == link::Listening() ? "the host's of the client" : "the client's of the host", ps.rttMs, ps.rttVarianceMs, w.worstRtt,
+        ps.throttle, w.lowestThrottle, static_cast<unsigned long long>(w.resends), static_cast<unsigned long long>(w.sentCommands),
+        static_cast<unsigned long long>(w.resendsTotal), ps.lossPercent, ps.inFlightBytes, window, ps.inFlightCommands, ps.queuedReliable,
+        ps.queuedOther, hs.datagramsOut - w.datagramsOut, hs.datagramsIn - w.datagramsIn, w.snapshotsOut, w.snapshotsIn, w.longestGapMs,
         waits.size(), waitP50, waitMax);
     waits.clear();
-    size_t queued = enet_list_size(const_cast<ENetList*>(&peer->outgoingSendReliableCommands));
-    if (h == g.host && queued >= kHeldQueue) {
+    size_t queued = ps.queuedReliable;
+    if (h == link::Listening() && queued >= kHeldQueue) {
         if (!w.heldSinceMs) {
-            if (peer->packetThrottle < ENET_PEER_PACKET_THROTTLE_SCALE)
+            if (ps.throttle < link::kThrottleScale)
                 Log("net host: WARNING the client's stream held by ENet's throttle: %zu reliable commands queued (throttle %u/32, %u of %u B in "
                     "flight)",
-                    queued, peer->packetThrottle, peer->reliableDataInTransit, window);
+                    queued, ps.throttle, ps.inFlightBytes, window);
             else
                 Log("net host: the client's stream queued behind ENet's window: %zu reliable commands (%u of %u B in flight)", queued,
-                    peer->reliableDataInTransit, window);
+                    ps.inFlightBytes, window);
             w.heldSinceMs = now;
         }
         w.heldMost = std::max(w.heldMost, queued);
-    } else if (h == g.host && w.heldSinceMs) {
+    } else if (h == link::Listening() && w.heldSinceMs) {
         Log("net host: the client's stream flows again after %.1f s (at most %zu reliable commands queued)", (now - w.heldSinceMs) / 1000,
             w.heldMost);
         w.heldSinceMs = 0, w.heldMost = 0;
     }
-    if (h == g.host) {
-        if (g_copiesSent)
-            Log("net copies (the host's): %u copy packets with %u copies (%.1f KB)", g_copiesSent, g_copiedPackets, g_copiedBytes / 1024.0);
-        g_copiesSent = g_copiedPackets = 0, g_copiedBytes = 0;
-    }
-    if (CopiesIn& c = g.copiesIn; h == g.client && (c.received || c.takenCount)) {
-        Log("net copies (the client's): %u copy packets, %u packets taken ahead of ENet (%u in all; its original came %.0f ms later on "
-            "average, at most %.0f), %u copies stale, %u dropped for a test hold%s",
-            c.received, c.takenCount, c.takenTotal, c.gained ? c.gainedSum / c.gained : 0.0, c.gainedMax, c.stale, c.held,
-            c.off ? "; copies off (their numbers disagreed)" : "");
-        c.received = c.takenCount = c.stale = c.held = c.gained = 0, c.gainedSum = c.gainedMax = 0;
-    }
+    if (h == link::Listening()) copies::LogHostLine();
+    if (h == link::Connecting()) copies::LogClientLine();
     w.sentCommands = w.resends = 0;
-    w.lowestThrottle = peer->packetThrottle, w.worstRtt = now - w.sinceMs >= 1000 ? peer->roundTripTime : 0;
-    w.datagramsOut = h->totalSentPackets, w.datagramsIn = h->totalReceivedPackets;
+    w.lowestThrottle = ps.throttle, w.worstRtt = now - w.sinceMs >= 1000 ? ps.rttMs : 0;
+    w.datagramsOut = hs.datagramsOut, w.datagramsIn = hs.datagramsIn;
     w.snapshotsOut = w.snapshotsIn = 0;
     w.longestGapMs = 0;
 }
 
-void Receive(ENetHost* h, std::deque<State::Received>& queue, netsim::Line& line) {
-    if (!h) return;
-    ENetEvent e;
-    {
-        double now = NowMs();
+class InboxGame final : public inbox::Game {
+    double NowMs() override { return OurClockMs(); }
+    void Servicing(link::Host h, double now) override {
         LinkWatch& w = LinkOf(h);
         if (w.lastServiceMs) w.longestGapMs = std::max(w.longestGapMs, now - w.lastServiceMs);
         w.lastServiceMs = now;
         if (w.passQueuedMs) w.sendWaitMs.push_back(static_cast<float>(now - w.passQueuedMs)), w.passQueuedMs = 0;
         LinkSample(h, now);
-        if (h == g.host) CopiesSend(now);
+        if (h == link::Listening()) copies::SendDue(now, [](link::Conn to, proto::Copies const& m) { return SendMsg(to, m); });
     }
-    for (int got; (got = enet_host_service(h, &e, 0)) != 0;) {
-        if (got < 0) {
-            static unsigned errors = 0;
-            if (errors++ < 5) Log("net: WARNING ENet's service failed (%s; %u so far)", h == g.host ? "the host's" : "the client's", errors);
-            break;
-        }
-        double now = NowMs();
-        LinkSample(h, now);
-        bool receive = e.type == ENET_EVENT_TYPE_RECEIVE;
-        bool heartbeat = receive && e.packet && e.packet->dataLength > proto::kEnvelopeHeader &&
-                         e.packet->data[proto::kEnvelopeHeader] == static_cast<uint8_t>(proto::MsgType::Heartbeat);
-        if (receive && e.channelID == static_cast<uint8_t>(proto::Channel::State) && !heartbeat) ++LinkOf(h).snapshotsIn;
-        netsim::Kind kind = e.type == ENET_EVENT_TYPE_CONNECT                                             ? netsim::Kind::Connect
-                            : receive && e.channelID == static_cast<uint8_t>(proto::Channel::State)  ? netsim::Kind::State
-                            : receive && e.channelID == static_cast<uint8_t>(proto::Channel::Bulk)   ? netsim::Kind::Bulk
-                            : receive && e.channelID == static_cast<uint8_t>(proto::Channel::Copies) ? netsim::Kind::Copy
-                                                                                                      : netsim::Kind::Ordered;
-        if (kind == netsim::Kind::Copy && h == g.client &&
-            (g_orderedHoldMs > 0 || g_orderedHoldUntil > now || g_sceneHoldFrames ||
-             std::any_of(queue.begin(), queue.end(), [](State::Received const& q) { return q.holdFrames > 0; }))) {
-            ++g.copiesIn.held;
-            enet_packet_destroy(e.packet);
-            continue;
-        }
-        unsigned fragments = 1;
-        if (e.type == ENET_EVENT_TYPE_RECEIVE && e.packet && e.peer) {
-            size_t length = e.peer->mtu - sizeof(ENetProtocolHeader) - sizeof(ENetProtocolSendFragment) - (h->checksum ? sizeof(enet_uint32) : 0);
-            if (e.packet->dataLength > length) fragments = static_cast<unsigned>((e.packet->dataLength + length - 1) / length);
-        }
-        uint64_t arrival = 0;
-        unsigned hold = SceneHoldFor(h, e);
-        double release = g_netSim.Arrive(line, e.peer, kind, now, &arrival, fragments);
-        if (release < 0) {
-            if (e.type == ENET_EVENT_TYPE_RECEIVE && e.packet) enet_packet_destroy(e.packet);
-            continue;
-        }
-        if (kind == netsim::Kind::Ordered) {
-            if (receive && g_orderedHoldMs > 0) {
-                g_orderedHoldUntil = now + g_orderedHoldMs, g_orderedHoldMs = 0;
-                Log("net hold: our ordered channel held for %.0f ms from now (%s among it; snapshots go on)", g_orderedHoldUntil - now,
-                    h == g.client ? "the host's pass stream" : "player 2's asks and requests");
-            }
-            release = std::max(release, g_orderedHoldUntil);
-        }
-        auto at = queue.end();
-        while (at != queue.begin() && std::prev(at)->releaseMs > release) --at;
-        netsim::Line::Peer const& sim = line.peers[e.peer];
-        queue.insert(at, {e, now, release, kind, arrival, hold, 0, LinkDatagramsIn(h, e.peer), sim.lost + sim.resends});
+    void Sample(link::Host h, double now) override { LinkSample(h, now); }
+    void Snapshot(link::Host h) override { ++LinkOf(h).snapshotsIn; }
+    void Serviced(link::Host h, double now) override { LinkLine(h, now); }
+    bool HoldArmed() override { return g_sceneHoldFrames != 0; }
+    unsigned HoldFrames(link::Host h, link::Event const& e) override { return SceneHoldFor(h, e); }
+    unsigned FrameStarts() override { return g.frameStarts; }
+    void HoldEnds(unsigned dueAtStart, double sinceItCameMs) override {
+        Log("net hold: the host's story mode handled at our frame start %u (due at %u, %.0f ms after it came)", g.frameStarts, dueAtStart, sinceItCameMs);
     }
-    LinkLine(h, NowMs());
-}
-
-void Service(ENetHost* h, bool isHost, double now) {
-    auto& queue = isHost ? g.hostEvents : g.clientEvents;
-    auto& line = isHost ? g.hostLine : g.clientLine;
-    Receive(h, queue, line);
-    now = std::max(now, NowMs());
-    while (!queue.empty() && (isHost ? g.host : g.client) && queue.front().releaseMs <= now) {
-        if (State::Received& held = queue.front(); held.holdFrames) {
-            if (!held.holdUntil) held.holdUntil = g.frameStarts + held.holdFrames;
-            if (g.frameStarts < held.holdUntil) break;
-            Log("net hold: the host's story mode handled at our frame start %u (due at %u, %.0f ms after it came)", g.frameStarts,
-                held.holdUntil - held.holdFrames, now - held.atMs);
-            held.holdFrames = 0;
-        }
-        State::Received r = queue.front();
-        queue.pop_front();
-        g_eventAtMs = r.atMs, g_eventDatagramsIn = r.datagramsIn, g_eventSimulatedLost = r.simulatedLost, g_eventReleaseMs = r.releaseMs;
-        if (!g_netSim.Release(line, r.event.peer, r.kind, r.arrival)) {
-            if (r.event.packet) enet_packet_destroy(r.event.packet);
-            continue;
-        }
-        if (r.event.type == ENET_EVENT_TYPE_DISCONNECT) {
-            std::erase_if(queue, [&](State::Received& q) {
-                if (q.event.peer != r.event.peer || (q.kind != netsim::Kind::State && q.kind != netsim::Kind::Copy) || q.arrival > r.arrival)
-                    return false;
-                if (q.event.packet) enet_packet_destroy(q.event.packet);
-                return ++line.stats.stale, true;
-            });
-        }
-        if (isHost) HostHandle(r.event);
-        else ClientHandle(r.event, now);
+    void Handle(bool host, link::Event& e, double now) override {
+        if (host) HostHandle(e);
+        else ClientHandle(e, now);
     }
-}
-
-void DropReceived() {
-    for (auto* queue : {&g.hostEvents, &g.clientEvents}) {
-        for (State::Received& r : *queue)
-            if (r.event.type == ENET_EVENT_TYPE_RECEIVE && r.event.packet) enet_packet_destroy(r.event.packet);
-        queue->clear();
-    }
-}
+} g_inboxGame;
+[[maybe_unused]] bool const g_inboxGameSet = (inbox::SetGame(&g_inboxGame), true);
 
 }
 
@@ -13644,7 +11854,7 @@ void** g_profileSlot = nullptr;
 unsigned g_profileSavesBlocked = 0;
 
 bool ClientWorldIsHosts() {
-    return g_hostWorldKept || (!g.host && g.join.active && g.clientWelcomed);
+    return g_hostWorldKept || (!HostRole() && g.join.active && g.clientWelcomed);
 }
 
 bool g_profileSaveOwed = false;
@@ -13753,8 +11963,8 @@ unsigned g_saveBlocks = 0, g_loadBlocks = 0;
 
 uint32_t IsAbleToSaveHook(void* world, FString* reason) {
     loaderguard::Frame frame;
-    bool const session = !g.host && g.join.active && g.clientWelcomed;
-    if (!session && (g.host || !g_hostWorldKept)) return g_isAbleToSave(world, reason);
+    bool const session = !HostRole() && g.join.active && g.clientWelcomed;
+    if (!session && (HostRole() || !g_hostWorldKept)) return g_isAbleToSave(world, reason);
     if (session && reason) {
         std::wstring const why = names::Strip(text::W(text::Id::OnlyHostSaves, {names::Host()}));
         reason->~FString(), new (reason) FString(why.c_str());
@@ -13765,11 +11975,11 @@ uint32_t IsAbleToSaveHook(void* world, FString* reason) {
 
 void LoadHandleEventHook(void* handler, uint8_t command, void* arguments) {
     loaderguard::Frame frame;
-    if (!g.host && g.join.active && g.clientWelcomed && (command == 3 || command == 4 || command == 8)) {
+    if (!HostRole() && g.join.active && g.clientWelcomed && (command == 3 || command == 4 || command == 8)) {
         if (g_loadBlocks++ < 3)
             Log("net join: our load screen's %s blocked: only Shepard's player loads in a session", command == 3 ? "load" : "delete");
         if (command == 3) notice::Answer(text::W(text::Id::CantLoadSave), text::W(text::Id::OnlyHostLoads, {names::Host()}), notice::kShortMs);
-        else notice::Answer(text::W(text::Id::CantDeleteSave), text::W(text::Id::NotDuringSession), notice::kShortMs);
+        else notice::Answer(text::W(text::GameId::CantDeleteSave), text::W(text::GameId::NotDuringSession), notice::kShortMs);
         return;
     }
     g_loadHandleEvent(handler, command, arguments);
@@ -13794,8 +12004,8 @@ void SaveScreensUninstall() {
 }
 
 bool BlockScriptOverride(UObject* self, FFrame* stack, void*) {
-    if (g.host && stack->Node && g_blocks.looked && stack->Node == g_blocks.autoSave) HostGameAutoSaveStep();
-    if (g.host || !stack->Node || !g_blocks.looked) return false;
+    if (HostRole() && stack->Node && g_blocks.looked && stack->Node == g_blocks.autoSave) HostGameAutoSaveStep();
+    if (HostRole() || !stack->Node || !g_blocks.looked) return false;
     Blocks& b = g_blocks;
     UFunction* f = static_cast<UFunction*>(stack->Node);
     bool const saveStep = f == b.autoSave || (f == b.saveCharacter && !b.saveCharacterOff);
@@ -13845,7 +12055,7 @@ bool BlockScriptOverride(UObject* self, FFrame* stack, void*) {
         if (f == b.showSquadGui || f == b.showEquipmentGui)
             return once(16, "own key over the host's character screen, not shared here (nothing)"), true;
     }
-    if (f == b.miniGame) {
+    if (f == b.miniGame && !ownsteps::PlaysHere(self)) {
         auto* op = static_cast<USequenceOp*>(self);
         bool start = op->InputLinks.Count() > 0 && op->InputLinks.GetData()[0].bHasImpulse;
         bool stop = !start && op->InputLinks.Count() > 1 && op->InputLinks.GetData()[1].bHasImpulse;
@@ -13872,7 +12082,7 @@ bool BlockScriptOverride(UObject* self, FFrame* stack, void*) {
     if (f == b.optionsEvent && stack->Locals && *reinterpret_cast<uint8_t const*>(stack->Locals) == 39 &&
         static_cast<UBioSFHandler_PCOptions*>(self)->m_nGuiMode != kOptionsGuiCharacterCreation) {
         once(10, "Options page's tutorials reset (Shepard's player sets the tutorials)");
-        notice::Answer(text::W(text::Id::CantChangeTutorials), text::W(text::Id::OnlyHostChangesThem, {names::Host()}), notice::kShortMs);
+        notice::Answer(text::W(text::GameId::CantChangeTutorials), text::W(text::GameId::OnlyHostChangesThem, {names::Host()}), notice::kShortMs);
         return true;
     }
     if (f == b.areaTouch) return once(4, "touch of an area transition (the host travels; map changes: stage 5)"), true;
@@ -13887,8 +12097,8 @@ bool BlockScriptOverride(UObject* self, FFrame* stack, void*) {
 }
 
 bool ScriptOverride(UObject* self, FFrame* stack, void* result) {
-    return OwnTakeDamageNotRun(self, stack, result) || MenuPauseScriptOverride(self, stack, result) || BlockScriptOverride(self, stack, result) ||
-           ReplayScriptOverride(self, stack, result) ||
+    return ownsteps::ScriptOverride(self, stack, result) || OwnTakeDamageNotRun(self, stack, result) || MenuPauseScriptOverride(self, stack, result) || BlockScriptOverride(self, stack, result) ||
+           ReplayScriptOverride(self, stack, result) || DeathChoiceScriptOverride(self, stack, result) ||
            AimScriptOverride(self, stack, result) ||
            InteractionScriptOverride(self, stack, result) || VoidScriptOverride(self, stack, result);
 }
@@ -13928,17 +12138,9 @@ void AimNode(UObject* node, bool after) {
 namespace {
 
 bool CreateHost() {
-    static bool initialized = false;
-    if (!initialized) {
-        if (enet_initialize() != 0) return Log("net: enet_initialize failed"), false;
-        initialized = true;
-    }
-    ENetAddress address{};
-    address.host = ENET_HOST_ANY;
-    if (!g.anyInterface) enet_address_set_host(&address, "127.0.0.1");
-    address.port = g.port;
-    g.host = CreatedHost(enet_host_create(&address, 8, proto::kChannelCount, 0, 0));
-    if (!g.host) return Log("net: cannot listen on port %u (or the link's seal didn't start: the line before)", g.port), false;
+    link::SetFirstLook(reach::OnDatagram);
+    if (!link::Listen(g.port, g.anyInterface, 8, proto::kChannelCount))
+        return Log("net: cannot listen on port %u (or ENet or the link's seal didn't start: the line before)", g.port), false;
     g.running = true;
     g.startMs = NowMs();
     return true;
@@ -13946,13 +12148,13 @@ bool CreateHost() {
 
 }
 
-StartError g_startError = StartError::None;
+session::StartError g_startError = session::StartError::None;
 
-StartError LastStartError() {
+session::StartError LastStartError() {
     return g_startError;
 }
 
-bool StartRefused(StartError why, text::Id line, text::Id hint = text::Id::Count) {
+bool StartRefused(session::StartError why, text::Id line, text::Id hint = text::Id::Count) {
     g_startError = why;
     if (!MainMenuUp())
         notice::Ended(text::W(text::Id::CoopCouldntStart), text::W(line), notice::kEndedMs, hint == text::Id::Count ? std::wstring() : text::W(hint), "warn");
@@ -13963,34 +12165,34 @@ bool LoaderHooksHere() {
     HMODULE loader = GetModuleHandleW(MECOOP_LOADER_FILE);
     auto* hooks = loader ? reinterpret_cast<MECoopLoaderHooksFn*>(GetProcAddress(loader, MECOOP_LOADER_HOOKS)) : nullptr;
     if (!hooks) {
-        StartRefused(StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
+        StartRefused(session::StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
         return Log("net: WARNING the loader reports no hook status (older than this mod?): no session"), false;
     }
     auto* grenade = reinterpret_cast<MECoopLoaderGrenadeTargetFn*>(GetProcAddress(loader, MECOOP_LOADER_GRENADETARGET));
     if (!grenade || grenade() != 1) {
-        StartRefused(StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
+        StartRefused(session::StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
         return Log("net: WARNING the loader doesn't answer the grenade's interface (older than this mod, or its hook refused: loader.log): no session"),
                false;
     }
     auto* motionBlur = reinterpret_cast<MECoopLoaderMotionBlurScaleFn*>(GetProcAddress(loader, MECOOP_LOADER_MOTIONBLURSCALE));
     if (!motionBlur || motionBlur() != 1) {
-        StartRefused(StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
+        StartRefused(session::StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
         return Log("net: WARNING the loader doesn't report its motion blur scale (older than this mod, or its hook refused: loader.log): no session"),
                false;
     }
     auto* propertyAdd = reinterpret_cast<MECoopLoaderPropertyAddFn*>(GetProcAddress(loader, MECOOP_LOADER_PROPERTYADD));
     if (!propertyAdd || propertyAdd() != 2) {
-        StartRefused(StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
+        StartRefused(session::StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
         return Log("net: WARNING the loader doesn't report the property add's and unapply's detours (older than this mod, or its hook refused: loader.log): no session"),
                false;
     }
     auto* destroyGate = reinterpret_cast<MECoopLoaderDestroyGateFn*>(GetProcAddress(loader, MECOOP_LOADER_DESTROYGATE));
     if (!destroyGate || destroyGate() != 1) {
-        StartRefused(StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
+        StartRefused(session::StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
         return Log("net: WARNING the loader doesn't report its removal gate (older than this mod, or its hook refused: loader.log): no session"), false;
     }
     if (!GetProcAddress(loader, MECOOP_LOADER_COLLECTGATE)) {
-        StartRefused(StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
+        StartRefused(session::StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
         return Log("net: WARNING the loader has no collection gate (older than this mod?): no session"), false;
     }
     uint32_t have = hooks();
@@ -14005,7 +12207,7 @@ bool LoaderHooksHere() {
     for (unsigned i = 0; i < std::size(kNames); ++i)
         if ((MECOOP_HOOKS_REQUIRED & (1u << i)) && !(have & (1u << i))) missing += std::string(missing.empty() ? "" : ", ") + kNames[i];
     if (!missing.empty()) {
-        StartRefused(StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
+        StartRefused(session::StartError::LoaderOld, text::Id::LoaderOlder, text::Id::TryRestarting);
         return Log("net: WARNING the loader's hooks %s aren't installed (loader.log): no session", missing.c_str()), false;
     }
     return true;
@@ -14016,7 +12218,7 @@ bool SupportedBuildHere() {
     if (build.supported) return true;
     Log("net: REFUSED: this MassEffect1.exe (%s, sha256 %s) is not a game build ME-Coop supports", game_build::VersionText(build.version).c_str(),
         build.hashed ? game_build::Hex(build.sha256).c_str() : "not readable");
-    return StartRefused(StartError::UnsupportedBuild, text::Id::GameVersionUnsupported);
+    return StartRefused(session::StartError::UnsupportedBuild, text::Id::GameVersionUnsupported);
 }
 
 namespace {
@@ -14028,12 +12230,12 @@ void SetHookInstaller(std::string (*install)()) {
 bool ModuleHooksHere() {
     std::string missing = g_hookInstaller ? g_hookInstaller() : "all (no installer)";
     if (missing.empty()) return true;
-    StartRefused(StartError::HooksMissing, text::Id::GamePartUnexpected, text::Id::AnotherModChangedIt);
+    StartRefused(session::StartError::HooksMissing, text::Id::GamePartUnexpected, text::Id::AnotherModChangedIt);
     return Log("net: REFUSED: the mod's hooks of %s aren't installed: no session", missing.c_str()), false;
 }
 
 namespace {
-void ServiceClosing(bool now);
+void ServiceClosingHosts(bool now);
 }
 
 bool StartHost(bool anyInterface, uint16_t port) {
@@ -14043,12 +12245,12 @@ bool StartHost(bool anyInterface, uint16_t port) {
         std::string const path = PathOf(pc->WorldInfo);
         if (!MenuMap(path.substr(0, path.find('.')))) names::FixOwn("we host from a world");
     }
-    ServiceClosing(true);
-    g_startError = StartError::None;
+    ServiceClosingHosts(true);
+    g_startError = session::StartError::None;
     if (!SupportedBuildHere() || !LoaderHooksHere() || !ModuleHooksHere()) return false;
     g.anyInterface = anyInterface;
     g.port = port;
-    if (!CreateHost()) return StartRefused(StartError::NoSocket, text::Id::PortInUse, text::Id::AnotherProgramUsesIt);
+    if (!CreateHost()) return StartRefused(session::StartError::NoSocket, text::Id::PortInUse, text::Id::AnotherProgramUsesIt);
     conversation::SetRole(conversation::Role::Host);
     screens::NewSession();
     agree::NewSession();
@@ -14058,9 +12260,9 @@ bool StartHost(bool anyInterface, uint16_t port) {
     areamap::NewSession();
     readscreen::NewSession();
     focus::NewSession();
-    Log("net: host started (protocol v%u) on %s:%u, waiting for clients%s", proto::kVersion, anyInterface ? "every interface" : "127.0.0.1",
-        g.port, Shepard() ? "" : " (no world yet: a client starts from our next load)");
-    if (anyInterface) reach::HostStarted(g.host, g.port);
+    Log("net: host started (protocol v%u, game protocol v%u) on %s:%u, waiting for clients%s", proto::kCoreVersion, proto::kVersion,
+        anyInterface ? "every interface" : "127.0.0.1", g.port, Shepard() ? "" : " (no world yet: a client starts from our next load)");
+    if (anyInterface) reach::HostStarted(link::RawHost(link::Listening()), g.port);
     return true;
 }
 
@@ -14096,28 +12298,6 @@ void RememberCompanion(std::string const& tag) {
     Log("net join: remembered companion now %s (was %s)", tag.c_str(), before.empty() ? "none" : before.c_str());
 }
 
-uint64_t OurPlayerId() {
-    std::wstring const file = DataDir() + L"player.txt";
-    if (FILE* f = _wfopen(file.c_str(), L"r")) {
-        char line[40] = {};
-        bool const read = fgets(line, sizeof line, f) != nullptr;
-        fclose(f);
-        char* end = nullptr;
-        unsigned long long const id = read ? strtoull(line, &end, 16) : 0;
-        if (id && end && end != line) return id;
-        Log("net join: WARNING player.txt unreadable: a new player id made");
-    }
-    std::random_device random;
-    uint64_t id = 0;
-    while (!id) id = (static_cast<uint64_t>(random()) << 32) ^ random();
-    FILE* f = _wfopen(file.c_str(), L"w");
-    bool const ok = f && fprintf(f, "%016llx\n", static_cast<unsigned long long>(id)) > 0;
-    if (f && fclose(f) != 0) Log("net join: WARNING player.txt write failed: our player id is this connect's only");
-    else if (!ok) Log("net join: WARNING player.txt not writable: our player id is this connect's only");
-    else Log("net join: our player id made (player.txt)");
-    return id;
-}
-
 }
 
 std::string RememberedCompanion() {
@@ -14128,60 +12308,38 @@ std::string RememberedCompanion() {
     return tag;
 }
 
-namespace {
-bool EnetReady() {
-    static bool initialized = false;
-    if (!initialized) {
-        if (enet_initialize() != 0) return Log("net: enet_initialize failed"), false;
-        initialized = true;
-    }
-    return true;
-}
-}
+constexpr game_build::Known kSupportedBuilds[] = {
+    {"13be26ecc292eb62b9f3cbee7edb2743f1e64efe88aea09d7e1289a1c33c1031", "2.0.0.48602 (Steam and EA app, buildid 10352613)"},
+};
+[[maybe_unused]] bool const g_supportedBuildsSet = (game_build::SetSupported(kSupportedBuilds), true);
 
-ENetHost* OpenJoinHost(uint16_t port) {
-    if (!EnetReady()) return nullptr;
-    ENetAddress any{};
-    any.host = ENET_HOST_ANY, any.port = port;
-    return CreatedHost(enet_host_create(&any, 1, proto::kChannelCount, 0, 0));
-}
-
-void CloseJoinHost(ENetHost* host) {
-    DestroyHost(host);
-}
-
-std::string CodeRelease() {
-    return OurRelease();
-}
-uint16_t CodeProtocol() {
-    return OurProtocol();
-}
+[[maybe_unused]] bool const g_reachGameSet = (reach::SetGame({OurRelease, OurProtocol}), true);
+[[maybe_unused]] bool const g_namesGameSet = (names::SetGame({OwnSlot, SendOwnName, Lobby}), true);
 
 bool StartJoin(std::string const& hostAddress, int squadIndex, std::string const& character, proto::JoinStart start, uint16_t port, ENetHost* via) {
     if (g.running) Stop();
     names::NewSession(false);
-    g_startError = StartError::None;
-    if (!SupportedBuildHere() || !LoaderHooksHere() || !ModuleHooksHere()) return (via ? DestroyHost(via) : void()), false;
-    if (!EnetReady()) return StartRefused(StartError::NoSocket, text::Id::NoNetworkConnection);
-    g.client = via ? via : CreatedHost(enet_host_create(nullptr, 1, proto::kChannelCount, 0, 0));
-    if (!g.client) return Log("net: cannot create client host (or the link's seal didn't start: the line before)"), StartRefused(StartError::NoSocket, text::Id::NoNetworkConnection);
-    ENetAddress address{};
-    if (enet_address_set_host(&address, hostAddress.c_str()) != 0) {
-        DestroyHost(g.client);
-        g.client = nullptr;
-        return Log("net: bad host address '%s'", hostAddress.c_str()), StartRefused(StartError::BadAddress, text::Id::CantFindAddress);
+    g_startError = session::StartError::None;
+    if (!SupportedBuildHere() || !LoaderHooksHere() || !ModuleHooksHere()) return (via ? link::CloseJoinHost(via) : void()), false;
+    link::SetFirstLook(reach::OnDatagram);
+    switch (link::Connect(hostAddress, port, proto::kChannelCount, proto::ConnectDataOf(OurProtocol()), via)) {
+        case link::ConnectResult::Ok: break;
+        case link::ConnectResult::NoSocket:
+            return Log("net: cannot create client host (or ENet or the link's seal didn't start: the line before)"),
+                   StartRefused(session::StartError::NoSocket, text::Id::NoNetworkConnection);
+        case link::ConnectResult::BadAddress:
+            return Log("net: bad host address '%s'", hostAddress.c_str()), StartRefused(session::StartError::BadAddress, text::Id::CantFindAddress);
+        case link::ConnectResult::NoConnection:
+            return Log("net: cannot connect to the host (ENet gave no connection)"), StartRefused(session::StartError::NoSocket, text::Id::NoNetworkConnection);
     }
     g.port = port;
-    address.port = g.port;
-    g.clientToHost = enet_host_connect(g.client, &address, proto::kChannelCount, proto::ConnectDataOf(OurProtocol()));
-    if (g.clientToHost) enet_peer_timeout(g.clientToHost, 0, 5000, 8000);
     g.running = true;
     g.startMs = NowMs();
     g.join.active = true;
     g.join.address = hostAddress;
     g.join.byCode = via != nullptr;
     g.join.helloName.clear();
-    g.join.link = LobbyInfo::Link::Connecting;
+    g.join.link = session::LobbyInfo::Link::Connecting;
     g.join.squadIndex = squadIndex;
     g.join.character = character;
     g.join.asked = character;
@@ -14208,136 +12366,82 @@ bool InStoryMode() {
 }
 
 namespace {
-struct Closing {
-    ENetHost* host = nullptr;
-    char const* role = "";
-    double sinceMs = 0;
-};
-std::vector<Closing> g_closing;
-constexpr double kClosingMs = 1000;
-
-unsigned OpenPeers(ENetHost const* h) {
-    unsigned n = 0;
-    for (size_t i = 0; i < h->peerCount; ++i) n += h->peers[i].state != ENET_PEER_STATE_DISCONNECTED ? 1 : 0;
-    return n;
-}
-
 bool g_testVanish = false;
 
-void Close(ENetHost* h, char const* role, proto::DisconnectReason why = proto::DisconnectReason::End) {
+void CloseHost(link::Host h, char const* role, proto::DisconnectReason why = proto::DisconnectReason::End) {
     if (!h) return;
-    if (g_testVanish && h == g.client) {
-        Log("net: test: our %s's link ends without a word (net test vanish)", role);
-        return DestroyHost(h);
-    }
-    enet_host_flush(h);
-    for (size_t i = 0; i < h->peerCount; ++i) {
-        ENetPeer* peer = &h->peers[i];
-        switch (peer->state) {
-            case ENET_PEER_STATE_CONNECTED:
-            case ENET_PEER_STATE_CONNECTION_SUCCEEDED:
-            case ENET_PEER_STATE_CONNECTION_PENDING:
-            case ENET_PEER_STATE_ACKNOWLEDGING_CONNECT:
-                enet_peer_disconnect(peer, proto::DisconnectData(why));
-                break;
-            case ENET_PEER_STATE_DISCONNECTED:
-            case ENET_PEER_STATE_DISCONNECT_LATER:
-            case ENET_PEER_STATE_DISCONNECTING:
-            case ENET_PEER_STATE_ACKNOWLEDGING_DISCONNECT: break;
-            default: enet_peer_reset(peer);
-        }
-    }
-    if (!OpenPeers(h)) return DestroyHost(h);
-    enet_host_flush(h);
-    g_closing.push_back({h, role, NowMs()});
+    bool const vanish = g_testVanish && h == link::Connecting();
+    if (vanish) Log("net: test: our %s's link ends without a word (net test vanish)", role);
+    link::Close(h, role, proto::DisconnectData(why), vanish);
 }
 
-void ServiceClosing(bool now) {
-    for (auto it = g_closing.begin(); it != g_closing.end();) {
-        ENetEvent e;
-        if (now) enet_host_flush(it->host);
-        else
-            while (enet_host_service(it->host, &e, 0) > 0)
-                if (e.type == ENET_EVENT_TYPE_RECEIVE) enet_packet_destroy(e.packet);
-                else if (e.type == ENET_EVENT_TYPE_CONNECT)
-                    enet_peer_disconnect_now(e.peer, proto::DisconnectData(proto::DisconnectReason::End));
-        double ms = NowMs() - it->sinceMs;
-        unsigned open = OpenPeers(it->host);
-        if (open && !now && ms < kClosingMs) {
-            ++it;
-            continue;
-        }
-        if (!open) Log("net: our disconnect reached the %s's partner (acknowledged after %.0f ms)", it->role, ms);
-        else if (now) Log("net: our disconnect sent once to the %s's partner, not waited for (%.0f ms; the module unloads or a session starts)", it->role, ms);
-        else Log("net: the %s's partner didn't acknowledge our disconnect in %.0f ms: it sees us leave by its timeout", it->role, ms);
-        DestroyHost(it->host);
-        it = g_closing.erase(it);
-    }
+void ServiceClosingHosts(bool now) {
+    link::ServiceClosing(now, proto::DisconnectData(proto::DisconnectReason::End));
 }
 }
 
-void TellEnd(ENetHost* h, proto::DisconnectReason why, double waitMs, char const* what) {
-    enet_host_flush(h);
-    for (size_t i = 0; i < h->peerCount; ++i)
-        if (h->peers[i].state == ENET_PEER_STATE_CONNECTED) enet_peer_disconnect(&h->peers[i], proto::DisconnectData(why));
-    enet_host_flush(h);
-    double const since = NowMs();
-    ENetEvent e;
-    while (OpenPeers(h) && NowMs() - since < waitMs)
-        if (enet_host_service(h, &e, 50) > 0 && e.type == ENET_EVENT_TYPE_RECEIVE) enet_packet_destroy(e.packet);
-    if (OpenPeers(h)) Log("net: our partner didn't acknowledge the %s in %.0f ms: it may see a lost connection instead", what, NowMs() - since);
-    else Log("net: our partner acknowledged the %s after %.0f ms", what, NowMs() - since);
+void TellEndOf(link::Host h, proto::DisconnectReason why, double waitMs, char const* what) {
+    link::TellEnd(h, proto::DisconnectData(why), waitMs, what);
 }
 
 void GameStopped(char const* why) {
-    ENetHost* const h = g.host ? g.host : g.client;
+    link::Host const h = HostRole() ? link::Listening() : link::Connecting();
     Log("net: our game stops (%s): %s", why, h ? "our partner told why" : "no session to tell");
-    if (h) TellEnd(h, proto::DisconnectReason::GameStopped, 2000, "stop");
+    if (h) TellEndOf(h, proto::DisconnectReason::GameStopped, 2000, "stop");
 }
 
 void FlushNow() {
-    if (ENetHost* const h = g.host ? g.host : g.client) enet_host_flush(h);
+    if (link::Host const h = HostRole() ? link::Listening() : link::Connecting()) link::Flush(h);
+}
+
+size_t TellHostLoading(uint32_t pass) {
+    proto::HostLoading m;
+    if (wire::Failure why; !proto::EncodeTail(proto::HostLoadingGame{pass}, m.game, why)) {
+        Log("net host: WARNING our host loading's game fields: field %s: %s: not sent", why.field, wire::FailText(why.cause));
+        return 0;
+    }
+    return SendAll(m);
 }
 
 void HostBlocksOnLoad(uint32_t pass) {
-    if (!g.host || g.host->connectedPeers == 0 || !g.running) return;
+    if (!HostRole() || link::ConnectedCount(link::Listening()) == 0 || !g.running) return;
     static double lastMs = 0;
     double const now = NowMs();
     if (now - lastMs < 1000) return;
     lastMs = now;
-    size_t const sent = SendAll(proto::HostLoading{pass});
-    enet_host_flush(g.host);
+    size_t const sent = TellHostLoading(pass);
+    link::Flush(link::Listening());
     if (sent) counters::Add("net host: our game blocked on a load, the players told");
 }
 
 void GameExit() {
-    bool const session = g.running || g.host || g.client;
+    bool const session = g.running || HostRole() || PlayerRole();
     Log("net: our game exits: %s", session ? "we leave the session first" : "no session to leave");
     if (session) Stop();
-    if (g_closing.empty()) return;
+    if (!link::Closing()) return;
     double const since = NowMs();
-    while (!g_closing.empty()) {
-        ServiceClosing(false);
-        if (!g_closing.empty()) Sleep(5);
+    while (link::Closing()) {
+        ServiceClosingHosts(false);
+        if (link::Closing()) Sleep(5);
     }
     Log("net: our leave at the game's exit done in %.0f ms", NowMs() - since);
 }
 
 void GameCrashed() {
-    ENetHost* const h = g.host ? g.host : g.client;
+    link::Host const h = HostRole() ? link::Listening() : link::Connecting();
     Log("net: our game crashed: %s", h ? "our partner told why" : "no session to tell");
-    if (h) TellEnd(h, proto::DisconnectReason::Crashed, 1500, "crash");
+    if (h) TellEndOf(h, proto::DisconnectReason::Crashed, 1500, "crash");
 }
 
 namespace {
 void ClientSessionEnd(char const* why) {
     g.load.noteOwed = false;
     g_hostLoadingAtMs = 0;
-    if (g.host || !g.client) return;
+    if (HostRole() || !PlayerRole()) return;
     ForgetHostSaves(why);
     if (g.clientWelcomed && (lockstep::Driven() || g.clientWasDriven)) g_hostWorldKept = true;
     Other().pause.remote = false, Other().pause.remoteWheel = false, Other().pause.remoteActivity = proto::PartnerActivity::None;
-    for (Peer& p : g.peers) p.stall = {};
+    for (Peer& p : g.peers) silence::Clear(p.slot);
     JoinRelease(why);
     if (AController* form = g.join.world.form.Get(); form && !form->Pawn) {
         alignas(16) unsigned char parms[32] = {};
@@ -14347,7 +12451,6 @@ void ClientSessionEnd(char const* why) {
     lockstep::SessionEnd(why);
     kismet::SuppressEvents(false);
     conversation::SetRole(conversation::Role::None);
-    g.sync.plotAsked = false;
     g.gapStarts.clear();
     ClientUseHostGone();
     g.join.world.refused.clear();
@@ -14358,11 +12461,11 @@ void ClientSessionEnd(char const* why) {
 }
 
 void StopWith(proto::DisconnectReason why) {
-    if (!g.running && !g.host && !g.client) return;
+    if (!g.running && !HostRole() && !PlayerRole()) return;
     rec::SetHostClockOffsetUs(0);
     ClientTutorialsGate(false);
     ClientSessionEnd("net stop");
-    if (g.host || !g.client) {
+    if (HostRole() || !PlayerRole()) {
         JoinRelease("net stop");
         lockstep::SessionEnd("net stop");
         kismet::SuppressEvents(false);
@@ -14372,11 +12475,11 @@ void StopWith(proto::DisconnectReason why) {
     PauseTick();
     for (Peer& p : g.peers) HostReleaseRemote(p, "net stop");
     g_records.End("net stop");
-    DropReceived();
+    inbox::DropAll();
     notice::DropInLobby(0, "the session stopped");
-    reach::HostStopping(g.host);
-    Close(g.client, "client", why);
-    Close(g.host, "host", why);
+    reach::HostStopping(link::RawHost(link::Listening()));
+    CloseHost(link::Connecting(), "client", why);
+    CloseHost(link::Listening(), "host", why);
     if (APlayerController* pc = LocalPlayerController(); pc && pc->WorldInfo && ReadOurMenu(pc).current && !pc->WorldInfo->bPlayersOnly) {
         pc->WorldInfo->bPlayersOnly = 1;
         Log("net pause: our open %s holds the world as the game alone would (the session ended)", MenuName(ReadOurMenu(pc).current));
@@ -14386,9 +12489,12 @@ void StopWith(proto::DisconnectReason why) {
     SwapLogsNewSession();
     g_companionGameOverOwed = false;
     g = State{};
+    ladder::Reset(), brake::Reset(), check::Reset();
+    session::Reset();
+    link::Reset();
     CombatNewWorld();
     animbranch::Reset();
-    LatentNewSession();
+    steps::NewSession();
     g_combat.logged = 0, g_combat.hitsUnresolved = 0, g_combat.refMisses = 0, g_combat.hitsWeaponNoPlace = 0;
     Log("net: stopped");
 }
@@ -14404,15 +12510,15 @@ struct {
 
 void HostStoryEndLeave() {
     g_storyEnd.owed = false;
-    if (!g.host || !g.running) return;
+    if (!HostRole() || !g.running) return;
     Log("net host: the story's end: our script travels to the main menu after the credits: we leave the session before it");
-    notice::Ended(text::W(text::Id::StoryComplete), text::W(text::Id::SessionEndedWithCredits), notice::kEndedMs, text::W(text::Id::ThanksForPlaying), "info");
+    notice::Ended(text::W(text::GameId::StoryComplete), text::W(text::GameId::SessionEndedWithCredits), notice::kEndedMs, text::W(text::GameId::ThanksForPlaying), "info");
     StopWith(proto::DisconnectReason::StoryEnd);
     g_storyEnd.noteAgain = true;
 }
 
 void StoryEndTravel(std::string const& area) {
-    if (!g.host || !g.running || !MenuMap(area)) return;
+    if (!HostRole() || !g.running || !MenuMap(area)) return;
     g_storyEnd.owed = true;
     Log("net host: our script's MoveToArea goes to the main menu (%s) while we host: the story's end, we leave at this frame's end", area.c_str());
 }
@@ -14425,17 +12531,17 @@ void HostStoryEndTick() {
 }
 
 void TestVanish() {
-    if (g.host || !g.client) return Log("net: test: vanish is player 2's in a session: nothing done");
+    if (HostRole() || !PlayerRole()) return Log("net: test: vanish is player 2's in a session: nothing done");
     g_testVanish = true;
     Stop();
     g_testVanish = false;
 }
 
 void TestFormat() {
-    ENetPeer* peer = g.host ? Other().conn : (g.clientWelcomed ? g.clientToHost : nullptr);
+    link::Conn peer = HostRole() ? Other().who().conn : (g.clientWelcomed ? link::ToHost() : nullptr);
     if (!peer) return Log("net: test: format needs a session: nothing done");
     Log("net: test: our end of the session as for a message we can't read (net test format)");
-    Disconnect(peer, proto::DisconnectReason::Format);
+    DropPeer(peer, proto::DisconnectReason::Format);
 }
 
 void RequestForcedMove() {
@@ -14447,14 +12553,14 @@ void OnProcessEvent(UObject* self, UFunction* function) {
     static SFXName const kDestroyed("Destroyed", 0);
     if (HostTableLive() && function && self->IsA(APawn::StaticClass()))
         if (function->Name == kDestroyed) HostPawnDestroyed(static_cast<APawn*>(self));
-    if (!g.host && !g.load.inMapLoad && function && function->Name == kDestroyed && self->IsA(APawn::StaticClass()))
+    if (!HostRole() && !g.load.inMapLoad && function && function->Name == kDestroyed && self->IsA(APawn::StaticClass()))
         if (uint32_t const id = ClientActorId(static_cast<AActor*>(self))) g.clientActors[id].destroyedHere = static_cast<APawn*>(self);
     static SFXName const kBeginAnim("BeginAnimControl", 0), kFinishAnim("FinishAnimControl", 0);
     if (function && (function->Name == kBeginAnim || function->Name == kFinishAnim) && self->IsA(APawn::StaticClass())) {
-        uint32_t const id = g.host ? HostIdOf(static_cast<AActor*>(self)) : ClientActorId(static_cast<AActor*>(self));
-        if (id) Log("anim: %s id %u (%s) %s", g.host ? "host" : "join", id, PathOf(self).c_str(), function->Name == kBeginAnim ? "BeginAnimControl" : "FinishAnimControl");
+        uint32_t const id = HostRole() ? HostIdOf(static_cast<AActor*>(self)) : ClientActorId(static_cast<AActor*>(self));
+        if (id) Log("anim: %s id %u (%s) %s", HostRole() ? "host" : "join", id, PathOf(self).c_str(), function->Name == kBeginAnim ? "BeginAnimControl" : "FinishAnimControl");
     }
-    bool const hostCopy = g.host && DriverOf(static_cast<AActor*>(self));
+    bool const hostCopy = HostRole() && DriverOf(static_cast<AActor*>(self));
     if (!hostCopy && !g.join.world.shepard.Is(self) && !g.join.world.companion.Is(self)) return;
     char const* name = function->Name.GetName();
     if (!name) return;
@@ -14510,12 +12616,12 @@ void HostOnDeath(APawn* pawn) {
 }
 
 bool AllowResurrect(UObject* pawn, uintptr_t callerRva) {
-    if (g.host && g.running) {
+    if (HostRole() && g.running) {
         if (g.reviveLines++ < 40)
             Log("net host: the game revives %s (caller rva 0x%llx; %s)", PathOf(pawn).c_str(), static_cast<unsigned long long>(callerRva),
                 pawn && pawn->IsA(APawn::StaticClass()) && IsDead(static_cast<APawn*>(pawn)) ? "dead" : "alive");
     }
-    if (g.host || !ClientInSession() || g_applyingHostRevive || lockstep::InUnit()) return true;
+    if (HostRole() || !ClientInSession() || g_applyingHostRevive || lockstep::InUnit()) return true;
     static unsigned lines = 0;
     counters::Add("net join: our own revive refused");
     if (lines++ < 20)
@@ -14525,7 +12631,7 @@ bool AllowResurrect(UObject* pawn, uintptr_t callerRva) {
 }
 
 void OnResurrect(UObject* revived) {
-    if (!g.host || !revived || !revived->IsA(APawn::StaticClass()) || g.load.inMapLoad) return;
+    if (!HostRole() || !revived || !revived->IsA(APawn::StaticClass()) || g.load.inMapLoad) return;
     TableWrite writing;
     auto* pawn = static_cast<APawn*>(revived);
     if (IsDead(pawn)) return;
@@ -14548,7 +12654,7 @@ void OnResurrect(UObject* revived) {
 
 void HostOnEndGame(UObject* self, FFrame* stack) {
     if (!self->IsA(ABioWorldInfo::StaticClass()) || static_cast<ABioWorldInfo*>(self)->bTriggeredGameOver) return;
-    if (!g.host || g.host->connectedPeers == 0 || !stack->Locals) return;
+    if (!HostRole() || link::ConnectedCount(link::Listening()) == 0 || !stack->Locals) return;
     int32_t text = *reinterpret_cast<int32_t const*>(stack->Locals);
     g_records.Stamp(proto::GameOver{text});
     auto state = [](int slot) {
@@ -14563,7 +12669,7 @@ void HostCompanionGameOverTick() {
     if (!g_companionGameOverOwed) return;
     g_companionGameOverOwed = false;
     ABioWorldInfo* world = World();
-    if (!g.host || !world || world->bTriggeredGameOver) return;
+    if (!HostRole() || !world || world->bTriggeredGameOver) return;
     Log("net host: the client's companion died: game over (slot %d's; as for Shepard; at the frame start after its death)", g_companionGameOverSlot);
     alignas(16) unsigned char parms[16] = {};
     CallFunction(world, L"OnPlayerSquadDeath", parms, true);
@@ -14650,7 +12756,7 @@ void TestUseOn(ABioArtPlaceable* object) {
 bool UseObjectCanRun(ABioArtPlaceable* object) {
     if (!object || !object->m_oBehavior || !object->m_oBehavior->bActive || object->m_oBehavior->m_bInActionStation || object->bTickIsDisabled)
         return false;
-    ++g_checkWalk;
+    check::StartWalk();
     return !OutOfWorld(object);
 }
 
@@ -14702,18 +12808,21 @@ char const* RefusalName(proto::UseRefusal r) {
         case proto::UseRefusal::NotFound: return "object or companion not there";
         case proto::UseRefusal::NotUsable: return "not usable there (state or range)";
         case proto::UseRefusal::Scene: return "the host is in a scene";
-        case proto::UseRefusal::PlayerOnly: return "Shepard's (its Kismet starts a minigame for the player, or its used event fires for the player alone)";
+        case proto::UseRefusal::PlayerOnly:
+            return "Shepard's (its Kismet starts a minigame, a conversation or a base's entrance for the player, or its used event fires for the "
+                   "player alone)";
         case proto::UseRefusal::Menu: return "the host is in a shared screen";
+        case proto::UseRefusal::ShepardFar: return "it takes everybody along, and Shepard is too far away";
         default: return "-";
     }
 }
 
-void ClientSendUse(ABioArtPlaceable* object) {
+void ClientSendUse(AActor* object) {
     g.clientUse = {};
     g.clientUse.interaction = ++g_clientUseLast;
-    g.clientUse.use.object = object;
+    if (object->IsA(ABioArtPlaceable::StaticClass())) g.clientUse.use.object = static_cast<ABioArtPlaceable*>(object);
     std::string path = kismet::ActorRef(object);
-    Send(g.clientToHost, proto::UseRequest{g.clientUse.interaction, path});
+    SendMsg(link::ToHost(), proto::UseRequest{g.clientUse.interaction, path});
     Log("net join: use %u: our companion asks to use %s; the host replays it", g.clientUse.interaction, path.c_str());
 }
 
@@ -14789,11 +12898,23 @@ bool ClientHoldUse(void* result) {
     }
     AActor* selection = pc->m_oPlayerSelection->m_oCurrentSelectionTarget;
     auto* placeable = selection && selection->IsA(ABioArtPlaceable::StaticClass()) ? static_cast<ABioArtPlaceable*>(selection) : nullptr;
-    bool const talks = selection && !placeable && useprompt::ShepardOnly(pc, selection);
-    if (talks) Log("net join: our player's use key on %s: only Shepard talks (the use prompt says so)", PathOf(selection).c_str());
+    ABioPlayerSquad_execIsInCombat_Parms fight{};
+    if (ABioPlayerSquad* const squad = selection && !placeable ? PlayerSquad() : nullptr) CallFunction(squad, L"IsInCombat", &fight, true);
+    if (selection && !placeable && !fight.ReturnValue && useprompt::Talks(pc, selection)) {
+        if (result) *static_cast<uint32_t*>(result) = 1;
+        if (pc->Pawn != (g.join.world.granted ? g.join.world.companion.Get() : nullptr)) {
+            Log("net join: our player's talk to %s refused: no companion of ours to ask for", PathOf(selection).c_str());
+            notice::HeardRefusal(notice::GameNo::Silent, "our talk: no companion of ours to ask for");
+        } else if (g.clientUse.interaction) {
+            Log("net join: use %u still waits for the host; the talk to %s not asked for", g.clientUse.interaction, PathOf(selection).c_str());
+        } else {
+            ClientSendUse(selection);
+        }
+        return true;
+    }
     UBioArtPlaceableBehavior* behavior = placeable ? placeable->m_oBehavior : nullptr;
     if (!behavior) {
-        if (!talks) ClientLogNoUse(pc, !selection ? "nothing selected" : !placeable ? "the selection is no object to use" : "the object has no behaviour");
+        ClientLogNoUse(pc, !selection ? "nothing selected" : !placeable ? "the selection is no object to use" : "the object has no behaviour");
         return false;
     }
     UBioActorBehavior_execIsWithinUseRange_Parms range;
@@ -14823,7 +12944,7 @@ bool ClientHoldUse(void* result) {
 }
 
 void ClientCancelUse(char const* why) {
-    Send(g.clientToHost, proto::UiDecision{g.clientUse.interaction, proto::UiKind::SkillGame, {0, 0, 1}});
+    SendMsg(link::ToHost(), proto::UiDecision{g.clientUse.interaction, proto::UiKind::SkillGame, {0, 0, 1}});
     Log("net join: use %u: %s; the host's replay canceled", g.clientUse.interaction, why);
     notice::HeardRefusal(notice::GameNo::Silent, "our skill game ended without a decision");
     g.clientUse = {};
@@ -14873,7 +12994,7 @@ template <int I>
 void MissionNativeWrapper(UObject* self, FFrame* stack, void* result) {
     loaderguard::Frame frame;
     wrap::Wrapped& w = g_skillStepNatives[I];
-    bool const session = !g.host && g.join.active && g.clientWelcomed;
+    bool const session = !HostRole() && g.join.active && g.clientWelcomed;
     bool const ours = session && g_clientMissionHack.interaction && g_clientMissionHack.step.Is(self);
     bool const ownFrame = stack && stack->Node == w.function && (I == 2 || stack->Locals);
     if (g_skillStepNativeLines++ < 20)
@@ -14886,7 +13007,7 @@ void MissionNativeWrapper(UObject* self, FFrame* stack, void* result) {
     int const salvage = I == 2 ? 0 : *reinterpret_cast<int const*>(stack->Locals);
     uint8_t const completed = I == 0, noSalvage = I == 0 ? (salvage > 0 ? 0 : 1) : I == 1 ? 1 : 0, canceled = I == 2;
     proto::UiDecision d{g_clientMissionHack.interaction, proto::UiKind::SkillGame, {completed, noSalvage, canceled}};
-    Send(g.clientToHost, d);
+    SendMsg(link::ToHost(), d);
     Log("net join: use %u: our mission hack %s ended (completed %u, no salvage %u, canceled %u; its %s(%d) not run here): sent to the host, whose "
         "step's end is the one",
         d.interaction, PathOf(self).c_str(), d.args[0], d.args[1], d.args[2], ToUtf8(w.name + 37).c_str(), salvage);
@@ -14900,15 +13021,67 @@ void ClientMissionHackFrameEnd() {
     uint32_t const interaction = g_clientMissionHack.interaction;
     Log("net join: WARNING use %u: our mission hack's panel %s with no decision: the host's step canceled", interaction,
         g_clientMissionHack.panelSeen ? "went" : "never opened");
-    Send(g.clientToHost, proto::UiDecision{interaction, proto::UiKind::SkillGame, {0, 0, 1}});
+    SendMsg(link::ToHost(), proto::UiDecision{interaction, proto::UiKind::SkillGame, {0, 0, 1}});
     g_clientMissionHack = {};
+}
+
+void SquadCallBegin(char const* when, UObject* conversation, bool noControllerSkipped);
+bool SquadCallActive();
+void SquadCallEnd(char const* why);
+
+constexpr float kTakesAlongRange = 2500;
+
+float ShepardsDistance(AActor* from) {
+    APlayerController* const pc = LocalPlayerController();
+    APawn* const shepard = pc ? pc->Pawn : nullptr;
+    if (!shepard) return 0;
+    float const x = shepard->Location.X - from->Location.X, y = shepard->Location.Y - from->Location.Y, z = shepard->Location.Z - from->Location.Z;
+    return std::sqrt(x * x + y * y + z * z);
+}
+
+proto::UseRefusal HostStartTalk(Peer& p, APawn* person, APawn* companion, uint32_t interaction) {
+    auto* const pc = static_cast<ABioPlayerController*>(LocalPlayerController());
+    auto* const behavior = person->oBioComponent && person->oBioComponent->IsA(UBioActorBehavior::StaticClass()) ? static_cast<UBioActorBehavior*>(person->oBioComponent) : nullptr;
+    if (!pc || !pc->Pawn || !behavior) return proto::UseRefusal::NotFound;
+    UBioActorBehavior_execIsCombatSelectable_Parms combat;
+    combat.pPlayerController = pc;
+    CallFunction(behavior, L"IsCombatSelectable", &combat, true);
+    UBioActorBehavior_execIsWithinUseRange_Parms range;
+    range.vRefLocation = companion->Location;
+    CallFunction(behavior, L"IsWithinUseRange", &range, true);
+    ABioPlayerSquad_execIsInCombat_Parms fight{};
+    if (ABioPlayerSquad* const squad = PlayerSquad()) CallFunction(squad, L"IsInCombat", &fight, true);
+    if (combat.ReturnValue || !range.ReturnValue || fight.ReturnValue) {
+        Log("net host: client's use %u: no talk to %s now (an enemy %d, in range %d, a fight %d)", interaction, PathOf(person).c_str(), combat.ReturnValue ? 1 : 0,
+            range.ReturnValue ? 1 : 0, fight.ReturnValue ? 1 : 0);
+        return proto::UseRefusal::NotUsable;
+    }
+    if (hacks::OwnHackObject()) return Log("net host: client's use %u: no talk to %s under our own hack", interaction, PathOf(person).c_str()), proto::UseRefusal::Busy;
+    float const away = ShepardsDistance(companion);
+    if (away > kTakesAlongRange) {
+        Log("net host: client's use %u: no talk to %s: Shepard is %.0f away, too far", interaction, PathOf(person).c_str(), away);
+        return proto::UseRefusal::ShepardFar;
+    }
+    bool const lend = DriverOf(person) && !SquadCallActive();
+    if (lend) SquadCallBegin("a player's talk to another's companion", nullptr, false);
+    bool started = false;
+    if (person->Controller && person->Controller->IsA(ABioAiController::StaticClass())) {
+        ABioAiController_eventPlayerActivate_Parms talk;
+        talk.Target_ = pc->Pawn;
+        CallFunction(person->Controller, L"PlayerActivate", &talk, true);
+        started = talk.ReturnValue;
+    }
+    if (lend) SquadCallEnd("the talk's call is over");
+    Log("net host: client's use %u: player %d talks to %s, as Shepard (%.0f away): %s", interaction, p.slot + 1, PathOf(person).c_str(), away,
+        started ? "started" : "the person has nothing to say");
+    return started ? proto::UseRefusal::None : proto::UseRefusal::NotUsable;
 }
 
 void HostOnUseRequest(Peer& p, proto::UseRequest const& msg) {
     proto::UseRequest const* m = &msg;
     std::string const& path = m->path;
     auto reply = [&](bool granted, proto::UseRefusal reason, bool skillGame = false, bool paused = false) {
-        Send(p.conn, proto::UseResult{m->interaction, granted, reason, skillGame, paused});
+        SendMsg(p.who().conn, proto::UseResult{m->interaction, granted, reason, skillGame, paused});
         Log("net host: client's use %u of %s: %s%s%s", m->interaction, path.c_str(), granted ? "replayed" : "refused, ",
             granted ? "" : RefusalName(reason), !granted || !skillGame ? "" : paused ? "; its hack the paused form (a story countdown runs)" : "; a personal hack");
     };
@@ -14925,6 +13098,10 @@ void HostOnUseRequest(Peer& p, proto::UseRequest const& msg) {
     auto* placeable = o && o->IsA(ABioArtPlaceable::StaticClass()) ? static_cast<ABioArtPlaceable*>(o) : nullptr;
     UBioArtPlaceableBehavior* behavior = placeable ? placeable->m_oBehavior : nullptr;
     UBioPawnBehavior* user = pawn && pawn->IsA(ABioPawn::StaticClass()) ? static_cast<ABioPawn*>(pawn)->m_oBehavior : nullptr;
+    if (o && user && o->IsA(APawn::StaticClass())) {
+        proto::UseRefusal const no = HostStartTalk(p, static_cast<APawn*>(o), pawn, m->interaction);
+        return reply(no == proto::UseRefusal::None, no);
+    }
     if (!behavior || !user || !g_activeUseArtPlaceable) return reply(false, proto::UseRefusal::NotFound);
     if (placeable && placeable == hacks::OwnHackObject()) {
         Log("net host: client's use %u: our own hack is on %s", m->interaction, path.c_str());
@@ -14935,7 +13112,7 @@ void HostOnUseRequest(Peer& p, proto::UseRequest const& msg) {
         return reply(false, proto::UseRefusal::Busy);
     }
     for (Peer const& q : g.peers)
-        if (&q != &p && q.conn && q.use.interaction && placeable && q.use.use.object.Is(placeable)) {
+        if (&q != &p && q.who().conn && q.use.interaction && placeable && q.use.use.object.Is(placeable)) {
             Log("net host: client's use %u: %s's use %u is open on %s", m->interaction, names::Plain(SlotName(q.slot)).c_str(), q.use.interaction, path.c_str());
             return reply(false, proto::UseRefusal::Busy);
         }
@@ -14956,6 +13133,12 @@ void HostOnUseRequest(Peer& p, proto::UseRequest const& msg) {
     if (UObject* why = useprompt::ShepardsUse(placeable, false)) {
         Log("net host: client's use %u of %s is Shepard's: %s", m->interaction, path.c_str(), PathOf(why).c_str());
         return reply(false, proto::UseRefusal::PlayerOnly);
+    }
+    if (UObject* why = kismet::KismetReaches(placeable, UBioSeqAct_SkillGame::StaticClass()) ? nullptr : kismet::UseTakesEverybody(placeable)) {
+        float const away = ShepardsDistance(pawn);
+        Log("net host: client's use %u of %s takes everybody along (%s): Shepard %.0f away, %s", m->interaction, path.c_str(), PathOf(why).c_str(), away,
+            away > kTakesAlongRange ? "too far" : "near");
+        if (away > kTakesAlongRange) return reply(false, proto::UseRefusal::ShepardFar);
     }
     UBioArtPlaceableBehavior_execGetUseCase_Parms useCase;
     CallFunction(behavior, L"GetUseCase", &useCase, true);
@@ -14991,6 +13174,7 @@ void HostOnUseRequest(Peer& p, proto::UseRequest const& msg) {
         return reply(false, proto::UseRefusal::NotUsable);
     }
     p.use.use.active = active.ReturnValue;
+    ownsteps::HostNoteUse(placeable, pawn, p.slot, m->interaction);
     TestUseOff(placeable);
     p.use.paused = paused;
     reply(true, proto::UseRefusal::None, p.use.skillGame, p.use.paused);
@@ -15034,7 +13218,7 @@ void HostApplyMissionDecision(Peer& pl, UObject* handler) {
     if (UBioInventory* after = SquadInventory(); inventory && after == inventory)
         o.omniGel = static_cast<int32_t>(std::lround(omniGelBefore - after->m_fResourceSalvage));
     if (ABioPlayerSquad* after = PlayerSquad(); squad && after == squad) o.xp = after->m_nSquadExperience - xpBefore;
-    if (pl.conn) Send(pl.conn, o);
+    if (pl.who().conn) SendMsg(pl.who().conn, o);
     Log("net host: client's use %u: its outcome to the client: kind %u, omni-gel spent %d, experience %d", interaction, static_cast<unsigned>(o.kind),
         o.omniGel, o.xp);
 }
@@ -15080,7 +13264,7 @@ void HostApplyUseDecision(Peer& pl) {
     if (UBioInventory* after = SquadInventory(); inventory && after == inventory)
         o.omniGel = static_cast<int32_t>(std::lround(omniGelBefore - after->m_fResourceSalvage));
     if (ABioPlayerSquad* after = PlayerSquad(); squad && after == squad) o.xp = after->m_nSquadExperience - xpBefore;
-    if (pl.conn) Send(pl.conn, o);
+    if (pl.who().conn) SendMsg(pl.who().conn, o);
     Log("net host: client's use %u: its outcome to the client: kind %u, omni-gel spent %d, experience %d", m.interaction,
         static_cast<unsigned>(o.kind), o.omniGel, o.xp);
 }
@@ -15095,7 +13279,7 @@ void HostUseFrameEnd(Peer& p) {
         for (ObjRef<> const& e : p.use.events) {
             auto* event = static_cast<USequenceOp*>(e.Get());
             if (!event || !event->bActive) continue;
-            ++g_checkWalk;
+            check::StartWalk();
             bool runs = !OutOfWorld(event);
             for (USequence* q = event->ParentSequence; runs && q; q = q->ParentSequence) runs = q->bEnabled;
             if (runs) return;
@@ -15129,6 +13313,9 @@ void ClientOnUseResult(proto::UseResult const& r) {
                 break;
             case proto::UseRefusal::Scene: break;
             case proto::UseRefusal::Menu: break;
+            case proto::UseRefusal::ShepardFar:
+                notice::Answer(text::W(text::GameId::ShepardTooFar), text::W(text::GameId::ShepardTooFarLine), notice::kShortMs);
+                break;
             case proto::UseRefusal::NotUsable: notice::HeardRefusal(notice::GameNo::Silent, "our use: the host's game refused it"); break;
             default: notice::HeardRefusal(notice::GameNo::Silent, "our use: co-op's refusal on the host"); break;
         }
@@ -15161,6 +13348,7 @@ void ClientOnUseResult(proto::UseResult const& r) {
 
 void HostOnUiDecision(Peer& p, proto::UiDecision const& decision) {
     proto::UiDecision const* m = &decision;
+    if (m->kind == proto::UiKind::TaskKey) return ownsteps::HostKey(p.slot, m->interaction, m->args[0]);
     if (m->interaction != p.use.interaction || !(p.use.skillGame || p.use.isMission) || m->kind != proto::UiKind::SkillGame)
         return Log("net host: client's decision for use %u: no such use open here", m->interaction);
     p.use.decision = *m, p.use.haveDecision = true;
@@ -15190,7 +13378,7 @@ void HostUseReset(Peer& pl, char const* why) {
 
 bool HostPlayerHack(int slot, PartnerHack* out) {
     *out = {};
-    if (!g.host || slot < 1 || slot > kSlots) return false;
+    if (!HostRole() || slot < 1 || slot > kSlots) return false;
     Peer const& p = SlotPeer(slot);
     if (!p.use.interaction) return false;
     bool const object = p.use.skillGame, mission = p.use.isMission && p.use.handler.Kept();
@@ -15210,18 +13398,18 @@ namespace {
 bool PausedHackBesides(Peer const& p) {
     if (hacks::OwnPausedForm()) return true;
     for (Peer const& q : g.peers)
-        if (&q != &p && q.conn && q.use.interaction && q.use.paused && (q.use.skillGame || q.use.isMission)) return true;
+        if (&q != &p && q.who().conn && q.use.interaction && q.use.paused && (q.use.skillGame || q.use.isMission)) return true;
     return false;
 }
 }
 
 void HostHoldPartnerHack(int slot) {
-    if (g.host && SlotPeer(slot).use.interaction) SlotPeer(slot).use.held = true;
+    if (HostRole() && SlotPeer(slot).use.interaction) SlotPeer(slot).use.held = true;
 }
 
 void HostCancelPartnerHack(int slot, char const* why, bool consequence) {
     Peer& p = SlotPeer(slot);
-    if (!g.host || !p.use.interaction) return;
+    if (!HostRole() || !p.use.interaction) return;
     if (consequence) return HostUseReset(p, why);
     Log("net host: client's use %u dropped with no consequence (%s)", p.use.interaction, why);
     StartedUse const use = p.use.use;
@@ -15231,7 +13419,7 @@ void HostCancelPartnerHack(int slot, char const* why, bool consequence) {
 }
 
 bool ClientOwnHackForm(uint32_t* interaction, bool* paused, bool* mission) {
-    if (g.host || !g.join.active || !g.clientWelcomed) return false;
+    if (HostRole() || !g.join.active || !g.clientWelcomed) return false;
     if (g_clientMissionHack.interaction && g_clientMissionHack.opened) {
         *interaction = g_clientMissionHack.interaction, *paused = g_clientMissionHack.paused, *mission = true;
         return true;
@@ -15300,7 +13488,7 @@ bool HostUseStandIn(Peer& p, UObject* gui, void* result) {
     SetRooted(dup.ReturnValue, true);
     if (p.use.paused && !p.use.isMission)
         if (ABioWorldInfo* w = World()) {
-            p.use.froze = true, p.use.frozeWas = w->bPlayersOnly != 0;
+            p.use.froze = true, p.use.frozeWas = w->bPlayersOnly != 0 && !heldleave::TakeHold();
             UBioSFManager* const m = flash::Manager();
             p.use.savedWas = m && m->IsA(UMassEffectGuiManager::StaticClass()) && static_cast<UMassEffectGuiManager*>(m)->m_bGameWasPaused;
             w->bPlayersOnly = 1;
@@ -15326,7 +13514,7 @@ uint32_t HostHackAnswer(UObject* step, void* ctx) {
     Peer* user = nullptr;
     bool anyUse = false;
     for (Peer& p : g.peers) {
-        if (!p.conn || !p.use.isMission || !p.use.mission.Is(step)) continue;
+        if (!p.who().conn || !p.use.isMission || !p.use.mission.Is(step)) continue;
         anyUse = true;
         if (p.use.interaction && p.use.used && !p.use.handler.Kept() && !user) user = &p;
     }
@@ -15360,7 +13548,7 @@ bool HostUsedOnPartner() {
 bool InteractionScriptOverride(UObject* self, FFrame* stack, void* result) {
     if (!stack->Node || (stack->Node != g_showSkillGame && stack->Node != g_endSkillGame && stack->Node != g_used)) return false;
     if (stack->Node == g_used) {
-        if (g.host && result) {
+        if (HostRole() && result) {
             g_hostUsedCall = {stack, result};
             if (HostUsedOnPartner() && !SquadCallActive()) {
                 SquadCallBegin("the host's use on player 2's companion", nullptr, false);
@@ -15368,16 +13556,16 @@ bool InteractionScriptOverride(UObject* self, FFrame* stack, void* result) {
                 counters::Add("net host: use on player 2's companion", g_hostUsedCall.squadCall ? "a squad call" : "no squad call");
             }
         }
-        if (g.host || !g.join.active) return false;
+        if (HostRole() || !g.join.active) return false;
         if (g.clientWelcomed) return ClientHoldUse(result);
         ClientLogNoUse(static_cast<ABioPlayerController*>(LocalPlayerController()), "joined, not welcomed yet (the game's own use runs)");
         return false;
     }
-    if (stack->Node == g_showSkillGame && (g.host || (g.join.active && g.clientWelcomed))) {
+    if (stack->Node == g_showSkillGame && (HostRole() || (g.join.active && g.clientWelcomed))) {
         uint32_t owner = 0;
         UObject* step = nullptr;
         HackAnswerCall call{self, result};
-        switch (rec::OnHackOwner(&owner, &step, g.host ? &HostHackAnswer : nullptr, &call)) {
+        switch (rec::OnHackOwner(&owner, &step, HostRole() ? &HostHackAnswer : nullptr, &call)) {
             case rec::HackOwnerAsk::Recorded: return call.standIn;
             case rec::HackOwnerAsk::Answered: {
                 mecoop::record::HackOwnerOf const o(owner);
@@ -15393,17 +13581,17 @@ bool InteractionScriptOverride(UObject* self, FFrame* stack, void* result) {
             case rec::HackOwnerAsk::NoPlace: break;
         }
     }
-    if (g.host && stack->Node == g_showSkillGame)
+    if (HostRole() && stack->Node == g_showSkillGame)
         for (Peer& p : g.peers)
-            if (p.conn && p.use.interaction && p.use.skillGame && p.use.used && !p.use.handler.Kept()) return HostUseStandIn(p, self, result);
-    if (!g.host && g.join.active && g.clientWelcomed && stack->Node == g_endSkillGame && stack->Locals) {
+            if (p.who().conn && p.use.interaction && p.use.skillGame && p.use.used && !p.use.handler.Kept()) return HostUseStandIn(p, self, result);
+    if (!HostRole() && g.join.active && g.clientWelcomed && stack->Node == g_endSkillGame && stack->Locals) {
         auto const* p = reinterpret_cast<UBioSkillGame_Handler_eventEndSkillGame_Parms const*>(stack->Locals);
         if (g.clientUse.interaction && g.clientUse.granted) {
             g_ownHack.interaction = g.clientUse.interaction, g_ownHack.type = static_cast<UBioSkillGame_Handler*>(self)->m_nSkillGameType;
             proto::UiDecision d{g.clientUse.interaction, proto::UiKind::SkillGame,
                                 {static_cast<uint8_t>(p->bCompleted ? 1 : 0), static_cast<uint8_t>(p->bNoSalvage ? 1 : 0),
                                  static_cast<uint8_t>(p->bGameCanceled ? 1 : 0)}};
-            Send(g.clientToHost, d);
+            SendMsg(link::ToHost(), d);
             Log("net join: use %u: our skill game ended (completed %u, no salvage %u, canceled %u); sent to the host, whose ending is the one",
                 g.clientUse.interaction, d.args[0], d.args[1], d.args[2]);
             if (ABioArtPlaceable* object = g.clientUse.use.object.Get(); object && object->m_oBehavior) {
@@ -15501,7 +13689,7 @@ void HostLootFrameEnd() {
         for (LootOwed const& used : owed) {
             ABioArtPlaceable* object = used.object.Get();
             UBioInventory* loot = object && object->m_oBehavior ? InventoryOf(object->m_oBehavior) : nullptr;
-            if (loot && loot->m_aItem.Count() && p.conn && loot::HostPartnerOpens(p.slot, object, loot, used.interaction)) continue;
+            if (loot && loot->m_aItem.Count() && p.who().conn && loot::HostPartnerOpens(p.slot, object, loot, used.interaction)) continue;
             HostLootToPending(loot, object ? PathOf(object).c_str() : "a used object");
         }
     }
@@ -15514,17 +13702,17 @@ Peer* UseOfHandler(UObject* handler) {
 }
 
 void InteractionOnScriptCall(UObject* self, FFrame* stack) {
-    if (g.host && stack->Node && (stack->Node == g_tapAction || stack->Node == g_stormOn || stack->Node == g_used || stack->Node == g_onArtPlaceableUsed))
+    if (HostRole() && stack->Node && (stack->Node == g_tapAction || stack->Node == g_stormOn || stack->Node == g_used || stack->Node == g_onArtPlaceableUsed))
         counters::Add(stack->Node == g_tapAction ? "net host: our use key's tap (TapAction)"
                       : stack->Node == g_stormOn ? "net host: our use key's hold (StormOn)"
                       : stack->Node == g_used    ? "net host: Used (called by TapAction)"
                                                  : "net host: an object's use (OnArtPlaceableUsed)");
-    if (!g.host && stack->Node && stack->Node == g_stormOn && g.join.active && g.clientWelcomed) ClientNoteUseHold();
+    if (!HostRole() && stack->Node && stack->Node == g_stormOn && g.join.active && g.clientWelcomed) ClientNoteUseHold();
     if (stack->Node == g_onArtPlaceableUsed && stack->Locals) {
         AActor* user = *reinterpret_cast<AActor**>(stack->Locals);
-        if (!g.host && g.join.active && g.clientWelcomed) ClientNoteUse(self, user);
+        if (!HostRole() && g.join.active && g.clientWelcomed) ClientNoteUse(self, user);
         for (Peer& pl : g.peers) {
-            if (!g.host || !pl.use.interaction || pl.use.used || !self->IsA(UBioArtPlaceableBehavior::StaticClass())) continue;
+            if (!HostRole() || !pl.use.interaction || pl.use.used || !self->IsA(UBioArtPlaceableBehavior::StaticClass())) continue;
             UBioPawnBehavior* const ours = pl.use.use.user.Get();
             if (!pl.use.use.object.Is(static_cast<UBioArtPlaceableBehavior*>(self)->Owner) || !ours || user != ours->Owner) continue;
             pl.use.used = true;
@@ -15540,14 +13728,14 @@ void InteractionOnScriptCall(UObject* self, FFrame* stack) {
             break;
         }
     } else if (stack->Node == g_onSkillGameSucceeded) {
-        if (g.host && self == g_hostUseEnding && g_hostUseEndingSlot >= 1 && g_hostUseEndingSlot <= kSlots)
+        if (HostRole() && self == g_hostUseEnding && g_hostUseEndingSlot >= 1 && g_hostUseEndingSlot <= kSlots)
             HostOweLoot(SlotPeer(g_hostUseEndingSlot), g_hostUseEnding, g_hostUseEndingInteraction);
-        if (g.host && self->IsA(ABioArtPlaceable::StaticClass()))
+        if (HostRole() && self->IsA(ABioArtPlaceable::StaticClass()))
             loot::HostHackSucceeded(static_cast<ABioArtPlaceable*>(self), self == g_hostUseEnding ? g_hostUseEndingInteraction : 0,
                                     self == g_hostUseEnding ? g_hostUseEndingSlot : 0);
     } else if (stack->Node == g_showSkillGame) {
-        if (!g.host && g.join.active && g.clientUse.interaction && !rec::InReplayedUnit()) g.clientUse.panel = true;
-    } else if (stack->Node == g_initSkillGameData && !g.host && g_clientHackStandIn.Is(self) && stack->Locals) {
+        if (!HostRole() && g.join.active && g.clientUse.interaction && !rec::InReplayedUnit()) g.clientUse.panel = true;
+    } else if (stack->Node == g_initSkillGameData && !HostRole() && g_clientHackStandIn.Is(self) && stack->Locals) {
         auto const* p = reinterpret_cast<UBioSkillGame_Handler_eventInitializeSkillGameData_Parms const*>(stack->Locals);
         UObject* step = g_clientHackStep.Get();
         auto const* skill = step && step->IsA(UBioSeqAct_SkillGame::StaticClass()) ? static_cast<UBioSeqAct_SkillGame*>(step) : nullptr;
@@ -15555,7 +13743,7 @@ void InteractionOnScriptCall(UObject* self, FFrame* stack) {
             "+0x134 %d), difficulty %u",
             p->nSkillGameType, PathOf(p->oDependent).c_str(), p->nMinSalvage, p->nMaxSalvage, skill ? skill->m_nMinSalvage : -1,
             skill ? skill->m_nMaxSalvage : -1, p->eGameDifficulty);
-    } else if (Peer* const pl = g.host && stack->Node == g_initSkillGameData && stack->Locals ? UseOfHandler(self) : nullptr) {
+    } else if (Peer* const pl = HostRole() && stack->Node == g_initSkillGameData && stack->Locals ? UseOfHandler(self) : nullptr) {
         Peer const& u = *pl;
         UObject* pawn = *reinterpret_cast<UObject**>(stack->Locals);
         UObject* dependent = *reinterpret_cast<UObject**>(static_cast<uint8_t*>(stack->Locals) + 8);
@@ -15597,7 +13785,7 @@ UBioSFPanel* GameOverPanel(UBioSFManager** manager = nullptr) {
 
 void GameOverOnScriptCall(FFrame* stack) {
     if (!g_gameOverHandleEvent || stack->Node != g_gameOverHandleEvent || !stack->Locals) return;
-    if (g.host || !g.join.active || !g.clientWelcomed) return;
+    if (HostRole() || !g.join.active || !g.clientWelcomed) return;
     auto* command = reinterpret_cast<unsigned char*>(stack->Locals);
     if (*command != 3 && *command != 4 && *command != 5) return;
     Log("net join: our mission failure screen's command %u ignored (the host's player loads)", *command);
@@ -15687,24 +13875,27 @@ std::wstring FindSaveFile(std::string const& name) {
 void HostSendSaveFile(State::Resync const& r, std::vector<uint8_t> const& file) {
     using SR = proto::SaveReason;
     SR const reason = r.retry ? SR::Retry : r.ownLoad ? SR::HostLoad : r.joining ? SR::Join : SR::Resync;
-    SendAll(proto::SaveFile{r.sequence, r.name, file, r.answersLadder, reason}, [](ENetPeer* peer, proto::SaveFile& m) {
-        auto const it = g.copiesOut.find(peer);
-        m.orderedBefore = it != g.copiesOut.end() && it->second.connectID == peer->connectID ? it->second.next : 0;
+    proto::SaveFile save;
+    save.sequence = r.sequence, save.name = r.name, save.file = file;
+    if (wire::Failure why; !proto::EncodeTail(proto::SaveFileGame{r.answersLadder, reason}, save.game, why))
+        return Log("net host: WARNING resync %u: our save's game fields: field %s: %s: not sent", r.sequence, why.field, wire::FailText(why.cause));
+    SendAll(save, [](link::Conn peer, proto::SaveFile& m) {
+        m.orderedBefore = copies::SentTo(peer);
     });
     g.load.noteReason = reason, g.load.noteOwed = true, g.load.noteSequence = r.sequence;
-    if (g.host) enet_host_flush(g.host);
+    if (HostRole()) link::Flush(link::Listening());
     for (Peer& p : g.peers)
-        if (p.conn) p.awaitsLoad = false, p.joining = false;
+        if (p.who().conn) p.awaitsLoad = false, p.joining = false;
 }
 
 void HostPlayersLoadOurSave() {
     g.load.syncSent = false;
     for (Peer& p : g.peers)
-        if (p.conn) p.load.settled = false, p.load.syncFrom = 0, p.load.remoteMap.clear(), p.load.remoteWorldKnown = false, p.load.waitLoading = true;
+        if (p.who().conn) p.load.settled = false, p.load.syncFrom = 0, p.load.remoteMap.clear(), p.load.remoteWorldKnown = false, p.load.waitLoading = true;
 }
 
 void HostResyncStart(char const* why, bool joining, bool ownLoad) {
-    if (!g.host) return;
+    if (!HostRole()) return;
     if (g.resync.phase != State::Resync::Phase::None) return Log("net host: resync %u still running (%s)", g.resync.sequence, why);
     g.resync = {};
     g.resync.phase = State::Resync::Phase::WaitAble;
@@ -15720,7 +13911,7 @@ void HostResyncStart(char const* why, bool joining, bool ownLoad) {
 void OnLoadGame(wchar_t const* file) {
     if (file) g.load.lastLoadName = ToUtf8(std::wstring_view(file));
     bool const retry = std::exchange(g.load.retryNext, false);
-    if (!g.running || !g.host || g.host->connectedPeers == 0 || g.join.active || !file) return;
+    if (!g.running || !HostRole() || link::ConnectedCount(link::Listening()) == 0 || g.join.active || !file) return;
     std::string name = ToUtf8(std::wstring_view(file));
     auto& r = g.resync;
     if (r.hostLoadIssued && !r.hostLoaded && !r.issuedLoad.empty() && name == r.issuedLoad) return;
@@ -15745,7 +13936,7 @@ void OnLoadGame(wchar_t const* file) {
 }
 
 void OnLoadGameReturn(wchar_t const* file, int result) {
-    if (result == 1 && !g.host && g.resync.clientPhase == State::Resync::ClientPhase::Loading) {
+    if (result == 1 && !HostRole() && g.resync.clientPhase == State::Resync::ClientPhase::Loading) {
         g.resync.travelDueAt = g.frameStarts + 1, g.resync.mapLoadsAtReturn = g.load.mapLoads;
         UEngine* engine = GEngine ? *GEngine : nullptr;
         if (g_testNoTravel && engine && engine->IsA(UGameEngine::StaticClass())) {
@@ -15761,8 +13952,8 @@ void OnLoadGameReturn(wchar_t const* file, int result) {
     g.load.clearing = false, g.load.careerStarting = false;
     EndingWorldGoesOn();
     if (!g.running) return;
-    if (g.host && g.resync.hostLoadIssued && !g.resync.hostLoaded) return HostResyncRelease("our load of our save couldn't start");
-    if (!g.host && g.join.active && g.clientWelcomed && g.resync.clientPhase == State::Resync::ClientPhase::Loading)
+    if (HostRole() && g.resync.hostLoadIssued && !g.resync.hostLoaded) return HostResyncRelease("our load of our save couldn't start");
+    if (!HostRole() && g.join.active && g.clientWelcomed && g.resync.clientPhase == State::Resync::ClientPhase::Loading)
         ClientResyncGiveUp("our load of the host's save couldn't start");
 }
 
@@ -15779,22 +13970,22 @@ void OnMapLoadEntry(FURL const* url) {
     travel::OnMapLoadEntry();
     using C = proto::WorldCause;
     std::string map = url ? ToUtf8(std::wstring_view(url->Map.Chars(), url->Map.Length())) : std::string("?");
-    if (g.running && !MenuMap(map) && (g.host ? !g.join.active : g.join.active && g.clientWelcomed))
-        names::FixOwn(g.host ? "the host's first world loads" : "our join's load into the session");
+    if (g.running && !MenuMap(map) && (HostRole() ? !g.join.active : g.join.active && g.clientWelcomed))
+        names::FixOwn(HostRole() ? "the host's first world loads" : "our join's load into the session");
     bool transition = false, fromSave = false;
     for (unsigned i = 0; url && i < url->Op.Count(); ++i) {
         FString const& op = url->Op.GetData()[i];
         std::wstring_view text(op.Chars(), op.Length());
         transition |= text == L"BioTransition", fromSave |= text == L"LoadFromSave";
     }
-    bool resync = fromSave && (g.host ? g.resync.phase != State::Resync::Phase::None && g.resync.hostLoadIssued && !g.resync.hostLoaded
+    bool resync = fromSave && (HostRole() ? g.resync.phase != State::Resync::Phase::None && g.resync.hostLoadIssued && !g.resync.hostLoaded
                                       : g.resync.clientPhase == State::Resync::ClientPhase::Loading);
     C cause = resync                                      ? C::Resync
               : g.load.careerStarting                     ? C::NewCareer
               : !g.load.clearing && transition && !fromSave ? C::MapChange
                                                           : C::Unshared;
     if (cause == C::NewCareer) g.load.careerStarting = false;
-    if (cause == C::MapChange && !g.host && g.join.active && g.clientWelcomed && !travel::MadeByReplay())
+    if (cause == C::MapChange && !HostRole() && g.join.active && g.clientWelcomed && !travel::MadeByReplay())
         Log("net join: WARNING our map change isn't one our replay of the host's passes made: a load of our own"), cause = C::Unshared;
     g.load.cause = cause, g.load.causeMap = map;
     g.load.worldSave = fromSave ? g.load.lastLoadName : std::string();
@@ -15819,13 +14010,13 @@ void LevelStatesOwed() {
 void OnMapLoad(FURL const* url, bool after, bool loaded) {
     g.load.inMapLoad = !after;
     if (!after) ++g.load.mapLoads;
-    if (after && loaded && !g.host && g.resync.clientPhase == State::Resync::ClientPhase::Loading) g.resync.controllerDueAt = g.frameStarts + 1;
+    if (after && loaded && !HostRole() && g.resync.clientPhase == State::Resync::ClientPhase::Loading) g.resync.controllerDueAt = g.frameStarts + 1;
     std::string map = url ? ToUtf8(std::wstring_view(url->Map.Chars(), url->Map.Length())) : std::string("?");
     if (!after) kismet::OnMapLoad(), BumpWorld("a map load: our new Kismet world"), InputShareNewWorld(), g_playerVariableSwaps = 0;
     if (!after)
         for (Peer& p : g.peers) HostUseMapLoad(p);
-    bool const ownLoad = !after && !(!g.host && g.join.active && g.clientWelcomed);
-    if (ownLoad && !g.host && g.load.cause == proto::WorldCause::Resync) {
+    bool const ownLoad = !after && !(!HostRole() && g.join.active && g.clientWelcomed);
+    if (ownLoad && !HostRole() && g.load.cause == proto::WorldCause::Resync) {
         if (!g_hostWorldKept) Log("net: the host's save loads here after its session (%s): our saves stay blocked", map.c_str());
         g_hostWorldKept = true;
         ClientBlockAutoSave(true);
@@ -15834,17 +14025,18 @@ void OnMapLoad(FURL const* url, bool after, bool loaded) {
         ClientBlockAutoSave(false);
         Log("net: our own load after a session (%s): our saves are ours again", map.c_str());
     }
-    if (!after && !g.host && g.join.active && g.clientWelcomed) kismet::SuppressEvents(true);
-    if (!g.host && !after) g.load.meetKnown = false;
-    if (!g.host) lockstep::OnMapLoad(after, g.load.cause, g.load.cause == proto::WorldCause::Resync ? g.resync.sequence : 0, g.load.causeMap);
+    if (!after && !HostRole() && g.join.active && g.clientWelcomed) kismet::SuppressEvents(true);
+    if (!HostRole() && !after) g.load.meetKnown = false;
+    if (!HostRole()) lockstep::OnMapLoad(after, g.load.cause, g.load.cause == proto::WorldCause::Resync ? g.resync.sequence : 0, g.load.causeMap);
     if (after) {
         blockbox::OnMapLoadReturn();
         if (loaded) Log("net: the engine loaded map %s (our world %u)", map.c_str(), g.world.own);
         else Log("net: WARNING the engine's load of map %s failed (our world %u)", map.c_str(), g.world.own);
         if (!loaded) g.load.clearing = false, EndingWorldGoesOn();
         else g.world.endingOneShots.clear();
-        if (loaded && g.host) {
-            g.hostActors.clear(), g.hostIds.clear(), g.hostTableBuilt = false, g.hostDiverged.clear();
+        if (loaded && HostRole()) {
+            g.hostActors.clear(), g.hostIds.clear(), g.hostTableBuilt = false, ladder::HostWorldLoaded();
+            g.resync.carried = g.load.cause == proto::WorldCause::MapChange && g.resync.phase == State::Resync::Phase::WaitAble && g.resync.ladder;
             for (Peer& p : g.peers) {
                 p.offered = 0, p.offerSent = false, p.offerTurnedDown = false;
                 if (!p.chosen.empty())
@@ -15854,12 +14046,12 @@ void OnMapLoad(FURL const* url, bool after, bool loaded) {
         if (loaded) g_companionGameOverOwed = false;
         if (loaded && g.running) g.load.newWorld = true, ++g.load.pcGeneration;
         if (loaded) g.pause.ours = g.pause.wasCovered = false;
-        if (loaded) ForgetWorldObjects(), LatentNewWorld();
-        if (!loaded && !g.host && g.join.active && g.clientWelcomed && g.resync.clientPhase == State::Resync::ClientPhase::Loading)
+        if (loaded) check::ForgetIdentities(), steps::NewWorld();
+        if (!loaded && !HostRole() && g.join.active && g.clientWelcomed && g.resync.clientPhase == State::Resync::ClientPhase::Loading)
             ClientResyncGiveUp("our load of the host's save failed");
-        else if (!loaded && !g.host && !g.clientWelcomed && g.resync.clientPhase == State::Resync::ClientPhase::Loading)
+        else if (!loaded && !HostRole() && !g.clientWelcomed && g.resync.clientPhase == State::Resync::ClientPhase::Loading)
             g.resync.clientPhase = State::Resync::ClientPhase::None;
-        if (!loaded && g.host && g.resync.hostLoadIssued && !g.resync.hostLoaded) HostResyncRelease("our load of our save failed");
+        if (!loaded && HostRole() && g.resync.hostLoadIssued && !g.resync.hostLoaded) HostResyncRelease("our load of our save failed");
         return;
     }
     std::string options;
@@ -15875,13 +14067,13 @@ namespace {
 void EndSessionForHostLoad(char const* why);
 
 void HostLoadFailed(char const* why) {
-    if (!g.host || g.load.hostLoadFailed) return;
+    if (!HostRole() || g.load.hostLoadFailed) return;
     g.load.hostLoadFailed = true;
-    if (!Other().conn) return Log("net host: WARNING our load can't reach its start point (%s); no partner: ours to load by hand", why);
+    if (!Other().who().conn) return Log("net host: WARNING our load can't reach its start point (%s); no partner: ours to load by hand", why);
     if (g.load.worldSave.empty()) return EndSessionForHostLoad(why);
     bool second = false;
     for (Peer& p : g.peers)
-        if (p.conn) second |= ++p.resyncGiveUps >= 2;
+        if (p.who().conn) second |= ++p.resyncGiveUps >= 2;
     if (second) return EndSessionForHostLoad(why);
     if (FindSaveFile(g.load.worldSave).empty()) return EndSessionForHostLoad("our retry's save file isn't found");
     Log("net host: WARNING our load can't reach its start point (%s): we load %s once more, the client follows", why, g.load.worldSave.c_str());
@@ -15894,34 +14086,37 @@ void EndSessionForHostLoad(char const* why) {
     Log("net host: WARNING our load can't reach its start point (%s), a second time or with no save to retry: the session ends", why);
     notice::Ended(text::W(text::Id::SessionEnded), text::W(text::Id::OwnLoadFailedRepeatedly), notice::kEndedMs, text::W(text::Id::PreventLoadingLoop));
     for (Peer& p : g.peers)
-        if (p.conn) Disconnect(p.conn, proto::DisconnectReason::HostLoad, true);
+        if (p.who().conn) DropPeer(p.who().conn, proto::DisconnectReason::HostLoad, true);
+}
+
 }
 
 void EndSessionForRepeat(char const* why, char const* cause, uint64_t place, float since) {
     Log("net join: WARNING the host's save led back into the same divergence, %u times within %.0f s of game time (%s on %s; %s, place %016llx; "
         "%.1f s since this world's load): the session ends",
-        kRepeatLimit, kRepeatWindowSeconds, why, g.load.map.c_str(), cause, static_cast<unsigned long long>(place), since);
+        ladder::kRepeatLimit, ladder::kRepeatWindowSeconds, why, g.load.map.c_str(), cause, static_cast<unsigned long long>(place), since);
     notice::Ended(text::W(text::Id::SessionEnded), text::W(text::Id::GamesRepeatDivergence), notice::kEndedMs, text::W(text::Id::PreventResyncLoops));
-    g.ladderAsk = {};
-    if (g.clientToHost) Disconnect(g.clientToHost, proto::DisconnectReason::Repeat, true);
+    if (PlayerRole()) DropPeer(link::ToHost(), proto::DisconnectReason::Repeat, true);
 }
+
+namespace {
 
 void EndSessionForResync(char const* why) {
     Log("net: WARNING the resync failed twice in a row (%s): the session ends", why);
     notice::Ended(text::W(text::Id::SessionEnded), text::W(text::Id::ResyncFailedRepeatedly), notice::kEndedMs, text::W(text::Id::PreventResyncLoops));
-    if (!g.host) {
-        if (g.clientToHost) Disconnect(g.clientToHost, proto::DisconnectReason::Resync, true);
+    if (!HostRole()) {
+        if (PlayerRole()) DropPeer(link::ToHost(), proto::DisconnectReason::Resync, true);
         return;
     }
     for (Peer& p : g.peers)
-        if (p.conn) Disconnect(p.conn, proto::DisconnectReason::Resync, true);
+        if (p.who().conn) DropPeer(p.who().conn, proto::DisconnectReason::Resync, true);
 }
 
 void ClientResyncGiveUp(char const* why) {
     g.resync.clientPhase = State::Resync::ClientPhase::None;
     if (++Other().resyncGiveUps >= 2) return EndSessionForResync(why);
     Log("net join: WARNING resync %u given up here (%s): a fresh one asked of the host", g.resync.sequence, why);
-    Send(g.clientToHost, proto::ResyncRequest{proto::ResyncAsk::GaveUp});
+    SendMsg(link::ToHost(), proto::ResyncRequest{proto::ResyncAsk::GaveUp});
     g.load.startCancel = why;
 }
 
@@ -15932,14 +14127,14 @@ void HostResyncRelease(char const* why, Peer* failed) {
     SendAll(proto::ResyncGivenUp{sequence});
     bool second = false;
     for (Peer& p : g.peers)
-        if (p.conn && (!failed || failed == &p)) second |= ++p.resyncGiveUps >= 2;
+        if (p.who().conn && (!failed || failed == &p)) second |= ++p.resyncGiveUps >= 2;
     if (second && failed && PlayersIn() > 1) {
         Log("net host: WARNING resync %u given up twice in a row by player %d (%s): its part of the session ends, the others play on", sequence,
             failed->slot + 1, why);
         HostPlayerLeft(*failed, proto::LeaveReason::Left, true);
-        Disconnect(failed->conn, proto::DisconnectReason::Resync, true);
-        HostPeerGone(failed->conn, failed);
-        joining = std::any_of(g.peers.begin(), g.peers.end(), [](Peer const& p) { return p.conn && p.joining; });
+        DropPeer(failed->who().conn, proto::DisconnectReason::Resync, true);
+        HostPeerGone(failed->who().conn, failed);
+        joining = std::any_of(g.peers.begin(), g.peers.end(), [](Peer const& p) { return p.who().conn && p.joining; });
     } else if (second) {
         return EndSessionForResync(why);
     }
@@ -16030,12 +14225,22 @@ bool HostSaveGate(SaveGate& s, double now, std::string* reason) {
     return true;
 }
 
+bool HostFirstCheckFirst(State::Resync const& r) {
+    if (!r.carried || !r.ladder || r.joining || r.ladderSlot < 1 || r.ladderSlot > kSlots) return false;
+    return g.peers[r.ladderSlot - 1].who().conn && OtherSideHere();
+}
+
 void HostResyncTick(double now) {
     auto& r = g.resync;
     if (r.phase == State::Resync::Phase::None) return;
-    if (!g.host || g.host->connectedPeers == 0) return void(g.resync = {});
+    if (!HostRole() || link::ConnectedCount(link::Listening()) == 0) return void(g.resync = {});
     if (r.phase == State::Resync::Phase::WaitAble) {
         std::string reason;
+        if (HostFirstCheckFirst(r)) {
+            if (r.reasonLogged != "the new area's first check")
+                r.reasonLogged = "the new area's first check", Log("net host: resync %u waits for the new area's first check: equal there, it isn't needed", r.sequence);
+            return;
+        }
         if (!HostSaveGate(r.gate, now, &reason)) {
             if (reason.empty() || reason == r.reasonLogged) return;
             r.reasonLogged = reason;
@@ -16046,6 +14251,7 @@ void HostResyncTick(double now) {
             return Log("net host: resync %u: our game can't save yet (%s)%s", r.sequence, reason.c_str(),
                        r.joining ? ": Player 2 joins when you can save" : ": Player 2 resyncs when you can save");
         }
+        if (g.quickCopy.phase == State::QuickCopy::Phase::Due || g.quickCopy.phase == State::QuickCopy::Phase::Copy) return;
         std::string career = CharacterId();
         if (career.empty()) return HostResyncRelease("no character id");
         r.name = career + "_MECoop";
@@ -16120,11 +14326,87 @@ void HostGameAutoSaveStep() {
     g.zoneSave = {};
 }
 
+void HostQuickSaveKey() {
+    if (!HostRole() || !IsPreRelease(kModVersion)) return;
+    using P = State::QuickCopy::Phase;
+    auto& q = g.quickCopy;
+    if (q.phase != P::None && q.world == g.world.own) return void(q.again = q.phase != P::Quick);
+    std::string const career = CharacterId();
+    q = {};
+    if (career.empty()) return;
+    q.world = g.world.own;
+    q.quickFile = SaveFolder() + Wide(career) + L"\\" + Wide(career) + L"_QuickSave.pcsav";
+    FileWriteTime(q.quickFile, &q.seen);
+    q.phase = P::Quick;
+}
+
+int NextSaveNumber(std::string const& career) {
+    std::wstring const folder = SaveFolder() + Wide(career) + L"\\", prefix = Wide(career) + L"_";
+    WIN32_FIND_DATAW found;
+    HANDLE const find = FindFirstFileW((folder + prefix + L"*.pcsav").c_str(), &found);
+    if (find == INVALID_HANDLE_VALUE) return 0;
+    int highest = 0;
+    do {
+        wchar_t* end = nullptr;
+        wchar_t const* const digits = found.cFileName + prefix.size();
+        long const number = wcstol(digits, &end, 10);
+        if (end != digits && !_wcsicmp(end, L".pcsav") && number > highest && number <= 999) highest = static_cast<int>(number);
+    } while (FindNextFileW(find, &found));
+    bool const whole = GetLastError() == ERROR_NO_MORE_FILES;
+    FindClose(find);
+    return whole && highest < 999 ? highest + 1 : 0;
+}
+
+void HostQuickCopyTick(double now) {
+    using P = State::QuickCopy::Phase;
+    auto& q = g.quickCopy;
+    if (q.phase == P::None) return;
+    if (q.world != g.world.own) {
+        if (q.phase != P::Quick) Log("net host: our quick save's numbered copy dropped: another world loaded before it was saved");
+        return void(q = {});
+    }
+    UBioSaveGame* const game = World() ? World()->CurrentGame : nullptr;
+    if (!game || game->m_bSavingGame) return;
+    if (q.phase == P::Copy) {
+        if (game != q.game.Raw() || !q.game.Get()) Log("net host: WARNING our quick save's numbered copy %s: our save game object went during the save", q.name.c_str());
+        else if (GetFileAttributesW((SaveFolder() + Wide(CharacterId()) + L"\\" + Wide(q.name) + L".pcsav").c_str()) == INVALID_FILE_ATTRIBUTES)
+            Log("net host: our quick save's numbered copy %s wasn't written: another save came in between", q.name.c_str());
+        else if (game->m_bLastSaveSuccess) Log("net host: our quick save is kept as %s too", q.name.c_str());
+        else Log("net host: WARNING our quick save's numbered copy %s failed (the quick save itself is written)", q.name.c_str());
+        if (!q.again) return void(q = {});
+        q.again = false, q.phase = P::Quick;
+    }
+    if (q.phase == P::Quick) {
+        FILETIME written;
+        if (!FileWriteTime(q.quickFile, &written) || CompareFileTime(&written, &q.seen) == 0) return;
+        q.seen = written, q.gate = {}, q.reasonLogged.clear(), q.phase = P::Due;
+    }
+    if (g.resync.phase != State::Resync::Phase::None && g.resync.phase != State::Resync::Phase::WaitAble) return;
+    std::string reason;
+    if (!HostSaveGate(q.gate, now, &reason)) {
+        if (!reason.empty() && reason != q.reasonLogged) Log("net host: our quick save's numbered copy waits: our game can't save yet (%s)", reason.c_str());
+        if (!reason.empty()) q.reasonLogged = reason;
+        return;
+    }
+    std::string const career = CharacterId();
+    int const number = NextSaveNumber(career);
+    char digits[8];
+    snprintf(digits, sizeof digits, "%02d", number);
+    q.name = career + "_" + digits;
+    std::wstring const file = SaveFolder() + Wide(career) + L"\\" + Wide(q.name) + L".pcsav";
+    if (!number || GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES)
+        return Log("net host: our quick save isn't kept as a numbered save: career %s has no free number we can tell", career.c_str()), void(q = {});
+    loot::BeforeSave("a quick save's numbered copy");
+    ConsoleCommand(L"quicksavegame " + Wide(q.name) + L" DevId=-1", nullptr);
+    if (!game->m_bSavingGame) return Log("net host: our quick save isn't kept as a numbered save: our game didn't start the save"), void(q = {});
+    q.game = game, q.phase = P::Copy;
+}
+
 void HostZoneSaveTick(double now) {
     auto& z = g.zoneSave;
     using P = State::ZoneSave::Phase;
     if (z.phase == P::None) return;
-    if (!g.host) return void(z = {});
+    if (!HostRole()) return void(z = {});
     if (z.phase == P::Due) {
         if (!PlayersIn()) {
             Log("net host: the zone autosave on %s dropped: player 2 left before it", z.map.c_str());
@@ -16191,58 +14473,15 @@ void HostOnSaveLoading(Peer& p, proto::SaveLoading const& loading) {
     p.load.waitLoading = false, g.resync.clientLoads = true;
     p.load.remoteMap.clear(), p.load.remoteWorldKnown = false;
     Log("net host: resync %u: the client loads our save", m->sequence);
-    if (g_playersAdmitted > 1) Log("net host: resync %u: player %d loads our save", m->sequence, p.slot + 1);
+    if (session::Admitted() > 1) Log("net host: resync %u: player %d loads our save", m->sequence, p.slot + 1);
 }
 
 bool g_hostSavesRescan = false;
 
-std::wstring HostSavesList() {
-    return DataDir() + L"host-saves.txt";
-}
-
-std::vector<std::wstring> ListedHostSaves() {
-    std::vector<std::wstring> out;
-    HANDLE h = CreateFileW(HostSavesList().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return out;
-    std::string text;
-    char buf[4096];
-    DWORD got = 0;
-    while (ReadFile(h, buf, sizeof buf, &got, nullptr) && got) text.append(buf, got);
-    CloseHandle(h);
-    for (size_t at = 0; at < text.size();) {
-        size_t end = text.find('\n', at);
-        std::string line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
-        at = end == std::string::npos ? text.size() : end + 1;
-        if (!line.empty()) out.push_back(FromUtf8(line));
-    }
-    return out;
-}
-
-void NoteHostSave(std::wstring const& file) {
-    HANDLE h = CreateFileW(HostSavesList().c_str(), FILE_APPEND_DATA, 0, nullptr, OPEN_ALWAYS, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return Log("net join: WARNING the host's save copy %s couldn't be listed: it stays after the session", ToUtf8(file).c_str());
-    std::string line = ToUtf8(file) + "\n";
-    DWORD wrote = 0;
-    WriteFile(h, line.data(), static_cast<DWORD>(line.size()), &wrote, nullptr);
-    CloseHandle(h);
-}
-
-std::set<std::wstring> g_straysNamed;
+[[maybe_unused]] bool const g_saveFolderSet = (host_saves::SetSaveFolder(SaveFolder), true);
 
 void ForgetHostSaves(char const* why) {
-    g_straysNamed.clear();
-    std::vector<std::wstring> files = ListedHostSaves();
-    if (files.empty()) return;
-    unsigned deleted = 0, gone = 0, kept = 0;
-    for (std::wstring const& file : files) {
-        if (DeleteFileW(file.c_str())) ++deleted;
-        else if (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) ++gone;
-        else ++kept, Log("net join: WARNING the host's save copy %s couldn't be deleted (error %lu)", ToUtf8(file).c_str(), GetLastError());
-        if (size_t slash = file.find_last_of(L'\\'); slash != std::wstring::npos) RemoveDirectoryW(file.substr(0, slash).c_str());
-    }
-    if (!kept) DeleteFileW(HostSavesList().c_str());
-    g_hostSavesRescan = deleted > 0;
-    Log("net join: the host's save copies in our save folder deleted (%s): %u deleted, %u gone already, %u kept", why, deleted, gone, kept);
+    if (host_saves::Forget(why)) g_hostSavesRescan = true;
 }
 
 void HostSavesRescanTick() {
@@ -16256,68 +14495,27 @@ void HostSavesRescanTick() {
 void ClientOnSaveFile(proto::SaveFile const& save) {
     proto::SaveFile const* m = &save;
     std::string const& name = m->name;
-    uint8_t const* bytes = m->file.data();
-    DWORD size = static_cast<DWORD>(m->file.size());
     g.join.awaitingHostLoad = false;
     if ((g.load.startPending || g.load.startWaiting) && m->sequence != g.load.startResync) g.load.startCancel = "a newer save of the host's came";
     g.resync.sequence = m->sequence;
-    size_t under = name.rfind('_');
-    if (under == std::string::npos || name.find_first_of("\\/.:") != std::string::npos) {
+    if (!host_saves::NameOk(name)) {
         Log("net join: WARNING host's save name %s refused", name.c_str());
         return ClientResyncGiveUp("the host's save name refused");
     }
-    std::string career = name.substr(0, under);
-    std::wstring folder = SaveFolder() + Wide(career) + L"\\";
-    CreateDirectoryW(folder.c_str(), nullptr);
-    std::vector<std::wstring> listed = ListedHostSaves();
+    proto::SaveFileGame why;
+    if (!ReadGameTail(m->game, why, "save", link::ToHost())) return;
     std::string local;
-    std::wstring file;
-    for (uint32_t n = m->sequence; n < m->sequence + 1000; ++n) {
-        std::string const candidate = name + std::to_string(n);
-        std::wstring const path = folder + Wide(candidate) + L".pcsav";
-        WIN32_FILE_ATTRIBUTE_DATA there{};
-        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &there)) {
-            DWORD const error = GetLastError();
-            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
-                local = candidate, file = path;
-                break;
-            }
-            if (g_straysNamed.insert(path).second) Log("net join: our save folder's %s can't be read (error %lu): skipped", candidate.c_str(), error);
-            continue;
-        }
-        if (!g_straysNamed.insert(path).second) continue;
-        SYSTEMTIME at{};
-        FileTimeToSystemTime(&there.ftLastWriteTime, &at);
-        bool const ours = std::find(listed.begin(), listed.end(), path) != listed.end();
-        Log("net join: our save folder has %s (written %04u-%02u-%02u %02u:%02u UTC), %s: kept, the host's save goes under another name",
-            candidate.c_str(), at.wYear, at.wMonth, at.wDay, at.wHour, at.wMinute,
-            ours ? "a listed copy of ours not deleted yet" : "not one of our listed copies (delete it if it's an old copy of ours)");
-    }
-    if (local.empty()) {
-        Log("net join: WARNING the host's save %s: no free copy name from %s%u on: not written", name.c_str(), name.c_str(), m->sequence);
-        return ClientResyncGiveUp("the host's save found no free copy name");
-    }
-    std::wstring const temp = file + L".tmp";
-    HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    DWORD wrote = 0;
-    bool ok = h != INVALID_HANDLE_VALUE && WriteFile(h, bytes, size, &wrote, nullptr) && wrote == size;
-    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    if (!ok || !MoveFileExW(temp.c_str(), file.c_str(), 0)) {
-        if (h != INVALID_HANDLE_VALUE) DeleteFileW(temp.c_str());
-        Log("net join: WARNING couldn't write the host's save %s", local.c_str());
-        return ClientResyncGiveUp("the host's save couldn't be written here");
-    }
-    if (std::find(listed.begin(), listed.end(), file) == listed.end()) NoteHostSave(file);
+    if (char const* const failed = host_saves::Write(save, &local)) return ClientResyncGiveUp(failed);
     if (USFXEngine* engine = SaveEngine()) {
         USFXEngine_execScanSaveData_Parms scan;
         CallFunction(engine, L"ScanSaveData", &scan, true);
     }
     g.resync.clientPhase = State::Resync::ClientPhase::WaitRecord;
     g.resync.loadName = local, g.resync.sequence = m->sequence, g.resync.sinceMs = NowMs();
-    g.resync.loadAnswersLadder = m->ladder;
-    g.load.noteReason = m->reason, g.load.noteOwed = true, g.load.noteSequence = m->sequence;
+    g.resync.loadAnswersLadder = why.ladder;
+    g.load.noteReason = why.reason, g.load.noteOwed = true, g.load.noteSequence = m->sequence;
     g.join.awaitingSave = false, g.join.newCareer = false;
-    Log("net join: resync %u: the host's save %s (%u bytes) written as %s; rescanning", m->sequence, name.c_str(), static_cast<unsigned>(size),
+    Log("net join: resync %u: the host's save %s (%u bytes) written as %s; rescanning", m->sequence, name.c_str(), static_cast<unsigned>(m->file.size()),
         local.c_str());
 }
 
@@ -16335,7 +14533,7 @@ void ClientResyncTick(double now) {
             return ClientResyncGiveUp("its copy isn't in our save list after its rescan");
         }
         JoinRelease("loading the host's save");
-        Send(g.clientToHost, proto::SaveLoading{r.sequence});
+        SendMsg(link::ToHost(), proto::SaveLoading{r.sequence});
         Other().load.settled = false;
         if (!StartLoad(r.loadName, true)) return ClientResyncGiveUp("our load of the host's save couldn't be issued");
         r.clientPhase = State::Resync::ClientPhase::Loading;
@@ -16349,8 +14547,7 @@ void ClientSaveLoaded() {
     r.clientPhase = State::Resync::ClientPhase::None;
     Other().resyncGiveUps = 0;
     Log("net join: resync %u: the host's save loaded (%.0f ms); syncing", r.sequence, NowMs() - r.sinceMs);
-    if (g.sync.diverged) Log("net join: the divergence (%s) ends: the host's save loaded here", g.sync.divergedWhy.c_str());
-    g.sync.diverged = false, g.sync.divergedWhy.clear();
+    ladder::SaveLoaded();
 }
 
 void ClientNewWorld() {
@@ -16361,10 +14558,11 @@ void ClientNewWorld() {
     g_held.clear();
     g_holdLines = 0;
     g.join.world = {};
+    brake::NewWorld();
     g.join.heldEquip.clear();
     Other().world.peerKnown = Other().world.pendingKnown = false;
-    Other().sync.status = proto::SyncStatus::Checking, Other().sync.mismatch = 0, g.sync.where.clear();
-    g.sync.asks.clear(), g.sync.repairPending = false, g.sync.resyncAsked = false, g.sync.plotAsked = false, g.sync.repairParts = 0;
+    Other().sync.status = proto::SyncStatus::Checking, Other().sync.mismatch = 0;
+    ladder::NewWorld();
     g.gapStarts.clear();
     g_existsNewWorld = !g_existsDiffer.empty();
     g_existsWhere.clear();
@@ -16375,24 +14573,24 @@ void ClientNewWorld() {
 }
 
 bool LoadWaitWords(std::wstring* heading, std::wstring* line, std::wstring* hint) {
-    bool const gameOver = !g.host && g.join.active && g.clientWelcomed && GameOverPanel(nullptr);
+    bool const gameOver = !HostRole() && g.join.active && g.clientWelcomed && GameOverPanel(nullptr);
     if (!LoadWaiting() && !AwaitingHostSave() && !gameOver) return false;
     hint->clear();
     size_t joiners = 0;
-    std::wstring const joining = g.host ? PeerNames([](Peer const& p) { return p.joining; }, &joiners) : std::wstring();
+    std::wstring const joining = HostRole() ? PeerNames([](Peer const& p) { return p.joining; }, &joiners) : std::wstring();
     std::wstring const joinHeading = joiners > 1 ? text::W(text::Id::PlayersJoining, {joining})
                                                  : text::W(text::Id::PlayerJoining, {joiners ? joining : names::Partner()});
-    if (g.host && g.resync.phase == State::Resync::Phase::WaitAble && g.resync.joining && DesignerNoSave())
+    if (HostRole() && g.resync.phase == State::Resync::Phase::WaitAble && g.resync.joining && DesignerNoSave())
         return *heading = joinHeading, *line = text::W(text::Id::JoinOnLoad), *hint = text::W(text::Id::NoSaveHint), true;
-    if (g.host && g.resync.phase == State::Resync::Phase::WaitAble && g.resync.joining)
+    if (HostRole() && g.resync.phase == State::Resync::Phase::WaitAble && g.resync.joining)
         return *heading = joinHeading, *line = text::W(text::Id::JoinWhenSavePossible), *hint = text::W(text::Id::KeepPlaying), true;
-    if (g.host && g.resync.joining && (g.resync.phase == State::Resync::Phase::Saving || g.resync.phase == State::Resync::Phase::Sent))
+    if (HostRole() && g.resync.joining && (g.resync.phase == State::Resync::Phase::Saving || g.resync.phase == State::Resync::Phase::Sent))
         return *heading = joinHeading, *line = text::W(text::Id::LoadingCurrentGame), true;
-    if (!g.host && (g.join.awaitingHostLoad || gameOver))
+    if (!HostRole() && (g.join.awaitingHostLoad || gameOver))
         return *heading = text::W(text::Id::WaitingFor, {names::Host()}), *line = text::W(text::Id::ContinueOnTheirLoad), true;
-    if (!g.host && g.join.awaitingSave)
+    if (!HostRole() && g.join.awaitingSave)
         return *heading = text::W(text::Id::WaitingFor, {names::Host()}), *line = text::W(text::Id::YouJoinWhenSavePossible), true;
-    if (g.host) {
+    if (HostRole()) {
         size_t waited = 0;
         std::wstring const who = PeerNames([](Peer const& p) { return SyncWaitsFor(p) && !p.load.settled; }, &waited);
         return *heading = text::W(text::Id::WaitingFor, {waited ? who : names::Partner()}),
@@ -16401,27 +14599,10 @@ bool LoadWaitWords(std::wstring* heading, std::wstring* line, std::wstring* hint
     return *heading = text::W(text::Id::WaitingFor, {names::Host()}), *line = text::W(text::Id::TheirGameStillLoading), true;
 }
 
-void AfterReplay() {
-    if (g.host) return;
-    Other().brake.lagKnown = ClientLag(&Other().brake.lag);
-    if (!Other().brake.lagKnown) Other().brake.lag = 0;
-    uint8_t world = 0;
-    uint32_t pass = 0;
-    Other().brake.caughtUp = lockstep::ReplayedPass(&world, &pass) && world == g.join.world.hostKismetWorld && pass >= g.join.world.hostPass;
-    std::string stall = lockstep::StallText();
-    bool stallBrakes = lockstep::StallOnPrecondition() && (lockstep::StallOnLoad() || lockstep::StallSeconds() < kStallBrakeS);
-    bool resync = g.resync.clientPhase != State::Resync::ClientPhase::None || g.join.awaitingSave || g.sync.resyncAsked;
-    Other().brake.cantWhy = !g.clientWelcomed || !Other().load.settled || g.load.holding ? "a load"
-                      : resync                                              ? "a resync"
-                      : !Other().present.hostCouldPause                           ? "the host can't pause here"
-                      : !stall.empty() && !stallBrakes                       ? stall
-                                                                            : std::string();
-}
-
 void Resync() {
-    if (g.host) return HostResyncStart("asked here", false);
+    if (HostRole()) return HostResyncStart("asked here", false);
     if (!g.join.active || !g.clientWelcomed) return Log("net: resync: not connected");
-    Send(g.clientToHost, proto::ResyncRequest{});
+    SendMsg(link::ToHost(), proto::ResyncRequest{});
     g.load.startCancel = "we asked the host for a resync";
     Log("net join: resync asked of the host");
 }
@@ -16477,16 +14658,15 @@ namespace {
 wrap::Wrapped g_destroy{L"Function Engine.Actor.Destroy"};
 UFunction* g_corpseCleanupTimer = nullptr;
 UFunction* g_placeableCleanupTimer = nullptr;
-constexpr double kCorpseUnseenFreshMs = 5000;
 struct CorpseStats {
     unsigned held = 0, reported = 0, removedBoth = 0, sent = 0, destroyedHere = 0, notFound = 0, logged = 0;
 } g_corpseStats;
 
 bool CorpseHost() {
-    return g.host && g.host->connectedPeers > 0 && !g.join.active;
+    return HostRole() && link::ConnectedCount(link::Listening()) > 0 && !g.join.active;
 }
 bool CorpseClient() {
-    return !g.host && g.join.active && g.clientWelcomed;
+    return !HostRole() && g.join.active && g.clientWelcomed;
 }
 
 void HostNoteCorpse(APawn* pawn, uint32_t id) {
@@ -16499,7 +14679,7 @@ void HostForgetCorpse(APawn* pawn) {
 
 bool PawnName(AActor* pawn, uint32_t& id, std::string& ref) {
     id = 0, ref.clear();
-    if (g.host) {
+    if (HostRole()) {
         auto c = g.corpses.find(pawn);
         id = c != g.corpses.end() && c->second.self.Is(pawn) ? c->second.id : pawn->IsA(APawn::StaticClass()) ? HostIdOf(static_cast<APawn*>(pawn)) : 0;
     } else {
@@ -16511,7 +14691,7 @@ bool PawnName(AActor* pawn, uint32_t& id, std::string& ref) {
 }
 
 AActor* PawnByName(uint32_t id, std::string const& ref) {
-    if (id && g.host) {
+    if (id && HostRole()) {
         for (auto const& [pawn, c] : g.corpses)
             if (c.id == id && c.self.Get()) return pawn;
         for (HostActor const& a : g.hostActors)
@@ -16527,7 +14707,7 @@ AActor* PawnByName(uint32_t id, std::string const& ref) {
 ActorName NameActor(AActor* a) {
     ActorName n;
     if (!a) return n;
-    n.id = g.host ? HostIdOf(a) : InHostsTable(a) ? ClientActorId(a) : 0;
+    n.id = HostRole() ? HostIdOf(a) : InHostsTable(a) ? ClientActorId(a) : 0;
     if (!n.id) n.ref = kismet::ActorRef(a);
     return n;
 }
@@ -16549,17 +14729,17 @@ AActor* HolderNamed(uint32_t id, std::string const& ref) {
 
 AActor* ActorNamed(uint32_t id, std::string const& ref) {
     if (!id) return ref.empty() ? nullptr : kismet::ResolveActorRef(ref);
-    if (!g.host) return ClientActorFor(id);
+    if (!HostRole()) return ClientActorFor(id);
     for (HostActor const& a : g.hostActors)
         if (a.id == id) return a.pawn.Get();
     return nullptr;
 }
 
 template <class M>
-void SendPawnRef(ENetPeer* peer, uint32_t id, std::string const& ref) {
+void SendPawnRef(link::Conn peer, uint32_t id, std::string const& ref) {
     M m;
     m.id = id, m.ref = ref;
-    Send(peer, m);
+    SendMsg(peer, m);
 }
 
 void CorpseRetryLater(AActor* actor) {
@@ -16578,11 +14758,8 @@ void CorpseRetryLater(AActor* actor) {
     CallFunction(actor, L"SetTimer", &p, true);
 }
 
-bool PlayersDontSee(Corpse const& c, double now) {
-    if (!PlayersIn()) return false;
-    for (Peer const& p : g.peers)
-        if (p.conn && now - c.clientUnseenMs[static_cast<size_t>(p.slot - 1)] > kCorpseUnseenFreshMs) return false;
-    return true;
+bool PlayerIn(int slot) {
+    return std::any_of(g.peers.begin(), g.peers.end(), [&](Peer const& p) { return p.slot == slot && p.who().conn; });
 }
 
 bool CorpseCleanupHeld(AActor* pawn) {
@@ -16590,17 +14767,16 @@ bool CorpseCleanupHeld(AActor* pawn) {
     std::string ref;
     if (!(CorpseHost() || CorpseClient()) || !PawnName(pawn, id, ref)) return false;
     double now = NowMs();
-    if (g.host) {
+    if (HostRole()) {
         Corpse& c = g.corpses.try_emplace(pawn, Corpse{pawn, id}).first->second;
-        if (PlayersDontSee(c, now)) return ++g_corpseStats.removedBoth, false;
-        c.hostUnseenMs = now;
+        if (c.unseen.HostUnseen(now, PlayerIn)) return ++g_corpseStats.removedBoth, false;
     } else {
-        SendPawnRef<proto::CorpseUnseen>(g.clientToHost, id, ref);
+        SendPawnRef<proto::CorpseUnseen>(link::ToHost(), id, ref);
         ++g_corpseStats.reported;
     }
     CorpseRetryLater(pawn);
     if (g_corpseStats.held++ < 10)
-        Log("net: body %s held: our player can't see it, %s", PathOf(pawn).c_str(), g.host ? "the client's may" : "the host decides");
+        Log("net: body %s held: our player can't see it, %s", PathOf(pawn).c_str(), HostRole() ? "the client's may" : "the host decides");
     return true;
 }
 
@@ -16630,7 +14806,7 @@ mecoop::ObjRef<AActor> g_removingByView;
 mecoop::ObjRef<AActor> g_removingHosts;
 
 void ClientOwnRemoval(AActor* actor, UObject* by) {
-    if (g.host || !ClientInSession() || g.load.inMapLoad || !actor || g_removingHosts.Is(actor)) return;
+    if (HostRole() || !ClientInSession() || g.load.inMapLoad || !actor || g_removingHosts.Is(actor)) return;
     bool const pawn = actor->IsA(APawn::StaticClass());
     if (!pawn && !actor->IsA(ABioArtPlaceable::StaticClass())) return;
     if (pawn && (lockstep::InUnit() || lockstep::Applying())) return;
@@ -16654,11 +14830,11 @@ void DestroyWrapper(UObject* self, FFrame* stack, void* result) {
     g_destroy.original(self, stack, result);
     g_scriptDestroying = outer;
     if (hold) pawn->bNoDelete = 0;
-    if (pawn && !hold && pawn->bDeleteMe && g.host) {
+    if (pawn && !hold && pawn->bDeleteMe && HostRole()) {
         HostSendDestroyed(pawn, cleanup || g_removingByView.Is(pawn), stack ? stack->Node : nullptr);
         if (pawn->IsA(ABioArtPlaceable::StaticClass())) g_scriptRemoved.emplace_back(pawn);
     }
-    if (pawn && !hold && pawn->bDeleteMe && !g.host) ClientOwnRemoval(pawn, stack ? stack->Node : nullptr);
+    if (pawn && !hold && pawn->bDeleteMe && !HostRole()) ClientOwnRemoval(pawn, stack ? stack->Node : nullptr);
 }
 
 constexpr uintptr_t kObserverActorVtableRva = 0x12935f0;
@@ -16695,12 +14871,12 @@ void DeathEffectEndHook(UBioVisualEffectObserverActor* self, UObject* effect, ui
     g_deathEffectRemoving = outer;
     bool const removed = actor->bDeleteMe;
     if (g_deathEffectHeld != heldBefore) return;
-    if (removed && g.host && actor->IsA(ABioArtPlaceable::StaticClass())) HostSendDestroyed(actor, !rec::CurrentUnit());
+    if (removed && HostRole() && actor->IsA(ABioArtPlaceable::StaticClass())) HostSendDestroyed(actor, !rec::CurrentUnit());
     counters::Add("bodies: a death effect's end removed its actor:", kind + (removed ? "" : " (refused)"), "%s at %.2f s (%s)", path.c_str(), seconds,
-                  g.host ? "the host's" : lockstep::InUnit() ? "ours in a unit" : "ours");
+                  HostRole() ? "the host's" : lockstep::InUnit() ? "ours in a unit" : "ours");
     if (g_deathEffectEnds <= 20)
         Log("bodies: %s removed by its death effect's end at %.2f s%s%s", path.c_str(), seconds, removed ? "" : " (refused)",
-            g.host ? "" : lockstep::InUnit() ? " (ours in our replay of a unit)" : " (ours: not held)");
+            HostRole() ? "" : lockstep::InUnit() ? " (ours in our replay of a unit)" : " (ours: not held)");
 }
 
 constexpr uintptr_t kDestroyByScriptRva = 0x503f89;
@@ -16873,7 +15049,7 @@ void ForgetHeldRemovals() {
 }
 
 void HostActorRemoved(AActor* actor) {
-    if (!g.host) return ClientOwnRemoval(actor, nullptr);
+    if (!HostRole()) return ClientOwnRemoval(actor, nullptr);
     if (!actor || !actor->IsA(ABioArtPlaceable::StaticClass())) return;
     for (mecoop::ObjRef<AActor> const& r : g_scriptRemoved)
         if (r.Is(actor)) {
@@ -16891,11 +15067,8 @@ namespace {
 void HostOnCorpseUnseen(Peer& p, uint32_t id, std::string const& ref) {
     AActor* pawn = PawnByName(id, ref);
     if (!pawn || !(pawn->IsA(ABioPawn::StaticClass()) || pawn->IsA(ABioArtPlaceable::StaticClass()))) return void(++g_corpseStats.notFound);
-    double now = NowMs();
     Corpse& c = g.corpses.try_emplace(pawn, Corpse{pawn, id}).first->second;
-    c.clientUnseenMs[static_cast<size_t>(p.slot - 1)] = now;
-    if (now - c.hostUnseenMs > kCorpseUnseenFreshMs) return;
-    if (!PlayersDontSee(c, now)) return;
+    if (!c.unseen.PlayerUnseen(p.slot, NowMs(), PlayerIn)) return;
     ++g_corpseStats.removedBoth;
     Log("net host: body %s: neither player sees it, removed", PathOf(pawn).c_str());
     alignas(16) unsigned char parms[16] = {};
@@ -16975,400 +15148,8 @@ void ClientOnActorSpawned(proto::ActorSpawned const& m) {
 
 namespace {
 
-using LatentUpdateFn = uint32_t (*)(USequenceOp* op, float deltaTime);
-using LatentDeActivatedFn = void (*)(USequenceOp* op);
-constexpr size_t kUpdateOpSlot = 0x400 / 8, kDeActivatedSlot = 0x410 / 8;
-
-struct LatentVtable {
-    LatentUpdateFn update;
-    LatentDeActivatedFn deActivated;
-};
-std::unordered_map<void**, LatentVtable> g_latentVtables;
-std::unordered_map<void**, LatentVtable> g_passVtables;
-uintptr_t g_latentScannedLevels = 0;
-struct LatentRun {
-    ObjRef<> self;
-    int32_t activation = 0;
-    std::string path;
-    double heldSinceMs = 0;
-    bool finished = false;
-    bool inputWarned = false;
-    record::OutputBits ourOutputs;
-    bool hostEnded = false;
-    bool forced = false;
-    lockstep::EndKind endKind = lockstep::EndKind::Native;
-    record::OutputBits hostOutputs;
-    std::vector<record::VarValue> hostVars;
-};
-std::unordered_map<USequenceOp*, LatentRun> g_latentRuns;
-struct LatentStats {
-    unsigned held = 0, released = 0, forced = 0, native = 0, outputsDiffered = 0, inputsWhileHeld = 0, ownReleased = 0;
-    unsigned instantEnds = 0, instantDiffered = 0;
-    unsigned kindDisagrees = 0, ownDelayEnds = 0;
-} g_latentStats;
-void LatentNewSession() { g_latentStats = {}; }
-
-record::OutputBits OutputImpulses(USequenceOp* op) {
-    record::OutputBits mask;
-    for (unsigned i = 0; i < op->OutputLinks.Count() && i < record::OutputBits::kWidth; ++i)
-        if (op->OutputLinks.GetData()[i].bHasImpulse) mask.Set(i);
-    return mask;
-}
-
-void SetOutputImpulses(USequenceOp* op, record::OutputBits const& mask) {
-    for (unsigned i = 0; i < op->OutputLinks.Count() && i < record::OutputBits::kWidth; ++i) op->OutputLinks.GetData()[i].bHasImpulse = mask.Test(i);
-}
-
-bool HasInputImpulse(USequenceOp* op) {
-    for (unsigned i = 0; i < op->InputLinks.Count(); ++i)
-        if (op->InputLinks.GetData()[i].bHasImpulse) return true;
-    return false;
-}
-
-bool IsCurrentRun(LatentRun const& run, USequenceOp* op) {
-    return run.self.Raw() == op && run.self.Get() && run.activation == op->ActivateCount;
-}
-
-LatentRun& RunOf(USequenceOp* op) {
-    LatentRun& run = g_latentRuns[op];
-    if (run.path.empty() || !IsCurrentRun(run, op)) {
-        run = LatentRun{};
-        run.self = op, run.activation = op->ActivateCount, run.path = PathOf(op);
-    }
-    return run;
-}
-
-static_assert(sizeof(FBioDUITimerDetails) == 0x14, "the designer timer's layout (SDK, LE1)");
-constexpr size_t kTimerFlags = 0x10;
-
-FBioDUITimerDetails* DesignerTimerOf(UBioSeqAct_DUITimer* op) {
-    APlayerController* const pc = LocalPlayerController();
-    UBioSFManager* const manager = pc ? pc->m_oCachedScaleFormManager : nullptr;
-    if (!manager || !manager->IsA(UMassEffectGuiManager::StaticClass())) return nullptr;
-    UBioSFHandler_DesignerUI* const h = static_cast<UMassEffectGuiManager*>(manager)->m_oDUIHandler;
-    if (!h) return nullptr;
-    return op->bModalTimer ? &h->stModalTimer : &h->stPassiveTimer;
-}
-
-bool HostsOutcomeOnly(USequenceOp* op) {
-    return op->IsA(UBioSequenceLatentStateAction::StaticClass()) || op->IsA(UBioSeqAct_FireWeaponAt::StaticClass()) ||
-           op->IsA(UBioSeqAct_UsePowerOn::StaticClass()) || op->IsA(UBioSeqAct_RandomWalk::StaticClass()) ||
-           op->IsA(UBioSeqAct_TurnTowards::StaticClass()) || op->IsA(UBioSeqAct_AutoSave::StaticClass());
-}
-
-bool g_creditsClose = false;
-
-void ClientCreditsCloseTick() {
-    if (std::exchange(g_creditsClose, false) && !g.host) kismetbox::CloseCredits();
-}
-
-uint32_t ForceEnd(USequenceOp* op, LatentUpdateFn original, float deltaTime, record::OutputBits const& hostOutputs) {
-    if (op->IsA(USeqAct_Interp::StaticClass())) {
-        auto* m = static_cast<USeqAct_Interp*>(op);
-        if (!matinee::ForceEnd(op) && m->InterpData) m->SetPosition(m->InterpData->InterpLength, 1);
-        return 1;
-    }
-    if (op->IsA(UBioSeqAct_ActionStation::StaticClass())) {
-        auto* a = static_cast<UBioSeqAct_ActionStation*>(op);
-        int exit = 0;
-        for (unsigned i = 0; i < 32 && !exit; ++i)
-            if (hostOutputs.Test(i)) exit = static_cast<int>(i) + 1;
-        if (a->m_oPawn && a->m_oPawn->m_oBehavior && a->m_bStartedSuccessfully && exit) {
-            a->m_bActionStationComplete = 1;
-            a->m_fDelayBeforeTwitch = 0;
-            a->m_nExitCondition = static_cast<unsigned char>(exit);
-            if (original(op, deltaTime)) return 1;
-            lockstep::Undecided(op, "its update after the forced exit didn't release it: forced through the runner");
-            return 1;
-        }
-        lockstep::Undecided(op, "not started here (no pawn or behavior): forced through the runner");
-        return 1;
-    }
-    if (op->IsA(UBioSeqAct_Delay::StaticClass())) {
-        auto* d = static_cast<UBioSeqAct_Delay*>(op);
-        if (hostOutputs.Test(1)) d->bAborted = 1;
-        else if (hostOutputs.Test(2)) d->bCancelled = 1;
-        else if (hostOutputs.Test(0)) d->RemainingTime = 0, d->bDelayActive = 1;
-        else return lockstep::Undecided(op, "a delay's host end with none of its three outputs: forced through the runner"), 1u;
-        if (original(op, deltaTime)) return 1;
-        lockstep::Undecided(op, "its update after the host's end bit didn't end it: forced through the runner");
-        return 1;
-    }
-    if (op->IsA(UBioSeqAct_MovieBink::StaticClass())) {
-        if (InLoadingMovie(static_cast<ABioPlayerController*>(LocalPlayerController()))) {
-            Log("net latent: %s: the host's end while our loading movie plays: not stopped (ours ends with the load)", PathOf(op).c_str());
-        } else if (UObject* engine = EngineFindObject("Engine.Default__Engine")) {
-            UEngine_execStopMovie_Parms stop;
-            stop.bDelayStopUntilGameHasRendered = 0;
-            CallFunction(engine, L"StopMovie", &stop, true);
-            Log("net latent: %s: our movie stopped at the host's end", PathOf(op).c_str());
-        } else {
-            Log("net latent: WARNING %s: no Engine object, our movie not stopped at the host's end", PathOf(op).c_str());
-        }
-        return 1;
-    }
-    if (op->IsA(UBioSeqAct_BlackScreen::StaticClass())) return 1;
-    if (op->IsA(UBioSeqAct_ShowIntroText::StaticClass())) return 1;
-    if (op->IsA(UBioSeqAct_SkillGame::StaticClass())) {
-        counters::Add("net latent: a mission hack's step ended at the host's end through the runner");
-        return 1;
-    }
-    if (op->IsA(UBioSeqAct_ShowCredits::StaticClass())) {
-        g_creditsClose = true;
-        Log("net latent: %s: the host's credits ended: ours close at our next frame start", PathOf(op).c_str());
-        return 1;
-    }
-    if (HostsOutcomeOnly(op)) return 1;
-    if (op->IsA(USeqAct_StreamInTextures::StaticClass())) {
-        counters::Add("net latent: a texture streaming step ended at the host's end through the runner");
-        return 1;
-    }
-    if (op->IsA(UBioSeqAct_BlockForTextureStreaming::StaticClass())) {
-        lockstep::Undecided(op, "our texture streaming was done before the pass, in flight again at its end there: forced through the runner");
-        return 1;
-    }
-    if (op->IsA(UBioSeqAct_ShowMessage::StaticClass())) {
-        if (hostOutputs.Test(1) || hostOutputs.Test(2)) {
-            uint8_t const button = hostOutputs.Test(1) ? msgbox::kA : msgbox::kB;
-            if (!kismetbox::OnForcedEnd(op, button)) {
-                Log("net latent: WARNING the host's message step %s ended with its button %u, and no box of it is up here (%s)", PathOf(op).c_str(), button,
-                    msgbox::BoxesText().c_str());
-                Diverged("the host's message step ended with its button, and no box of it is up here");
-            }
-        } else if (hostOutputs.Test(0)) {
-            kismetbox::OnTimedEnd(op);
-        }
-        return 1;
-    }
-    lockstep::Undecided(op, "forced through the runner (its DeActivated native, its outputs the host's)");
-    return 1;
-}
-
-uint32_t LatentUpdateInner(USequenceOp* op, float deltaTime);
-
-struct {
-    uint32_t loggedWorld = 0;
-    unsigned logged = 0, warned = 0;
-} g_timerClock;
-
-void TimerClock(UBioSeqAct_DUITimer* op) {
-    FBioDUITimerDetails* const t = DesignerTimerOf(op);
-    uint32_t flags = record::kTimerClockNoHandler;
-    record::Value clock;
-    clock.kind = record::ValueKind::Vector;
-    if (t) {
-        memcpy(&flags, reinterpret_cast<char const*>(t) + kTimerFlags, sizeof flags);
-        memcpy(&clock.vec[0], &t->fCurTime, 4), memcpy(&clock.vec[1], &t->fEndTime, 4), memcpy(&clock.vec[2], &t->fNextInterval, 4);
-    }
-    float const ourTime = t ? t->fCurTime : 0;
-    if (rec::OnTimerClock(op, &flags, &clock) != rec::TimerClockAsk::Answered) return;
-    if (g_timerClock.loggedWorld != rec::KismetWorld()) g_timerClock.loggedWorld = rec::KismetWorld(), g_timerClock.logged = 0, g_timerClock.warned = 0;
-    if ((flags & record::kTimerClockNoHandler) || !t) {
-        if (!(flags & record::kTimerClockNoHandler) || t) {
-            if (g_timerClock.warned++ < 20)
-                Log("net join: WARNING the designer timer of %s: %s", PathOf(op).c_str(),
-                    t ? "the host's update found no designer handler, ours has one" : "the host's update read its designer handler's timer, we have none");
-            Diverged("a designer timer read on one game only");
-        }
-        return;
-    }
-    float host = 0, end = 0, next = 0;
-    memcpy(&host, &clock.vec[0], 4), memcpy(&end, &clock.vec[1], 4), memcpy(&next, &clock.vec[2], 4);
-    t->fCurTime = host, t->fEndTime = end, t->fNextInterval = next;
-    memcpy(reinterpret_cast<char*>(t) + kTimerFlags, &flags, sizeof flags);
-    if (g_timerClock.logged < 20 && (g_timerClock.logged == 0 || std::fabs(host - ourTime) >= 0.1f)) {
-        ++g_timerClock.logged;
-        Log("net join: the designer timer of %s set to the host's: time %.3f (ours %.3f), flags 0x%x", PathOf(op).c_str(), host, ourTime, flags);
-    }
-}
-
-uint32_t LatentUpdateHook(USequenceOp* op, float deltaTime) {
-    loaderguard::Frame frame;
-    rec::OpCall call(op, rec::Slot::Update);
-    if (op->IsA(UBioSeqAct_DUITimer::StaticClass())) TimerClock(static_cast<UBioSeqAct_DUITimer*>(op));
-    if (auto pass = g_passVtables.find(*reinterpret_cast<void***>(op)); pass != g_passVtables.end()) return call.Done(pass->second.update(op, deltaTime));
-    return call.Done(LatentUpdateInner(op, deltaTime));
-}
-
-uint32_t UpdateOf(USequenceOp* op, float deltaTime, LatentUpdateFn original) {
-    if (lockstep::InUnit() && op->IsA(USeqAct_Interp::StaticClass())) return matinee::ControlUpdate(op, deltaTime, original);
-    return original(op, deltaTime);
-}
-
-uint32_t LatentUpdateInner(USequenceOp* op, float deltaTime) {
-    auto vt = g_latentVtables.find(*reinterpret_cast<void***>(op));
-    if (vt == g_latentVtables.end()) return 1;
-    LatentUpdateFn original = vt->second.update;
-    if (!lockstep::HostBound()) {
-        auto held = g_latentRuns.find(op);
-        if (held == g_latentRuns.end() || !held->second.finished || !IsCurrentRun(held->second, op)) return UpdateOf(op, deltaTime, original);
-        SetOutputImpulses(op, held->second.ourOutputs);
-        if (g_latentStats.ownReleased++ < 20)
-            Log("net join: timed step %s (run %d), held after its end, ends with its own outputs %s: our Kismet runs on its own again",
-                held->second.path.c_str(), op->ActivateCount, record::HexOf(held->second.ourOutputs).c_str());
-        return 1;
-    }
-    UObject* callOp = nullptr;
-    rec::Slot slot = rec::Slot::Update;
-    uint32_t j = 0;
-    if (!rec::CurrentCall(&callOp, &slot, &j) || callOp != op || slot != rec::Slot::Update) return UpdateOf(op, deltaTime, original);
-    record::TimedEnd const* end = lockstep::TakeHostEnd(op, rec::Slot::Update, j);
-    if (end && !rec::StepEndsAtHosts(op)) {
-        if (g_latentStats.kindDisagrees++ < 5)
-            Log("net join: the host's timed end for %s, which our recorder classes clock-only: the classes disagree", PathOf(op).c_str());
-        Diverged("a host's timed end for a step classed clock-only here");
-    }
-    record::Running const* running = !end ? lockstep::TakeHostRunning(op, j) : nullptr;
-    LatentRun& run = RunOf(op);
-    if (run.finished) {
-        if (end) {
-            run.hostEnded = true, run.hostOutputs = end->outputs, run.hostVars = end->vars;
-            run.endKind = lockstep::EndKind::Held, ++g_latentStats.released;
-            return 1;
-        }
-        if (running) SetOutputImpulses(op, running->outputs), lockstep::WriteVars(op, running->vars, false);
-        if (HasInputImpulse(op) && !run.inputWarned) {
-            run.inputWarned = true;
-            if (g_latentStats.inputsWhileHeld++ < 20)
-                Log("net join: timed step %s (run %d) got an input while held after its end (the host's still ran)", run.path.c_str(), op->ActivateCount);
-        }
-        return 0;
-    }
-    bool delay = op->IsA(USeqAct_Delay::StaticClass()), restarts = false;
-    if (!end && op->IsA(UBioSeqAct_Delay::StaticClass())) {
-        auto* d = static_cast<UBioSeqAct_Delay*>(op);
-        if (d->bAborted || d->bCancelled) {
-            if (g_latentStats.ownDelayEnds++ < 20)
-                Log("net join: our own %s of %s refused: the host's end decides", d->bAborted ? "abort" : "cancel", PathOf(op).c_str());
-            d->bAborted = 0, d->bCancelled = 0;
-        }
-    }
-    if (delay) lockstep::DelayBeforeUpdate(op, &restarts);
-    record::OutputBits before = OutputImpulses(op);
-    uint32_t done = UpdateOf(op, deltaTime, original);
-    if (delay) lockstep::DelayAfterUpdate(op, restarts);
-    if (end) {
-        run.hostEnded = true, run.hostOutputs = end->outputs, run.hostVars = end->vars;
-        if (done) {
-            run.endKind = lockstep::EndKind::Native, ++g_latentStats.native;
-            return 1;
-        }
-        run.forced = true, run.endKind = lockstep::EndKind::Forced, ++g_latentStats.forced;
-        return ForceEnd(op, original, deltaTime, end->outputs);
-    }
-    if (!done) {
-        if (running) SetOutputImpulses(op, running->outputs), lockstep::WriteVars(op, running->vars, false);
-        else if (rec::StepEndsAtHosts(op)) SetOutputImpulses(op, before);
-        return 0;
-    }
-    if (!rec::StepEndsAtHosts(op)) return done;
-    run.finished = true, run.ourOutputs = OutputImpulses(op);
-    run.heldSinceMs = NowMs(), ++g_latentStats.held;
-    if (running) SetOutputImpulses(op, running->outputs), lockstep::WriteVars(op, running->vars, false);
-    else SetOutputImpulses(op, before);
-    return 0;
-}
-
-void LatentDeActivatedInner(USequenceOp* op);
-
-void LatentDeActivatedHook(USequenceOp* op) {
-    loaderguard::Frame frame;
-    rec::OpCall call(op, rec::Slot::DeActivated);
-    LatentDeActivatedInner(op);
-    if (lockstep::TestFlipsEnd(op)) {
-        record::OutputBits now = OutputImpulses(op), flipped;
-        for (unsigned i = 0; i < op->OutputLinks.Count() && i < record::OutputBits::kWidth; ++i)
-            if (!now.Test(i)) flipped.Set(i);
-        SetOutputImpulses(op, flipped);
-    }
-}
-
-void SpoilBoundResults(USequenceOp* op) {
-    for (unsigned l = 0; l < op->VariableLinks.Count(); ++l) {
-        FSeqVarLink const& link = op->VariableLinks.GetData()[l];
-        char const* name = link.PropertyName.GetName();
-        if (!name || !link.LinkedVariables.Count() || std::string_view(name) == "None") continue;
-        UProperty* p = FindProperty(op, name);
-        if (!p) continue;
-        std::string const kind = PropertyKind(p), was = FormatValue(op, p);
-        std::string const spoiled = kind == "BoolProperty"  ? (was == "true" ? "false" : "true")
-                                    : kind == "NameProperty" ? "MECoopSpoiled"
-                                    : kind == "FloatProperty" ? "-7777"
-                                    : kind == "IntProperty" || kind == "ByteProperty" ? (was == "7" ? "8" : "7")
-                                                                                      : "";
-        std::string error;
-        if (spoiled.empty() || !SetValue(op, p, spoiled, &error)) continue;
-        Log("lockstep: test: %s's %s (%s) spoiled before the publish: %s -> %s", PathOf(op).c_str(), name, kind.c_str(), was.c_str(), spoiled.c_str());
-    }
-}
-
-void ClientTakeInstantEnd(USequenceOp* op) {
-    UObject* callOp = nullptr;
-    rec::Slot slot = rec::Slot::Update;
-    uint32_t j = 0;
-    if (!lockstep::HostBound() || !rec::CurrentCall(&callOp, &slot, &j) || callOp != op || slot != rec::Slot::DeActivated) return;
-    if (lockstep::TestFlipsOwn(op)) {
-        record::OutputBits now = OutputImpulses(op), flipped;
-        for (unsigned i = 0; i < op->OutputLinks.Count() && i < record::OutputBits::kWidth; ++i)
-            if (!now.Test(i)) flipped.Set(i);
-        SetOutputImpulses(op, flipped);
-    }
-    record::TimedEnd const* end = lockstep::TakeHostEnd(op, rec::Slot::DeActivated, j);
-    if (!end) return;
-    record::OutputBits const ours = OutputImpulses(op);
-    ++g_latentStats.instantEnds;
-    if (ours != end->outputs && g_latentStats.instantDiffered++ < 20)
-        Log("net join: %s ended with the host's outputs %s (ours %s): the host's answer", PathOf(op).c_str(), record::HexOf(end->outputs).c_str(),
-            record::HexOf(ours).c_str());
-    SetOutputImpulses(op, end->outputs);
-    lockstep::WriteVars(op, end->vars, true);
-    if (lockstep::TestSpoils(op)) SpoilBoundResults(op);
-}
-
-void LatentDeActivatedInner(USequenceOp* op) {
-    if (auto pass = g_passVtables.find(*reinterpret_cast<void***>(op)); pass != g_passVtables.end()) {
-        pass->second.deActivated(op);
-        if (!g.host && rec::HostsEnd(op)) ClientTakeInstantEnd(op);
-        return;
-    }
-    auto vt = g_latentVtables.find(*reinterpret_cast<void***>(op));
-    if (!g.host && lockstep::Driven() && rec::InReplayedUnit()) matinee::BeforeDeActivated(op);
-    if (vt != g_latentVtables.end()) vt->second.deActivated(op);
-    if (g.host) return;
-    auto runIt = g_latentRuns.find(op);
-    if (runIt == g_latentRuns.end()) return;
-    LatentRun run = std::move(runIt->second);
-    g_latentRuns.erase(runIt);
-    if (!run.hostEnded || !IsCurrentRun(run, op)) return;
-    record::OutputBits ours = run.finished ? run.ourOutputs | OutputImpulses(op) : OutputImpulses(op);
-    lockstep::NoteEnd(op, run.endKind, ours, run.hostOutputs);
-    if (!run.forced && ours != run.hostOutputs && !HostsOutcomeOnly(op) && g_latentStats.outputsDiffered++ < 20)
-        Log("net join: WARNING timed step %s (run %d) ended with outputs %s here, %s on the host: the host's", run.path.c_str(),
-            op->ActivateCount, record::HexOf(ours).c_str(), record::HexOf(run.hostOutputs).c_str());
-    SetOutputImpulses(op, run.hostOutputs);
-    lockstep::WriteVars(op, run.hostVars, true);
-}
-
-void LatentNewWorld() {
-    g_latentRuns.clear();
-}
-
-bool PatchLatentSlots(void** vtable, LatentUpdateFn update, LatentDeActivatedFn deActivated) {
-    DWORD old;
-    void** first = vtable + kUpdateOpSlot;
-    if (!VirtualProtect(first, (kDeActivatedSlot - kUpdateOpSlot + 1) * sizeof(void*), PAGE_READWRITE, &old)) return false;
-    vtable[kUpdateOpSlot] = reinterpret_cast<void*>(update);
-    vtable[kDeActivatedSlot] = reinterpret_cast<void*>(deActivated);
-    VirtualProtect(first, (kDeActivatedSlot - kUpdateOpSlot + 1) * sizeof(void*), old, &old);
-    return true;
-}
-
-using ActivatedFn = void (*)(USequenceOp* op);
-constexpr size_t kActivatedSlot = 0x408 / 8;
-std::unordered_map<void**, ActivatedFn> g_activatedVtables;
-
 void CheckAddToParty(USequenceOp* op) {
-    if (!g.host || !op->IsA(UBioSeqAct_AddToParty::StaticClass())) return;
+    if (!HostRole() || !op->IsA(UBioSeqAct_AddToParty::StaticClass())) return;
     APawn* const shepard = Shepard();
     auto check = [&](UObject* o) {
         if (!o || !o->IsA(APawn::StaticClass())) return;
@@ -17396,297 +15177,6 @@ void CheckAddToParty(USequenceOp* op) {
     }
 }
 
-struct HandlerRoutes {
-    std::unordered_map<classkey::Key, std::wstring, classkey::Hash> names;
-    std::map<std::pair<classkey::Key, classkey::Key>, bool> has;
-    std::set<classkey::Key> logged;
-    unsigned rewrites = 0, changed = 0;
-} g_routes;
-
-std::wstring const& HandlerNameOf(UClass* opClass) {
-    classkey::Key const key = classkey::Of(opClass);
-    auto it = g_routes.names.find(key);
-    if (it != g_routes.names.end()) return it->second;
-    std::wstring name;
-    char const* text = opClass->Name.GetName();
-    if (char const* under = text ? std::strchr(text, '_') : nullptr; under && under[1]) {
-        name = L"On";
-        for (char const* c = under + 1; *c; ++c) name += static_cast<wchar_t>(*c);
-    }
-    return g_routes.names.emplace(key, std::move(name)).first->second;
-}
-
-bool HasHandler(UObject* target, UClass* opClass) {
-    auto key = std::make_pair(classkey::Of(target->Class), classkey::Of(opClass));
-    auto it = g_routes.has.find(key);
-    if (it != g_routes.has.end()) return it->second;
-    std::wstring const& name = HandlerNameOf(opClass);
-    bool const found = !name.empty() && FindFunction(target, name.c_str());
-    g_routes.has.emplace(key, found);
-    return found;
-}
-
-class RoutedTargets {
-public:
-    explicit RoutedTargets(USequenceOp* op) {
-        if (g.host || !g.join.active || !g.clientWelcomed || !rec::InReplayedUnit()) return;
-        if (!op->IsA(USequenceAction::StaticClass())) return;
-        auto* action = static_cast<USequenceAction*>(op);
-        if (!action->bCallHandler || !action->Targets.Count()) return;
-        APlayerController* pc = LocalPlayerController();
-        APawn* shepard = Shepard();
-        if (!pc || !shepard || shepard->Controller == pc) return;
-        for (unsigned i = 0; i < action->Targets.Count(); ++i) {
-            UObject*& target = action->Targets.GetData()[i];
-            if (target != shepard || HasHandler(shepard, op->Class) || !HasHandler(pc, op->Class)) continue;
-            target = pc;
-            held_.push_back({i, shepard});
-            ++g_routes.rewrites;
-            if (g_routes.logged.insert(classkey::Of(op->Class)).second)
-                Log("net join: %s on Shepard reaches our controller (its handler only a controller has; first of its class): %s",
-                    ToUtf8(HandlerNameOf(op->Class)).c_str(), PathOf(op).c_str());
-            if (!op->IsA(USeqAct_ToggleInput::StaticClass()) && !op->IsA(USeqAct_ToggleHUD::StaticClass()) &&
-                !op->IsA(USeqAct_ForceFeedback::StaticClass()))
-                DivergedHere("a step on Shepard outside the freeze's three classes reached our controller");
-        }
-        if (!held_.empty()) action_ = action, pc_ = pc;
-    }
-    ~RoutedTargets() {
-        if (!action_) return;
-        for (auto const& [i, was] : held_) {
-            UObject** slot = i < action_->Targets.Count() ? &action_->Targets.GetData()[i] : nullptr;
-            if (!slot || *slot != pc_) {
-                if (g_routes.changed++ < 5)
-                    Log("net join: WARNING %s's target %u changed during its call (now %s): not put back", PathOf(action_).c_str(), i,
-                        slot ? FullName(*slot).c_str() : "gone");
-                continue;
-            }
-            *slot = was;
-        }
-    }
-    RoutedTargets(RoutedTargets const&) = delete;
-    RoutedTargets& operator=(RoutedTargets const&) = delete;
-
-private:
-    USequenceAction* action_ = nullptr;
-    APlayerController* pc_ = nullptr;
-    std::vector<std::pair<unsigned, UObject*>> held_;
-};
-
-class StepPlayerController {
-public:
-    explicit StepPlayerController(USequenceOp* op) {
-        if (g.host || !g.join.active || !g.clientWelcomed || !rec::InReplayedUnit() || !op->IsA(UBioSeqAct_OpenShop::StaticClass())) return;
-        APlayerController* pc = LocalPlayerController();
-        APawn* shepard = Shepard();
-        if (!pc || !shepard || shepard->bDeleteMe) return;
-        if (shepard->Controller) {
-            if (lines_++ < 20)
-                Log("net join: %s: Shepard's controller %s already (our controller's pawn %s): as it is", PathOf(op).c_str(), FullName(shepard->Controller).c_str(),
-                    PathOf(pc->Pawn).c_str());
-            return;
-        }
-        shepard->Controller = pc;
-        shepard_ = shepard, pc_ = pc;
-        if (lines_++ < 20)
-            Log("net join: %s: Shepard has no controller (a puppet): ours for the step's call (our controller's pawn %s)", PathOf(op).c_str(),
-                PathOf(pc->Pawn).c_str());
-    }
-    ~StepPlayerController() {
-        if (!shepard_) return;
-        if (shepard_->Controller == pc_) {
-            shepard_->Controller = nullptr;
-            return;
-        }
-        Log("net join: WARNING Shepard's controller became %s during the step's call: kept", FullName(shepard_->Controller).c_str());
-        Diverged("Shepard's controller changed during a step's call with ours standing in");
-    }
-    StepPlayerController(StepPlayerController const&) = delete;
-    StepPlayerController& operator=(StepPlayerController const&) = delete;
-
-private:
-    APawn* shepard_ = nullptr;
-    APlayerController* pc_ = nullptr;
-    static inline unsigned lines_ = 0;
-};
-
-void ActivatedHook(USequenceOp* op) {
-    loaderguard::Frame frame;
-    auto vt = g_activatedVtables.find(*reinterpret_cast<void***>(op));
-    if (vt == g_activatedVtables.end()) return;
-    rec::OpCall call(op, rec::Slot::Activated);
-    if (lockstep::InPass() && (op->IsA(USeqAct_Delay::StaticClass()))) lockstep::DelayStarted(op);
-    if (g.host && !LocalStoryMode()) CheckAddToParty(op);
-    {
-        RoutedTargets routed(op);
-        StepPlayerController controller(op);
-        if (op->IsA(UBioSeqAct_EnterVehicle::StaticClass())) mako::EnterOpActivated(op, vt->second);
-        else vt->second(op);
-    }
-    if (g.host)
-        for (Peer& p : g.peers) HostDoorLockCheck(p, op);
-}
-
-bool PatchActivatedSlot(void** vtable, void* fn) {
-    DWORD old;
-    if (!VirtualProtect(vtable + kActivatedSlot, sizeof(void*), PAGE_READWRITE, &old)) return false;
-    vtable[kActivatedSlot] = fn;
-    VirtualProtect(vtable + kActivatedSlot, sizeof(void*), old, &old);
-    return true;
-}
-
-using SpawnedFn = void (*)(USequenceOp* op, AActor* actor);
-constexpr size_t kSpawnedSlot = 0x478 / 8;
-constexpr uintptr_t kSpawnedRvas[] = {0x53fa90, 0x53fb20};
-std::unordered_map<void**, SpawnedFn> g_spawnedVtables;
-
-void SpawnedHook(USequenceOp* op, AActor* actor) {
-    loaderguard::Frame frame;
-    auto vt = g_spawnedVtables.find(*reinterpret_cast<void***>(op));
-    if (vt == g_spawnedVtables.end()) return;
-    vt->second(op, actor);
-    rec::OnSpawned(op, actor);
-}
-
-bool PatchSpawnedSlot(void** vtable, void* fn) {
-    DWORD old;
-    if (!VirtualProtect(vtable + kSpawnedSlot, sizeof(void*), PAGE_READWRITE, &old)) return false;
-    vtable[kSpawnedSlot] = fn;
-    VirtualProtect(vtable + kSpawnedSlot, sizeof(void*), old, &old);
-    return true;
-}
-
-using CreateActorFn = AActor* (*)(UActorFactory* factory, FVector const* at, FRotator const* facing, USeqAct_ActorFactory const* op);
-constexpr size_t kCreateActorSlot = 0x2c0 / 8;
-constexpr uintptr_t kBioCreateActorRva = 0xbf5020;
-std::unordered_map<void**, CreateActorFn> g_createActorVtables;
-
-bool PatchCreateActorSlot(void** vtable, void* fn) {
-    DWORD old;
-    if (!VirtualProtect(vtable + kCreateActorSlot, sizeof(void*), PAGE_READWRITE, &old)) return false;
-    vtable[kCreateActorSlot] = fn;
-    VirtualProtect(vtable + kCreateActorSlot, sizeof(void*), old, &old);
-    return true;
-}
-
-struct {
-    uint32_t world = 0;
-    unsigned logged = 0;
-} g_factoryTries;
-bool FactoryTryLine() {
-    if (g_factoryTries.world != rec::KismetWorld()) g_factoryTries = {rec::KismetWorld(), 0};
-    return g_factoryTries.logged++ < 40;
-}
-
-AActor* CreateActorHook(UActorFactory* factory, FVector const* at, FRotator const* facing, USeqAct_ActorFactory const* fromOp) {
-    loaderguard::Frame frame;
-    auto vt = g_createActorVtables.find(*reinterpret_cast<void***>(factory));
-    if (vt == g_createActorVtables.end()) return nullptr;
-    auto const original = vt->second;
-    UObject* op = nullptr;
-    rec::Slot slot = rec::Slot::Update;
-    uint32_t j = 0;
-    if (!rec::CurrentCall(&op, &slot, &j) || slot != rec::Slot::Update || !op->IsA(USeqAct_ActorFactory::StaticClass()) ||
-        static_cast<USeqAct_ActorFactory*>(op)->Factory != factory)
-        return original(factory, at, facing, fromOp);
-    rec::FactoryTry t;
-    rec::FactoryTryAsk const ask = rec::OnFactoryTry(op, &t);
-    if (ask == rec::FactoryTryAsk::Record) {
-        AActor* const actor = original(factory, at, facing, fromOp);
-        rec::FactoryTried(op, t, actor != nullptr);
-        counters::Add(actor ? "rec: an actor factory's try made its actor" : "rec: an actor factory's try refused by the world");
-        if (FactoryTryLine())
-            Log("rec: the actor factory %s's try (call %u, n %u) %s, recorded", PathOf(op).c_str(), j, t.n, actor ? "made its actor" : "refused by the world");
-        return actor;
-    }
-    if (ask != rec::FactoryTryAsk::Answered) return original(factory, at, facing, fromOp);
-    if (!t.made) {
-        rec::FactoryTried(op, t, false);
-        counters::Add("net join: the host's refusal of an actor factory's try taken");
-        if (FactoryTryLine()) Log("net join: the actor factory %s's try (call %u, n %u): the host's refusal taken", PathOf(op).c_str(), j, t.n);
-        return nullptr;
-    }
-    bool const was = factory->m_bNoCollisionFail;
-    factory->m_bNoCollisionFail = 1;
-    AActor* const actor = original(factory, at, facing, fromOp);
-    factory->m_bNoCollisionFail = was;
-    rec::FactoryTried(op, t, actor != nullptr);
-    counters::Add("net join: the host's spawn of an actor factory's try taken");
-    if (FactoryTryLine()) Log("net join: the actor factory %s's try (call %u, n %u): the host's spawn taken", PathOf(op).c_str(), j, t.n);
-    if (!actor) {
-        Log("net join: WARNING the actor factory %s's try (call %u, n %u): the host's made an actor, ours none", PathOf(op).c_str(), j, t.n);
-        Diverged("an actor factory's spawn the host made and ours didn't");
-    }
-    return actor;
-}
-
-void HookFactoryOf(USeqAct_ActorFactory* op) {
-    if (!op->Factory) return;
-    void** vtable = *reinterpret_cast<void***>(op->Factory);
-    if (g_createActorVtables.count(vtable)) return;
-    auto original = reinterpret_cast<CreateActorFn>(vtable[kCreateActorSlot]);
-    uintptr_t const rva = reinterpret_cast<uintptr_t>(original) - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    if (rva != kBioCreateActorRva) {
-        static unsigned warned = 0;
-        if (warned++ < 5)
-            Log("net: WARNING %s's factory (%s) has rva 0x%llx as its CreateActor, not BioActorFactory's: its tries aren't the host's", PathOf(op).c_str(),
-                kismet::ClassShortName(op->Factory).c_str(), static_cast<unsigned long long>(rva));
-    } else if (PatchCreateActorSlot(vtable, reinterpret_cast<void*>(&CreateActorHook))) {
-        g_createActorVtables[vtable] = original;
-        Log("net: an actor factory's tries hooked (%s), first in %s", kismet::ClassShortName(op->Factory).c_str(), PathOf(op).c_str());
-    }
-}
-
-void LatentUnpatchAll() {
-    for (auto const& [op, run] : g_latentRuns)
-        if (run.finished && IsCurrentRun(run, op))
-            Log("net join: WARNING timed step %s (run %d) held after its end as the module unloads: the game updates it again",
-                run.path.c_str(), run.activation);
-    for (auto const& [vtable, original] : g_latentVtables) PatchLatentSlots(vtable, original.update, original.deActivated);
-    g_latentVtables.clear();
-    for (auto const& [vtable, original] : g_passVtables) PatchLatentSlots(vtable, original.update, original.deActivated);
-    g_passVtables.clear();
-    for (auto const& [vtable, original] : g_activatedVtables) PatchActivatedSlot(vtable, reinterpret_cast<void*>(original));
-    g_activatedVtables.clear();
-    for (auto const& [vtable, original] : g_spawnedVtables) PatchSpawnedSlot(vtable, reinterpret_cast<void*>(original));
-    g_spawnedVtables.clear();
-    for (auto const& [vtable, original] : g_createActorVtables) PatchCreateActorSlot(vtable, reinterpret_cast<void*>(original));
-    g_createActorVtables.clear();
-}
-
-constexpr size_t kSetVarsSlot = 0x3b8 / 8, kSetVarsSlots = 7;
-enum class VarType : uint8_t { Bool = 0, Int = 1, Float = 2, String = 3, Object = 4, Name = 5, StringRef = 6 };
-using SetBoolVarsFn = void (*)(USequenceOp*, FString const*, uint32_t);
-using SetIntVarsFn = void (*)(USequenceOp*, FString const*, int32_t);
-using SetFloatVarsFn = void (*)(USequenceOp*, FString const*, float);
-using SetStringVarsFn = void (*)(USequenceOp*, FString const*, FString const*);
-using SetObjectVarsFn = void (*)(USequenceOp*, FString const*, UObject*);
-using SetNameVarsFn = void (*)(USequenceOp*, FString const*, SFXName);
-struct SetVarsVtable {
-    void* original[kSetVarsSlots];
-};
-std::unordered_map<void**, SetVarsVtable> g_setVarsVtables;
-struct EventVarStats {
-    unsigned ownBlocked = 0;
-} g_eventVarStats;
-
-std::string FStringText(FString const* s) {
-    return s && s->Length() ? ToUtf8(std::wstring_view(**s)) : std::string();
-}
-
-bool ClientBlocksOwnWrite(USequenceOp* op, FString const* link) {
-    if (g.host || !g.join.active || !kismet::BlocksOwnEvent(op)) return false;
-    if (g_eventVarStats.ownBlocked++ < 10)
-        Log("net join: our own write of %s's \"%s\" blocked (the host's comes)", PathOf(op).c_str(), FStringText(link).c_str());
-    return true;
-}
-
-void* SetVarsOriginal(USequenceOp* op, VarType type) {
-    void** vtable = *reinterpret_cast<void***>(op);
-    auto it = g_setVarsVtables.find(vtable);
-    return it != g_setVarsVtables.end() ? it->second.original[static_cast<size_t>(type)] : vtable[kSetVarsSlot + static_cast<size_t>(type)];
-}
-
 EventActor DescribeVarObject(UObject* o) {
     if (o && o->IsA(AActor::StaticClass())) return DescribeEventActor(o);
     EventActor d;
@@ -17704,142 +15194,27 @@ EventActor DescribeVarObject(UObject* o) {
     return d;
 }
 
-void SetBoolVarsHook(USequenceOp* op, FString const* link, uint32_t value) {
-    loaderguard::Frame frame;
-    if (ClientBlocksOwnWrite(op, link)) return;
-    reinterpret_cast<SetBoolVarsFn>(SetVarsOriginal(op, VarType::Bool))(op, link, value);
-}
-void SetIntVarsHook(USequenceOp* op, FString const* link, int32_t value) {
-    loaderguard::Frame frame;
-    if (ClientBlocksOwnWrite(op, link)) return;
-    reinterpret_cast<SetIntVarsFn>(SetVarsOriginal(op, VarType::Int))(op, link, value);
-}
-void SetFloatVarsHook(USequenceOp* op, FString const* link, float value) {
-    loaderguard::Frame frame;
-    if (ClientBlocksOwnWrite(op, link)) return;
-    reinterpret_cast<SetFloatVarsFn>(SetVarsOriginal(op, VarType::Float))(op, link, value);
-}
-void SetStringVarsHook(USequenceOp* op, FString const* link, FString const* value) {
-    loaderguard::Frame frame;
-    if (ClientBlocksOwnWrite(op, link)) return;
-    reinterpret_cast<SetStringVarsFn>(SetVarsOriginal(op, VarType::String))(op, link, value);
-}
-void SetObjectVarsHook(USequenceOp* op, FString const* link, UObject* value) {
-    loaderguard::Frame frame;
-    if (ClientBlocksOwnWrite(op, link)) return;
-    reinterpret_cast<SetObjectVarsFn>(SetVarsOriginal(op, VarType::Object))(op, link, value);
-}
-void SetNameVarsHook(USequenceOp* op, FString const* link, SFXName value) {
-    loaderguard::Frame frame;
-    if (ClientBlocksOwnWrite(op, link)) return;
-    reinterpret_cast<SetNameVarsFn>(SetVarsOriginal(op, VarType::Name))(op, link, value);
-}
-void SetStringRefVarsHook(USequenceOp* op, FString const* link, int32_t value) {
-    loaderguard::Frame frame;
-    if (ClientBlocksOwnWrite(op, link)) return;
-    reinterpret_cast<SetIntVarsFn>(SetVarsOriginal(op, VarType::StringRef))(op, link, value);
 }
 
-void* const kSetVarsHooks[kSetVarsSlots] = {reinterpret_cast<void*>(&SetBoolVarsHook),   reinterpret_cast<void*>(&SetIntVarsHook),
-                                            reinterpret_cast<void*>(&SetFloatVarsHook),  reinterpret_cast<void*>(&SetStringVarsHook),
-                                            reinterpret_cast<void*>(&SetObjectVarsHook), reinterpret_cast<void*>(&SetNameVarsHook),
-                                            reinterpret_cast<void*>(&SetStringRefVarsHook)};
-
-bool PatchSetVarsSlots(void** vtable, void* const* functions) {
-    DWORD old;
-    void** first = vtable + kSetVarsSlot;
-    if (!VirtualProtect(first, kSetVarsSlots * sizeof(void*), PAGE_READWRITE, &old)) return false;
-    for (size_t i = 0; i < kSetVarsSlots; ++i) first[i] = functions[i];
-    VirtualProtect(first, kSetVarsSlots * sizeof(void*), old, &old);
-    return true;
+void HostStepStarts(USequenceOp* op) {
+    if (HostRole() && !LocalStoryMode()) CheckAddToParty(op);
 }
 
-void SetVarsUnpatchAll() {
-    for (auto const& [vtable, original] : g_setVarsVtables) PatchSetVarsSlots(vtable, original.original);
-    g_setVarsVtables.clear();
+void HostStepStarted(USequenceOp* op) {
+    if (HostRole())
+        for (Peer& p : g.peers) HostDoorLockCheck(p, op);
 }
 
-void KismetHooksTick() {
-    uintptr_t levels = kismet::LevelsSignature();
-    if (levels == g_latentScannedLevels) return;
-    g_latentScannedLevels = levels;
-    std::erase_if(g_latentRuns, [](auto const& r) { return !IsCurrentRun(r.second, r.first); });
+bool FollowsHost() {
+    return !HostRole() && g.join.active;
 }
 
-struct HookCounts {
-    unsigned latent = 0, events = 0, starts = 0, passOnly = 0, spawns = 0;
-};
-unsigned g_foreignSlotLines = 0;
-bool GameCodeInSlots(USequenceObject* o, void** vtable, size_t first, size_t count) {
-    for (size_t i = first; i < first + count; ++i) {
-        if (wrap::InGameImage(vtable[i])) continue;
-        if (g_foreignSlotLines++ < 10)
-            Log("net: WARNING %s's slot +0x%zx holds 0x%llx, not the game's code (another module's wrap?): its steps aren't hooked there",
-                kismet::ClassShortName(o).c_str(), i * sizeof(void*), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vtable[i])));
-        return false;
-    }
-    return true;
+APawn* StoryPlayer() {
+    return Shepard();
 }
 
-void HookClassOf(USequenceObject* o, HookCounts& n) {
-    void** vtable = *reinterpret_cast<void***>(o);
-    if (!o->IsA(USequenceOp::StaticClass()) || o->IsA(USequence::StaticClass())) return;
-    bool event = o->IsA(USequenceEvent::StaticClass());
-    if (event && !g_setVarsVtables.count(vtable)) {
-        SetVarsVtable original;
-        for (size_t i = 0; i < kSetVarsSlots; ++i) original.original[i] = vtable[kSetVarsSlot + i];
-        if (GameCodeInSlots(o, vtable, kSetVarsSlot, kSetVarsSlots) && PatchSetVarsSlots(vtable, kSetVarsHooks))
-            g_setVarsVtables[vtable] = original, ++n.events;
-    }
-    if (!event && !g_activatedVtables.count(vtable)) {
-        auto original = reinterpret_cast<ActivatedFn>(vtable[kActivatedSlot]);
-        if (GameCodeInSlots(o, vtable, kActivatedSlot, 1) && PatchActivatedSlot(vtable, reinterpret_cast<void*>(&ActivatedHook)))
-            g_activatedVtables[vtable] = original, ++n.starts;
-    }
-    if (!event && o->IsA(USeqAct_ActorFactory::StaticClass())) HookFactoryOf(static_cast<USeqAct_ActorFactory*>(o));
-    if (!event && o->IsA(USeqAct_ActorFactory::StaticClass()) && !g_spawnedVtables.count(vtable)) {
-        auto original = reinterpret_cast<SpawnedFn>(vtable[kSpawnedSlot]);
-        uintptr_t rva = reinterpret_cast<uintptr_t>(original) - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-        if (std::find(std::begin(kSpawnedRvas), std::end(kSpawnedRvas), rva) == std::end(kSpawnedRvas)) {
-            static unsigned warned = 0;
-            if (warned++ < 5)
-                Log("net: WARNING %s's spawn slot holds rva 0x%llx, not a factory's we know: its spawns aren't keyed", kismet::ClassShortName(o).c_str(),
-                    static_cast<unsigned long long>(rva));
-        } else if (PatchSpawnedSlot(vtable, reinterpret_cast<void*>(&SpawnedHook))) {
-            g_spawnedVtables[vtable] = original, ++n.spawns;
-        }
-    }
-    if (g_latentVtables.count(vtable)) return;
-    auto pass = g_passVtables.find(vtable);
-    if (!event && static_cast<USequenceOp*>(o)->bLatentExecution) {
-        if (pass != g_passVtables.end()) {
-            g_latentVtables[vtable] = pass->second;
-            g_passVtables.erase(pass);
-            ++n.latent;
-            return;
-        }
-        LatentVtable original{reinterpret_cast<LatentUpdateFn>(vtable[kUpdateOpSlot]), reinterpret_cast<LatentDeActivatedFn>(vtable[kDeActivatedSlot])};
-        if (!(GameCodeInSlots(o, vtable, kUpdateOpSlot, 1) && GameCodeInSlots(o, vtable, kDeActivatedSlot, 1)) ||
-            !PatchLatentSlots(vtable, &LatentUpdateHook, &LatentDeActivatedHook))
-            return;
-        g_latentVtables[vtable] = original;
-        ++n.latent;
-        return;
-    }
-    if (pass != g_passVtables.end()) return;
-    LatentVtable original{reinterpret_cast<LatentUpdateFn>(vtable[kUpdateOpSlot]), reinterpret_cast<LatentDeActivatedFn>(vtable[kDeActivatedSlot])};
-    if (GameCodeInSlots(o, vtable, kUpdateOpSlot, 1) && GameCodeInSlots(o, vtable, kDeActivatedSlot, 1) &&
-        PatchLatentSlots(vtable, &LatentUpdateHook, &LatentDeActivatedHook))
-        g_passVtables[vtable] = original, ++n.passOnly;
-}
-
-std::unordered_map<UObject*, ObjRef<>> g_admitted;
-
-void ForgetWorldObjects() {
-    g_identityHashes.clear();
-    g_admitted.clear();
-}
-
+bool LoadingMovieUp() {
+    return InLoadingMovie(static_cast<ABioPlayerController*>(LocalPlayerController()));
 }
 
 void NoteNamedInNativeSpawn(AActor* actor) {
@@ -17849,7 +15224,7 @@ void NoteNamedInNativeSpawn(AActor* actor) {
     if (!type) {
         if (g.nativeTypeLines++ < 20)
             Log("net host: WARNING %s named inside its native spawn before its actor type was set: keyed at the return", PathOf(actor).c_str());
-        return HostDiverged("a native spawn named inside its call without its actor type");
+        return ladder::HostDiverged("a native spawn named inside its call without its actor type");
     }
     spawn->keyed = actor;
     spawn->n = rec::NoteNativeSpawn(actor);
@@ -17882,7 +15257,7 @@ uint32_t HostActorId(AActor* actor) {
         if (HostWantsLevelPawn(pawn, World())) {
             if (rec::InActorFactoryCall() && !kismet::IsLoadedActor(pawn) && !rec::MadeKeyOf(pawn, &maker, &madePass, &madeN))
                 id = HostAddEntry(pawn, proto::ActorKind::LevelActor, 0, "named inside its Kismet spawn").id;
-            else HostDiverged("a record names " + PathOf(pawn) + ", wanted and not in our synced table");
+            else ladder::HostDiverged("a record names " + PathOf(pawn) + ", wanted and not in our synced table");
         }
     }
     if (HostActor* a = id ? HostActorById(id) : nullptr) HostEnsureAnnounced(*a);
@@ -17891,7 +15266,7 @@ uint32_t HostActorId(AActor* actor) {
 
 void OnKismetSpawn(AActor* actor) {
     if (!actor) return;
-    if (!g.host) return void(g.join.world.pendingDeathsLevels = 0);
+    if (!HostRole()) return void(g.join.world.pendingDeathsLevels = 0);
     for (HostActor& a : g.hostActors)
         if (a.pawn.Is(actor) && a.pawn.Get()) {
             uint32_t world = g_records.StreamWorld();
@@ -17975,29 +15350,6 @@ ABioTriggerStream* CurrentStreamTrigger() {
     return g_currentTrigger ? *g_currentTrigger : nullptr;
 }
 
-void AdmitSequence(UObject* sequence) {
-    if (!sequence) return;
-    auto it = g_admitted.find(sequence);
-    if (it != g_admitted.end() && it->second.Is(sequence)) return;
-    g_admitted[sequence] = sequence;
-    if (!EngineReady() || sequence->IsA(UUISequence::StaticClass()) || !kismet::IsLevelKismet(sequence)) return;
-    if (!loaderguard::Available()) {
-        static bool logged = false;
-        if (!logged) logged = true, Log("net: WARNING the loader has no MECoopLoaderEnter/Leave (older loader): no Kismet step is hooked");
-        return;
-    }
-    HookCounts n;
-    auto const& objects = static_cast<USequence*>(sequence)->SequenceObjects;
-    for (unsigned k = 0; k < objects.Count(); ++k)
-        if (USequenceObject* o = objects.GetData()[k]) HookClassOf(o, n);
-    if (n.latent) Log("net: timed steps: %u more step classes hooked (%zu in all), first in %s", n.latent, g_latentVtables.size(), PathOf(sequence).c_str());
-    if (n.passOnly)
-        Log("net: the pass recorder: %u more step and event classes' updates and ends observed (%zu in all)", n.passOnly, g_passVtables.size());
-    if (n.starts) Log("net: steps' starts: %u more step classes hooked (%zu in all)", n.starts, g_activatedVtables.size());
-    if (n.spawns) Log("net: actor factories' spawns: %u more classes hooked (%zu in all), first in %s", n.spawns, g_spawnedVtables.size(), PathOf(sequence).c_str());
-    if (n.events) Log("net: events' variables: %u more event classes' writes hooked (%zu in all)", n.events, g_setVarsVtables.size());
-}
-
 bool AllowDestroy(UObject* actor, uintptr_t callerRva) {
     return !actor || !actor->IsA(AActor::StaticClass()) || ClientAllowDestroy(static_cast<AActor*>(actor), callerRva);
 }
@@ -18010,7 +15362,7 @@ OwnRemovalScope::~OwnRemovalScope() {
 }
 
 bool ClientInSession() {
-    return !g.host && g.join.active && g.clientWelcomed;
+    return !HostRole() && g.join.active && g.clientWelcomed;
 }
 
 bool ProfileOption(int option, int* value) {
@@ -18069,7 +15421,7 @@ void EquipFlush() {
     if ((e.oldPlace != proto::kNoWeaponPlace || e.squad) && lines++ < 30)
         Log("net: a weapon switch's equipment events on %s: quick slot %u (active %d), old item at %u, new at %u; made here %d, sent %d",
             e.path.c_str(), e.slot, e.active, e.oldPlace, e.newPlace, e.run, e.send);
-    if (e.send && g.host) {
+    if (e.send && HostRole()) {
         proto::EquipEvents m{};
         m.id = e.id, m.slot = e.slot, m.active = e.active, m.oldPlace = e.oldPlace, m.newPlace = e.newPlace;
         m.kismetWorld = static_cast<uint8_t>(e.world), m.pass = e.pass;
@@ -18080,8 +15432,8 @@ void EquipFlush() {
         } else {
             counters::Add("net host: a weapon switch's equipment events not carried (player 2 has no world of ours yet)");
         }
-    } else if (e.send && g.clientToHost) {
-        Send(g.clientToHost, proto::EquipAsk{e.id, e.slot, e.active, e.oldPlace, e.newPlace});
+    } else if (e.send && PlayerRole()) {
+        SendMsg(link::ToHost(), proto::EquipAsk{e.id, e.slot, e.active, e.oldPlace, e.newPlace});
         counters::Add("net join: our companion's weapon switch's equipment events asked of the host", "", "slot %u (active %d), old item at %u, new at %u", e.slot,
                       e.active, e.oldPlace, e.newPlace);
     }
@@ -18214,25 +15566,25 @@ bool ClientSettled() {
 }
 
 bool HostWithPartner() {
-    return g.host && g.host->connectedPeers > 0;
+    return HostRole() && link::ConnectedCount(link::Listening()) > 0;
 }
 
 bool Hosting(int* free) {
-    bool const hosting = g.running && g.host && !g.join.active;
-    if (free) *free = hosting ? std::max(0, g_playersAdmitted - PlayersIn()) : 0;
+    bool const hosting = g.running && HostRole() && !g.join.active;
+    if (free) *free = hosting ? std::max(0, session::Admitted() - PlayersIn()) : 0;
     return hosting;
 }
 
 int SessionPlayers() {
-    if (g.host) return PlayersIn();
+    if (HostRole()) return PlayersIn();
     if (!g.clientWelcomed) return 0;
     int n = 1;
-    for (proto::RosterPlayer const& p : g.join.roster.players) n += p.slot != g.join.slot;
+    for (RosterEntry const& p : g.join.roster.players) n += p.slot != g.join.slot;
     return n;
 }
 
 bool HostPartnerInOurWorld() {
-    return g.host && PlayersIn() && !PartnerWithoutWorld();
+    return HostRole() && PlayersIn() && !PartnerWithoutWorld();
 }
 
 UObject* ResolveRef(proto::ObjectRef const& ref) {
@@ -18244,19 +15596,19 @@ void DescribeActorRef(AActor* actor, proto::ObjectRef& ref) {
 }
 
 bool PartnerDrives(APawn* pawn) {
-    if (!g.host) return false;
+    if (!HostRole()) return false;
     for (Peer const& p : g.peers)
         if (p.remote.pawn.Is(pawn) && !p.remote.suspended) return true;
     return false;
 }
 APawn* PartnerDrivenPawn(int slot) {
     Peer& p = SlotPeer(slot);
-    return g.host && !p.remote.suspended ? p.remote.pawn.Get() : nullptr;
+    return HostRole() && !p.remote.suspended ? p.remote.pawn.Get() : nullptr;
 }
 
 template <class M>
 bool SendCastEdge(M const& m) {
-    if (!g.host) return ClientInSession() && Send(g.clientToHost, m) != 0;
+    if (!HostRole()) return ClientInSession() && SendMsg(link::ToHost(), m) != 0;
     if (!PartnerTakes<M>()) return false;
     return SendAll(m) != 0;
 }
@@ -18273,21 +15625,21 @@ bool SendGrenade(proto::GrenadeEnd const& m) { return SendCastEdge(m); }
 template <class M>
 bool SendToKeyOwner(M const& m) {
     int const slot = proto::CastKeySlot(m.key);
-    if (!g.host || slot < 1 || slot > kSlots) return false;
+    if (!HostRole() || slot < 1 || slot > kSlots) return false;
     Peer& p = SlotPeer(slot);
-    return p.conn && PartnerTakes<M>() && Send(p.conn, m) != 0;
+    return p.who().conn && PartnerTakes<M>() && SendMsg(p.who().conn, m) != 0;
 }
 template <class M>
 bool RelayFromKeyOwner(M const& m) {
     int const slot = proto::CastKeySlot(m.key);
-    if (!g.host || slot < 1 || slot > kSlots || !PartnerTakes<M>()) return false;
+    if (!HostRole() || slot < 1 || slot > kSlots || !PartnerTakes<M>()) return false;
     return SendRelay(m, SlotPeer(slot)) != 0;
 }
 bool KeyOwnerSends(uint32_t key) {
     int const slot = proto::CastKeySlot(key);
-    if (!g.host || slot < 1 || slot > kSlots) return false;
+    if (!HostRole() || slot < 1 || slot > kSlots) return false;
     Peer const& p = SlotPeer(slot);
-    return DrivenBy(p, p.conn);
+    return DrivenBy(p, p.who().conn);
 }
 bool SendCastToOwner(proto::CastEnd const& m) { return SendToKeyOwner(m); }
 bool SendCastToOwner(proto::ProjectileEnd const& m) { return SendToKeyOwner(m); }
@@ -18302,10 +15654,10 @@ bool RelayGrenade(proto::GrenadeExplode const& m) { return RelayFromKeyOwner(m);
 bool RelayGrenade(proto::GrenadeEnd const& m) { return RelayFromKeyOwner(m); }
 bool SendGrenade(proto::GrenadeAnswer const& m) { return SendToKeyOwner(m); }
 bool StampCastImpact(proto::CastImpact const& m) {
-    return g.host && Other().conn && g_records.Stamp(m) != 0;
+    return HostRole() && Other().who().conn && g_records.Stamp(m) != 0;
 }
 bool StampStatus(proto::StatusPut const& m) {
-    return g.host && Other().conn && g_records.Stamp(m) != 0;
+    return HostRole() && Other().who().conn && g_records.Stamp(m) != 0;
 }
 void DescribeObjectRef(UObject* object, proto::ObjectRef& ref) {
     DescribeRef(object, ref);
@@ -18362,7 +15714,7 @@ void HandOverForSeat() {
 }
 
 bool ClientLoading() {
-    return !g.host && g.resync.clientPhase != State::Resync::ClientPhase::None;
+    return !HostRole() && g.resync.clientPhase != State::Resync::ClientPhase::None;
 }
 
 bool OurWorldLive() {
@@ -18374,13 +15726,13 @@ bool ClientAtStartPoint() {
 }
 
 void OnPaired(uint8_t hostWorld) {
-    if (g.host) return;
+    if (HostRole()) return;
     g.load.meetWorld = hostWorld, g.load.meetKnown = true;
-    if (!g.load.inMapLoad && !g.load.newWorld && (ClientAtStartPoint() || g.load.startWaiting) && g.clientWelcomed) SendMapReady(g.clientToHost);
+    if (!g.load.inMapLoad && !g.load.newWorld && (ClientAtStartPoint() || g.load.startWaiting) && g.clientWelcomed) SendMapReady(link::ToHost());
 }
 
 void HostPassStarts() {
-    if (g.host) HostFlushDamage();
+    if (HostRole()) HostFlushDamage();
 }
 
 void ApplyEffect(Effect const& effect) {
@@ -18397,9 +15749,9 @@ void ApplyEffect(Effect const& effect) {
             else if constexpr (std::is_same_v<M, proto::ActorDestroyed>) ClientOnActorDestroyed(m.id, m.ref, m.held);
             else if constexpr (std::is_same_v<M, proto::ActorRevived>) ClientOnRevived(m.id);
             else if constexpr (std::is_same_v<M, proto::GameOver>) ClientOnGameOver(m.gameOverString);
-            else if constexpr (std::is_same_v<M, proto::StateCheck>) ClientOnStateCheck(m);
-            else if constexpr (std::is_same_v<M, proto::ScriptDetail>) ClientOnScriptDetail(m);
-            else if constexpr (std::is_same_v<M, proto::ScriptFix>) ClientOnScriptFix(m);
+            else if constexpr (std::is_same_v<M, proto::StateCheck>) check::OnCheck(m);
+            else if constexpr (std::is_same_v<M, proto::ScriptDetail>) check::OnDetail(m);
+            else if constexpr (std::is_same_v<M, proto::ScriptFix>) check::OnFix(m);
             else if constexpr (std::is_same_v<M, proto::PlotState>) ClientOnPlotState(m);
             else if constexpr (std::is_same_v<M, proto::PlaceableState>) placeable::ApplyHost(m);
             else if constexpr (std::is_same_v<M, proto::GameOptions>) ClientOnGameOptions(m);
@@ -18420,7 +15772,7 @@ void ApplyEffect(Effect const& effect) {
 }
 
 bool HostPlaceableState(proto::PlaceableState const& m) {
-    return g.host && g_records.Stamp(m) != 0;
+    return HostRole() && g_records.Stamp(m) != 0;
 }
 
 void ApplyHostTrigger(ABioTriggerStream* trigger, int32_t hostState) {
@@ -18440,13 +15792,6 @@ void ApplyHostTrigger(ABioTriggerStream* trigger, int32_t hostState) {
     Diverged("our streaming trigger's state otherwise than the host's");
 }
 
-bool OpHooksCover(USequenceObject* object) {
-    if (!object || !object->IsA(USequenceOp::StaticClass()) || object->IsA(USequence::StaticClass())) return true;
-    void** vtable = *reinterpret_cast<void***>(object);
-    bool slots = g_latentVtables.count(vtable) || g_passVtables.count(vtable);
-    return slots && (object->IsA(USequenceEvent::StaticClass()) || g_activatedVtables.count(vtable));
-}
-
 namespace {
 
 struct PlayerSwap {
@@ -18462,7 +15807,7 @@ struct PlayerSwap {
 } g_playerSwap;
 
 bool OurControllerOnOurCompanion(APlayerController const* pc) {
-    if (g.host || !g.join.active || !g.clientWelcomed || !g.join.world.granted || !pc) return false;
+    if (HostRole() || !g.join.active || !g.clientWelcomed || !g.join.world.granted || !pc) return false;
     APawn* const companion = g.join.world.companion.Get();
     APawn* const shepard = Shepard();
     return companion && shepard && !shepard->bDeleteMe && shepard != companion && pc->Pawn == companion;
@@ -18477,7 +15822,7 @@ struct {
 }
 
 UObject* PortArmsLeader(UObject* pawn, UObject* leader) {
-    if (g.host || !g.join.active || !pawn || pawn == leader) return leader;
+    if (HostRole() || !g.join.active || !pawn || pawn == leader) return leader;
     APlayerController* pc = LocalPlayerController();
     if (!pc || pawn != pc->Pawn || !OurControllerOnOurCompanion(pc)) {
         if (pawn == g_portArmsAnswered.pawn) g_portArmsAnswered.pawn = nullptr;
@@ -18505,7 +15850,7 @@ void StasisNoted(APawn* companion) {
 }
 
 void ClientStasisTick() {
-    if (!g_stasis.pending || g.host) return;
+    if (!g_stasis.pending || HostRole()) return;
     g_stasis.pending = false;
     APawn* const p = g_stasis.pawn.Get();
     APlayerController* const pc = LocalPlayerController();
@@ -18527,7 +15872,7 @@ void ClientStasisTick() {
 }
 
 void PlayerSwapBegin() {
-    if (g.host || !g.join.active || !g.clientWelcomed || !g.join.world.granted) return;
+    if (HostRole() || !g.join.active || !g.clientWelcomed || !g.join.world.granted) return;
     APlayerController* pc = LocalPlayerController();
     APawn* companion = g.join.world.companion.Get();
     APawn* shepard = Shepard();
@@ -18830,11 +16175,6 @@ void SwapLogsNewSession() {
 
 }
 
-bool StepHeld(UObject* op) {
-    auto it = g_latentRuns.find(static_cast<USequenceOp*>(op));
-    return it != g_latentRuns.end() && it->second.finished && IsCurrentRun(it->second, it->first);
-}
-
 void BeginDrivenUnit() {
     if (g_playerSwap.depth == 0) {
         APawn* p = g.join.world.companion.Get();
@@ -18851,7 +16191,7 @@ void EndDrivenUnit() {
     if (!g.wall.unitHave || !p || !g.wall.have) return;
     float const dx = p->Location.X - g.wall.unitFrom.X, dy = p->Location.Y - g.wall.unitFrom.Y, dz = p->Location.Z - g.wall.unitFrom.Z;
     if (dx * dx + dy * dy + dz * dz <= kRoundingUnits * kRoundingUnits) return;
-    g.wall.last = PlaceNow(p);
+    g.wall.last = riders::Now(p);
     ++g.wall.unitMoves;
     if (g.wall.unitLines < 40) {
         ++g.wall.unitLines;
@@ -18913,22 +16253,23 @@ void FrameEndWork() {
     bool live = WorldLive();
     if (!live) ++g.frameEndsNotLive;
     LevelWatchTick();
-    KismetHooksTick();
+    steps::Tick();
     if (live) {
-        if (!g.host && g.join.active && g.clientWelcomed) ClientWallTick();
-        if (g.host) HostFlushDamage();
-        if (g.host) {
+        if (!HostRole() && g.join.active && g.clientWelcomed) ClientWallTick();
+        if (HostRole()) HostFlushDamage();
+        if (HostRole()) {
             for (Peer& p : g.peers) HostUseFrameEnd(p);
             HostLootFrameEnd();
         }
         else if (g.join.active && g.clientWelcomed) ClientUseFrameEnd(), ClientMissionHackFrameEnd();
     }
-    if (g.host) HostResyncTick(NowMs());
-    if (g.host) HostZoneSaveTick(NowMs());
-    if (g.host && Other().conn) HostProfileTick();
+    if (HostRole()) HostQuickCopyTick(NowMs());
+    if (HostRole()) HostResyncTick(NowMs());
+    if (HostRole()) HostZoneSaveTick(NowMs());
+    if (HostRole() && Other().who().conn) HostProfileTick();
     if (g.join.active && g.clientWelcomed) ClientResyncTick(NowMs());
     if (!live) return;
-    bool hostScene = g.host && (g.hostSceneSent || std::any_of(g.peers.begin(), g.peers.end(), [](Peer const& p) { return p.remote.suspended && p.remote.pawn.Get(); }));
+    bool hostScene = HostRole() && (g.hostSceneSent || std::any_of(g.peers.begin(), g.peers.end(), [](Peer const& p) { return p.remote.suspended && p.remote.pawn.Get(); }));
     bool joinScene = g.join.active && g.join.world.ownStory;
     static bool sceneMissWarned = false;
     if (HostPartnerInOurWorld() && !hostScene && LocalStoryMode()) {
@@ -18977,7 +16318,7 @@ void UpdateCurrentModeWrapper(UObject* self, FFrame* stack, void* result) {
     SquadCallEnd("a mode change");
     PlayerSwapEnd("a mode change");
     g_updateCurrentMode.original(self, stack, result);
-    if (g.host) HostOnModeChanged();
+    if (HostRole()) HostOnModeChanged();
     else if (g.join.active) JoinOnModeChanged();
     --g_modeChangeDepth;
     if (outer && !g_handover && g_playerSwap.depth > 0 && !g_playerSwap.active) {
@@ -18996,7 +16337,7 @@ void PlayerGetObjectValueWrapper(UObject* self, FFrame* stack, void* result) {
 }
 
 UObject* OnPlayerVariable(UObject* variable, UObject* value) {
-    if (g.host || !g.join.active || !g.clientWelcomed) return value;
+    if (HostRole() || !g.join.active || !g.clientWelcomed) return value;
     APlayerController* pc = LocalPlayerController();
     if (!OurControllerOnOurCompanion(pc) || value != pc->Pawn) return value;
     APawn* const shepard = Shepard();
@@ -19028,7 +16369,7 @@ struct OrderSlot {
     bool operator==(OrderSlot const& o) const { return index == o.index && power == o.power && weapon == o.weapon && action == o.action; }
 };
 OrderSlot PartnersSlot(int slot) {
-    APawn* pawn = g.host ? SlotPeer(slot).remote.pawn.Get() : nullptr;
+    APawn* pawn = HostRole() ? SlotPeer(slot).remote.pawn.Get() : nullptr;
     ABioPlayerSquad* squad = pawn ? PlayerSquad() : nullptr;
     for (int i = 0; squad && i < static_cast<int>(squad->Members.Count()); ++i) {
         FMemberData const& m = squad->Members.GetData()[i];
@@ -19071,7 +16412,7 @@ void ClearPartnersOrders(char const* what, PlayersOrders const& before) {
 void OrderPowerWrapper(UObject* self, FFrame* stack, void* result) {
     medigel::OnOrderPower(stack);
     PlayersOrders const before = PartnersSlots();
-    APawn* const pawn = !g.host && g.join.world.granted ? g.join.world.companion.Get() : nullptr;
+    APawn* const pawn = !HostRole() && g.join.world.granted ? g.join.world.companion.Get() : nullptr;
     auto* const ours = pawn && pawn->IsA(ABioPawn::StaticClass()) ? static_cast<ABioPawn*>(pawn) : nullptr;
     casts::PowerOrder const oursBefore = casts::OrderNow(ours);
     g_orderPower.original(self, stack, result);
@@ -19088,7 +16429,7 @@ void OrderGrenadeWrapper(UObject* self, FFrame* stack, void* result) {
     PlayersOrders const before = PartnersSlots();
     g_orderGrenade.original(self, stack, result);
     ClearPartnersOrders("grenade", before);
-    if (!g.host) grenades::AfterOurOrder(g.join.world.companion.Get());
+    if (!HostRole()) grenades::AfterOurOrder(g.join.world.companion.Get());
 }
 
 namespace {
@@ -19145,6 +16486,8 @@ std::string Install() {
     g_endGame = UObject::FindObject<UFunction>(L"Function SFXGame.BioWorldInfo.EndGame");
     need(g_reactToDeath && g_endGame, "deaths and the game over");
     g_isMin1Health = UObject::FindObject<UFunction>(L"Function SFXGame.BioActorBehavior.IsMin1Health");
+    g_canPlayDeathAnimation = UObject::FindObject<UFunction>(L"Function SFXGame.BioPawnBehavior.CanPlayDeathAnimation");
+    need(g_canPlayDeathAnimation, "how a pawn killed by the host's hit dies");
     g_getBaseAimRotation = UObject::FindObject<UFunction>(L"Function Engine.Pawn.GetBaseAimRotation");
     g_getAdjustedAim = UObject::FindObject<UFunction>(L"Function SFXGame.BioWeaponRanged.GetAdjustedAim");
     need(g_isMin1Health && g_getBaseAimRotation && g_getAdjustedAim, "the replayed hits and the driven aim (its shots' aim too)");
@@ -19340,20 +16683,7 @@ void ApplyHostPlot(int kind, int index, uint32_t raw, bool evaluateAchievement) 
 }
 
 void SyncItems(std::function<void(std::string const&)> const& line) {
-    std::vector<std::string> lines;
-    ForEachStateItem([&](uint8_t part, UObject* o, char const* what, uint32_t, uint32_t, std::string const& text) {
-        lines.push_back(std::string(part == proto::kPartObjects ? "object " : "item ") + ScriptIdentity(o) + " " + what + " = " + text);
-    });
-    ForEachTimer([&](uint32_t, float value, std::string const& name) {
-        char v[64];
-        snprintf(v, sizeof v, " = %g", value);
-        lines.push_back("timer " + name + v);
-    });
-    std::sort(lines.begin(), lines.end());
-    for (std::string const& l : lines) line(l);
-    Fingerprint f = ComputeFingerprint();
-    line("hashes: plot " + std::to_string(f.hash[0]) + " squad " + std::to_string(f.hash[1]) + " deaths " + std::to_string(f.hash[2]) +
-         " levels " + std::to_string(f.hash[3]) + " scripts " + std::to_string(f.hash[4]) + " objects " + std::to_string(f.hash[6]));
+    check::ListItems(line);
 }
 
 void PlotGet(std::string const& arg) {
@@ -19371,7 +16701,7 @@ void PlotGet(std::string const& arg) {
 
 void Uninstall() {
     reach::Uninstall();
-    ServiceClosing(true);
+    ServiceClosingHosts(true);
     ProfileGuardUninstall();
     SaveScreensUninstall();
     ClientTutorialsGate(false);
@@ -19379,8 +16709,7 @@ void Uninstall() {
     for (wrap::Wrapped& w : g_skillStepNatives) wrap::Unwrap(w);
     wrap::Unwrap(g_orderPower), wrap::Unwrap(g_orderWeapon), wrap::Unwrap(g_orderGrenade);
     if (g_hostWorldKept) g_hostWorldKept = false, ClientBlockAutoSave(false);
-    LatentUnpatchAll();
-    SetVarsUnpatchAll();
+    steps::Uninstall();
     SquadCallEnd("the module unloading");
     PlayerSwapEnd("the module unloading");
     kismet::SetLevelEventListener(nullptr);
@@ -19429,7 +16758,7 @@ void InputShareNewWorld() {
 }
 
 bool OwnResetOutsideUnits(UObject* self) {
-    return !g.host && lockstep::Driven() && self == LocalPlayerController() && !lockstep::InUnit() && !g_share.ourPossess && !matinee::InPicture();
+    return !HostRole() && lockstep::Driven() && self == LocalPlayerController() && !lockstep::InUnit() && !g_share.ourPossess && !matinee::InPicture();
 }
 
 void InputShareFill(proto::StateCheck& m) {
@@ -19468,7 +16797,7 @@ void InputShareScriptCall(UObject* self, FFrame* stack) {
             ++g_share.flips;
             if (g_share.flipsLogged.size() < 40 && g_share.flipsLogged.insert(action).second)
                 Log("net: WARNING a toggle's flip on the player's input (%s): each game flips by its own counter", PathOf(action).c_str());
-            if (!g.host) DivergedHere("a toggle's flip on the player's input: the host's direction isn't taken yet");
+            if (!HostRole()) DivergedHere("a toggle's flip on the player's input: the host's direction isn't taken yet");
         }
         return;
     }
@@ -19483,7 +16812,7 @@ void InputShareScriptCall(UObject* self, FFrame* stack) {
         }
         g_share.move = g_share.look = 0;
         ++g_share.resets;
-        if (g.host) rec::OnPlayerReset();
+        if (HostRole()) rec::OnPlayerReset();
         return;
     }
     if (!FromKismetHandler(stack)) return;
@@ -19603,12 +16932,12 @@ void ControlsLine(char const* why) {
 }
 
 void ControlsWatch(char const* why) {
-    if (g.host) return;
+    if (HostRole()) return;
     g_controls.why = why, g_controls.since = NowMs(), g_controls.next = g_controls.since + 2000, g_controls.pending = true;
 }
 
 void ControlsTick() {
-    if (g.host || !g.join.active || !g_controls.since) return;
+    if (HostRole() || !g.join.active || !g_controls.since) return;
     if (ClientLoading() || !g.join.world.granted) return;
     if (g_controls.pending) {
         g_controls.pending = false;
@@ -19627,7 +16956,7 @@ void ControlsTick() {
 }
 
 void ControlsNow(char const* why) {
-    if (g.host) return Log("controls: %s: %s", why, HostCopyText().c_str());
+    if (HostRole()) return Log("controls: %s: %s", why, HostCopyText().c_str());
     ControlsLine(why);
 }
 
@@ -19648,11 +16977,12 @@ void ClientCheckDeath(APawn* pawn, FFrame* stack) {
         PathOf(pawn).c_str(), id, p->Damage, p->DamageType ? PathOf(p->DamageType).c_str() : "None", FullName(p->InstigatedBy).c_str(),
         p->InstigatedBy && p->InstigatedBy->Pawn ? PathOf(p->InstigatedBy->Pawn).c_str() : "None", FullName(p->pDamage).c_str(), calls.c_str(),
         depth > 12 ? "..." : "native code");
-    ClientDiverged("a pawn died here outside the host's hit or death item");
+    ladder::Diverged("a pawn died here outside the host's hit or death item");
 }
 
 void OnScriptCall(UObject* self, FFrame* stack) {
     if (stack && g_blocks.applyOptions && stack->Node == g_blocks.applyOptions) g_optionsApplies.push_back(stack);
+    if (stack && g_blocks.quickSave && stack->Node == g_blocks.quickSave) HostQuickSaveKey();
     SquadCallScriptCall(self, stack);
     PlayerSwapScriptCall(self, stack);
     PossessedByNote(self, stack);
@@ -19666,22 +16996,22 @@ void OnScriptCall(UObject* self, FFrame* stack) {
         g.load.clearing = true, g.load.clearingMs = NowMs(), g.load.clearingMapLoads = g.load.mapLoads;
         g.join.ownWorld = false;
         g.corpses.clear();
-        g_identityHashes.clear();
+        check::ForgetIdentities();
         g_levelEventsLogged = 0;
         Log("net: our game clears its story state (a load starts): its plot writes until the new world aren't sent");
     }
-    if (!g.host && g.join.active && g.clientWelcomed && IsTakeDamage(stack->Node) &&
+    if (!HostRole() && g.join.active && g.clientWelcomed && IsTakeDamage(stack->Node) &&
         self->IsA(AActor::StaticClass()))
         return ClientOnTakeDamage(static_cast<AActor*>(self), stack);
-    if (!g.host && g.join.active && g.clientWelcomed && IsTakeDamage(stack->Node) && self->IsA(UBioActorBehavior::StaticClass()))
+    if (!HostRole() && g.join.active && g.clientWelcomed && IsTakeDamage(stack->Node) && self->IsA(UBioActorBehavior::StaticClass()))
         return ClientOnBehaviorTakeDamage(self, stack);
-    if (g.host && g.host->connectedPeers > 0 && IsTakeDamage(stack->Node) &&
+    if (HostRole() && link::ConnectedCount(link::Listening()) > 0 && IsTakeDamage(stack->Node) &&
         self->IsA(AActor::StaticClass()))
         return HostOnTakeDamage(static_cast<AActor*>(self), stack);
     if (stack->Node && (stack->Node == g_fireOn || stack->Node == g_fireOff)) return OnFireEvent(self, stack->Node == g_fireOn);
     InteractionOnScriptCall(self, stack);
     GameOverOnScriptCall(stack);
-    if (stack->Node == g_endGame && g_endGame && g.host) return HostOnEndGame(self, stack);
+    if (stack->Node == g_endGame && g_endGame && HostRole()) return HostOnEndGame(self, stack);
     if (stack->Node == g_addSquadMember && g_addSquadMember && stack->Locals) {
         APawn* pawn = *reinterpret_cast<APawn**>(stack->Locals);
         Log("net: player squad adds %s", pawn ? PathOf(pawn).c_str() : "None");
@@ -19696,27 +17026,27 @@ void OnScriptCall(UObject* self, FFrame* stack) {
         if (lines++ < 10) Log("net: WARNING %s died without an exact name (%s): the deaths part counts it by class and tag", PathOf(owner).c_str(), key.c_str());
     }
     g.deathRecord.insert(key);
-    if (g.host) HostOnDeath(static_cast<APawn*>(owner));
+    if (HostRole()) HostOnDeath(static_cast<APawn*>(owner));
     else if (g.join.active && g.clientWelcomed) ClientCheckDeath(static_cast<APawn*>(owner), stack);
 }
 
 bool SyncLine(std::string* text, unsigned char rgb[3]) {
-    bool connected = (g.host && g.host->connectedPeers > 0) || (g.join.active && g.clientWelcomed);
+    bool connected = (HostRole() && link::ConnectedCount(link::Listening()) > 0) || (g.join.active && g.clientWelcomed);
     if (!g.running || !connected) return false;
     auto color = [&](unsigned char r, unsigned char gr, unsigned char b) { rgb[0] = r, rgb[1] = gr, rgb[2] = b; };
-    if (Peer::World const& w = Other().world; !g.host && w.peerKnown && w.newestKnown && w.newestPeer != w.peer) {
+    if (Peer::World const& w = Other().world; !HostRole() && w.peerKnown && w.newestKnown && w.newestPeer != w.peer) {
         *text = "sync: worlds differ (the host's " + std::to_string(w.newestPeer) + ", ours of " + std::to_string(w.peer) + ")";
         color(230, 200, 80);
         return true;
     }
-    Peer::Sync const& shown = ShownVerdict().sync;
+    check::Verdict const& shown = ShownVerdict().sync;
     double age = shown.verdictMs ? (NowMs() - shown.verdictMs) / 1000 : 0;
     std::string since = age > 6 ? " (" + std::to_string(static_cast<int>(age)) + " s ago)" : "";
     std::string repaired = shown.repairs ? ", repaired " + std::to_string(shown.repairs) + "x" : "";
     switch (shown.status) {
         case proto::SyncStatus::InSync: *text = "SYNC OK" + repaired + since; color(90, 220, 90); break;
         case proto::SyncStatus::OutOfSync: {
-            std::string where = g.sync.where;
+            std::string where = ladder::Where();
             if (!g_existsWhere.empty()) where += (where.empty() ? "" : "; ") + g_existsWhere;
             *text = "OUT OF SYNC: " + PartNames(shown.mismatch) + (where.empty() ? "" : " (" + where + ")") + repaired + since;
             color(240, 70, 60);
@@ -19729,7 +17059,7 @@ bool SyncLine(std::string* text, unsigned char rgb[3]) {
 }
 
 void CareerStart() {
-    if (g.host)
+    if (HostRole())
         for (Peer& p : g.peers) p.awaitsLoad = false, p.load.waitLoading = false;
     if (g.join.active) g.join.awaitingHostLoad = false;
     g.load.careerStarting = true;
@@ -19737,12 +17067,12 @@ void CareerStart() {
 }
 
 void HostCareerStartArrived() {
-    if (!g.host) lockstep::OnCareerStart();
+    if (!HostRole()) lockstep::OnCareerStart();
 }
 
 template <class M>
 bool SendMenuMessage(M const& m) {
-    if (!g.host || !PlayersIn()) return false;
+    if (!HostRole() || !PlayersIn()) return false;
     SendAll(m);
     return true;
 }
@@ -19762,95 +17092,95 @@ bool SendMenu(proto::MenuPointer const& m) {
     return SendMenuMessage(m);
 }
 bool SendMenu(proto::MenuPartnerInput const& m) {
-    if (g.host || !g.join.active || !g.clientToHost || !g.clientWelcomed) return false;
-    return Send(g.clientToHost, m) != 0;
+    if (HostRole() || !g.join.active || !PlayerRole() || !g.clientWelcomed) return false;
+    return SendMsg(link::ToHost(), m) != 0;
 }
 
 bool SendPathQuery(proto::PathQuery const& m) {
-    if (!g.join.active || !g.clientToHost || !g.clientWelcomed) return false;
-    return Send(g.clientToHost, m) != 0;
+    if (!g.join.active || !PlayerRole() || !g.clientWelcomed) return false;
+    return SendMsg(link::ToHost(), m) != 0;
 }
 
 bool SendScreenRequest(proto::ScreenRequest const& m) {
-    if (!g.join.active || !g.clientToHost || !g.clientWelcomed) return false;
-    return Send(g.clientToHost, m) != 0;
+    if (!g.join.active || !PlayerRole() || !g.clientWelcomed) return false;
+    return SendMsg(link::ToHost(), m) != 0;
 }
 
 bool SendScreenAnswer(proto::ScreenAnswer const& m) {
-    if (!g.host) return false;
+    if (!HostRole()) return false;
     if (!g.answering) {
         Log("net host: WARNING a screen answer (request %u) made outside a request's handling: not sent", m.sequence);
         return counters::Add("screens host: an answer outside a request's handling"), false;
     }
     Peer const& to = SlotPeer(g.answering);
-    if (!to.conn) return false;
-    return Send(to.conn, m) != 0;
+    if (!to.who().conn) return false;
+    return SendMsg(to.who().conn, m) != 0;
 }
 
 int RequestSlot() {
-    return g.host ? g.answering : 0;
+    return HostRole() ? g.answering : 0;
 }
 
 bool SendAgree(proto::Agree const& m) {
-    if (!g.join.active || !g.clientToHost || !g.clientWelcomed) return false;
-    return Send(g.clientToHost, m) != 0;
+    if (!g.join.active || !PlayerRole() || !g.clientWelcomed) return false;
+    return SendMsg(link::ToHost(), m) != 0;
 }
 
 bool SendAgreeState(proto::AgreeState const& m) {
-    if (!g.host || !PlayersIn()) return false;
+    if (!HostRole() || !PlayersIn()) return false;
     return SendAll(m) != 0;
 }
 
 template <class M>
 bool SendCarMessage(M const& m) {
-    if (g.host) return PlayersIn() && PartnerTakes<M>() && SendAll(m) != 0;
-    if (!ClientInSession() || !g.clientToHost) return false;
-    return Send(g.clientToHost, m) != 0;
+    if (HostRole()) return PlayersIn() && PartnerTakes<M>() && SendAll(m) != 0;
+    if (!ClientInSession() || !PlayerRole()) return false;
+    return SendMsg(link::ToHost(), m) != 0;
 }
 bool SendCarAim(proto::CarAim const& m) { return SendCarMessage(m); }
 bool SendCarFire(proto::CarFire const& m) { return SendCarMessage(m); }
 bool SendCarDrive(proto::CarDrive const& m) { return SendCarMessage(m); }
 bool SendCarUse(proto::CarUse const& m) {
-    if (g.host || !ClientInSession() || !g.clientToHost) return false;
-    return Send(g.clientToHost, m) != 0;
+    if (HostRole() || !ClientInSession() || !PlayerRole()) return false;
+    return SendMsg(link::ToHost(), m) != 0;
 }
 bool SendCarUseAnswer(proto::CarUseAnswer const& m, int slot) {
-    if (!g.host || slot < 1 || slot > kSlots || !SlotPeer(slot).conn) return false;
-    return Send(SlotPeer(slot).conn, m) != 0;
+    if (!HostRole() || slot < 1 || slot > kSlots || !SlotPeer(slot).who().conn) return false;
+    return SendMsg(SlotPeer(slot).who().conn, m) != 0;
 }
 int FirstPlayerSlot() {
     int order[kPlayerSlots];
     return SlotsByJoinOrder(order) ? order[0] : 0;
 }
 bool AnyPlayerSettled() {
-    if (!g.host) return false;
+    if (!HostRole()) return false;
     for (Peer const& p : g.peers)
-        if (p.conn && p.load.settled && !WithoutWorld(p)) return true;
+        if (p.who().conn && p.load.settled && !WithoutWorld(p)) return true;
     return false;
 }
-bool PartnerTakesPhysics() { return g.host && PlayersIn() && WorldLive() && AnyPlayerSettled() && PartnerTakes<proto::PhysicsRest>(); }
-bool SendPhysics(proto::PhysicsFlight const& m) { return g.host && SendAll(m) != 0; }
-bool SendPhysics(proto::PhysicsRest const& m) { return g.host && SendAll(m) != 0; }
-bool PartnerTakesAiOutputs() { return g.host && PlayersIn() && WorldLive() && AnyPlayerSettled() && PartnerTakes<proto::AiOutputs>(); }
-bool SendAiOutputs(proto::AiOutputs const& m) { return g.host && SendAll(m) != 0; }
+bool PartnerTakesPhysics() { return HostRole() && PlayersIn() && WorldLive() && AnyPlayerSettled() && PartnerTakes<proto::PhysicsRest>(); }
+bool SendPhysics(proto::PhysicsFlight const& m) { return HostRole() && SendAll(m) != 0; }
+bool SendPhysics(proto::PhysicsRest const& m) { return HostRole() && SendAll(m) != 0; }
+bool PartnerTakesAiOutputs() { return HostRole() && PlayersIn() && WorldLive() && AnyPlayerSettled() && PartnerTakes<proto::AiOutputs>(); }
+bool SendAiOutputs(proto::AiOutputs const& m) { return HostRole() && SendAll(m) != 0; }
 APawn* ClientGrantedCompanion() {
-    if (g.host || !g.join.active || !g.join.world.granted) return nullptr;
+    if (HostRole() || !g.join.active || !g.join.world.granted) return nullptr;
     return g.join.world.companion.Get();
 }
 uint32_t LevelActorKey(AActor* actor) { return ActorKeyHash(proto::ActorKind::LevelActor, PathOf(actor)); }
 void HostForEachSyncedPawn(std::function<void(uint32_t id, APawn* pawn)> const& fn) {
-    if (!g.host) return;
+    if (!HostRole()) return;
     for (HostActor const& a : g.hostActors)
         if (APawn* const p = a.pawn.Get()) fn(a.id, p);
 }
 AActor* HostCarById(uint32_t id) {
-    return g.host && id ? ActorNamed(id, std::string()) : nullptr;
+    return HostRole() && id ? ActorNamed(id, std::string()) : nullptr;
 }
 uint32_t CarId(AActor* actor) {
-    return g.host ? HostIdOf(actor) : ClientActorId(actor);
+    return HostRole() ? HostIdOf(actor) : ClientActorId(actor);
 }
 bool DriveClockMs(uint32_t* ms) {
-    if (g.host) return *ms = static_cast<uint32_t>(NowMs() - g.startMs), true;
+    if (HostRole()) return *ms = static_cast<uint32_t>(NowMs() - g.startMs), true;
     if (!g.interp.haveOffset) return false;
     *ms = static_cast<uint32_t>(NowMs() + g.interp.clockOffsetMs);
     return true;
@@ -19859,7 +17189,7 @@ bool PartnerBodyAge(uint32_t stampMs, double* beyond, double* oneWay) {
     uint32_t now = 0;
     if (!DriveClockMs(&now)) return false;
     *beyond = static_cast<double>(static_cast<int32_t>(now - stampMs));
-    *oneWay = PingMs(g.host ? Other().conn : g.clientToHost) / 2.0;
+    *oneWay = PingMs(HostRole() ? Other().who().conn : link::ToHost()) / 2.0;
     return true;
 }
 
@@ -19876,7 +17206,7 @@ bool PartnerPausedByPanel(char const* panel) {
 }
 
 bool HackLinkUp() {
-    bool const linked = g.host ? (PlayersIn() && g.host->connectedPeers > 0 && !PartnerWithoutWorld()) : (g.join.active && g.clientToHost && g.clientWelcomed);
+    bool const linked = HostRole() ? (PlayersIn() && link::ConnectedCount(link::Listening()) > 0 && !PartnerWithoutWorld()) : (g.join.active && PlayerRole() && g.clientWelcomed);
     return linked && WorldLive();
 }
 
@@ -19899,20 +17229,20 @@ bool WorldIsLive() {
 template <class M>
 bool SendHackMessage(M const& m) {
     if (!HackLinkUp()) return false;
-    return (g.host ? SendAll(m) : Send(g.clientToHost, m)) != 0;
+    return (HostRole() ? SendAll(m) : SendMsg(link::ToHost(), m)) != 0;
 }
 bool SendHack(proto::HackOpen const& m) { return SendHackMessage(m); }
 bool SendMenuSound(proto::MenuSound const& m) { return SendHackMessage(m); }
 
 bool SendOwnName() {
-    bool const hosting = g.running && g.host && !g.join.active && PlayersIn();
-    ENetPeer* const to = !g.running || g.host ? nullptr : g.join.active && g.clientWelcomed ? g.clientToHost : nullptr;
+    bool const hosting = g.running && HostRole() && !g.join.active && PlayersIn();
+    link::Conn const to = !g.running || HostRole() ? nullptr : g.join.active && g.clientWelcomed ? link::ToHost() : nullptr;
     if (!to && !hosting) return false;
     proto::PlayerName m;
     m.name = ToUtf8(names::Own());
-    if (!g.host) g.join.helloName = m.name;
-    if (!(hosting ? SendAll(m) : Send(to, m))) return Log("net: WARNING our new name couldn't be sent"), false;
-    Log("net: our new name sent to the %s", g.host ? "partner" : "host");
+    if (!HostRole()) g.join.helloName = m.name;
+    if (!(hosting ? SendAll(m) : SendMsg(to, m))) return Log("net: WARNING our new name couldn't be sent"), false;
+    Log("net: our new name sent to the %s", HostRole() ? "partner" : "host");
     return true;
 }
 bool SendHack(proto::HackStart const& m) { return SendHackMessage(m); }
@@ -19926,17 +17256,17 @@ uint32_t HostConversationRun() {
 }
 
 bool PartnerResyncHeld() {
-    return g.host && Other().conn && g.resync.phase == State::Resync::Phase::WaitAble && !g.resync.joining;
+    return HostRole() && Other().who().conn && g.resync.phase == State::Resync::Phase::WaitAble && !g.resync.joining;
 }
 
 int OwnSlot() {
-    return g.host || !g.clientWelcomed ? 0 : g.join.slot;
+    return HostRole() || !g.clientWelcomed ? 0 : g.join.slot;
 }
 
 bool OtherPlayerPlaying(OtherPlayer* out) {
-    if (g.host || !g.clientWelcomed) return false;
-    proto::RosterPlayer const* other = nullptr;
-    for (proto::RosterPlayer const& p : g.join.roster.players)
+    if (HostRole() || !g.clientWelcomed) return false;
+    RosterEntry const* other = nullptr;
+    for (RosterEntry const& p : g.join.roster.players)
         if (p.slot != g.join.slot && !p.companion.empty()) other = &p;
     auto* const squad = other ? static_cast<ABioPlayerSquad*>(OurPlayerSquad()) : nullptr;
     for (unsigned i = 0; squad && i < squad->Members.Count(); ++i) {
@@ -19955,81 +17285,93 @@ APawn* OtherPlayersCompanion() {
 }
 
 int PartnerSlot() {
-    return g.host && Other().conn ? Other().slot : 0;
+    return HostRole() && Other().who().conn ? Other().slot : 0;
 }
 
 int SlotsByJoinOrder(int (&out)[kPlayerSlots]) {
     std::fill(std::begin(out), std::end(out), 0);
-    if (!g.host) return 0;
+    if (!HostRole()) return 0;
     std::vector<Peer const*> order;
     for (Peer const& p : g.peers)
-        if (p.conn) order.push_back(&p);
-    std::sort(order.begin(), order.end(), [](Peer const* x, Peer const* y) { return x->joinOrder < y->joinOrder; });
+        if (p.who().conn) order.push_back(&p);
+    std::sort(order.begin(), order.end(), [](Peer const* x, Peer const* y) { return x->who().joinOrder < y->who().joinOrder; });
     for (size_t i = 0; i < order.size(); ++i) out[i] = order[i]->slot;
     return static_cast<int>(order.size());
 }
 
 bool SlotConnected(int slot) {
-    return g.host && slot >= 1 && slot <= kSlots && SlotPeer(slot).conn != nullptr;
+    return HostRole() && slot >= 1 && slot <= kSlots && SlotPeer(slot).who().conn != nullptr;
 }
 
 bool PartnerInOurWorld() {
-    return g.host && Other().conn && g.host->connectedPeers > 0 && !PartnerWithoutWorld() && Other().load.settled;
+    return HostRole() && Other().who().conn && link::ConnectedCount(link::Listening()) > 0 && !PartnerWithoutWorld() && Other().load.settled;
 }
 
 bool PlayerInOurWorld(int slot) {
-    if (!g.host || slot < 1 || slot > kSlots) return false;
+    if (!HostRole() || slot < 1 || slot > kSlots) return false;
     Peer const& p = SlotPeer(slot);
-    return p.conn && !WithoutWorld(p) && p.load.settled;
+    return p.who().conn && !WithoutWorld(p) && p.load.settled;
+}
+
+std::vector<APawn*> PlayersCompanions() {
+    std::vector<APawn*> out;
+    if (HostRole())
+        for (Peer const& p : g.peers)
+            if (APawn* const pawn = p.who().conn && !p.remote.suspended && !p.remote.releaseOwed ? p.remote.pawn.Get() : nullptr) out.push_back(pawn);
+    return out;
+}
+
+void SendTaskKey(uint32_t interaction, uint8_t button) {
+    SendMsg(link::ToHost(), proto::UiDecision{interaction, proto::UiKind::TaskKey, {button, 0, 0}});
 }
 
 bool PlayerFollowsCreation(int slot) {
-    if (!g.host || slot < 1 || slot > kSlots) return false;
+    if (!HostRole() || slot < 1 || slot > kSlots) return false;
     Peer const& p = SlotPeer(slot);
-    return p.conn && !p.joining;
+    return p.who().conn && !p.joining;
 }
 
 uint32_t PlayerWorldTag(int slot, uint8_t world) {
-    if (!g.host || slot < 1 || slot > kSlots) return 0;
-    return SlotPeer(slot).connection << 7 | (world & proto::kWorldGeneration);
+    if (!HostRole() || slot < 1 || slot > kSlots) return 0;
+    return SlotPeer(slot).who().connection << 7 | (world & proto::kWorldGeneration);
 }
 
 uint32_t PlayerEnteredTag(int slot) {
-    if (!g.host || slot < 1 || slot > kSlots) return 0;
+    if (!HostRole() || slot < 1 || slot > kSlots) return 0;
     Peer const& p = SlotPeer(slot);
     return p.world.peerKnown ? PlayerWorldTag(slot, p.world.peer) : 0;
 }
 
 bool PlayerResyncHeld(int slot) {
-    return slot >= 1 && slot <= kSlots && g.host && SlotPeer(slot).conn && g.resync.phase == State::Resync::Phase::WaitAble && !g.resync.joining;
+    return slot >= 1 && slot <= kSlots && HostRole() && SlotPeer(slot).who().conn && g.resync.phase == State::Resync::Phase::WaitAble && !g.resync.joining;
 }
 
 bool SlotInHostWorld(int slot) {
-    if (g.host) return PlayerInOurWorld(slot);
+    if (HostRole()) return PlayerInOurWorld(slot);
     if (!g.clientWelcomed) return false;
-    for (proto::RosterPlayer const& r : g.join.roster.players)
+    for (RosterEntry const& r : g.join.roster.players)
         if (r.slot == slot) return r.link != proto::RosterLink::Joining;
     return false;
 }
 
 std::wstring SlotName(int slot) {
     if (slot <= 0) return names::Host();
-    if (g.host) return slot <= kSlots ? PeerName(SlotPeer(slot)) : names::Slot(slot, "");
+    if (HostRole()) return slot <= kSlots ? PeerName(SlotPeer(slot)) : names::Slot(slot, "");
     if (slot == g.join.slot) return names::Own().empty() ? names::Slot(slot, "") : names::Slot(slot, ToUtf8(names::Own()));
-    for (proto::RosterPlayer const& r : g.join.roster.players)
+    for (RosterEntry const& r : g.join.roster.players)
         if (r.slot == slot) return names::Slot(slot, r.name);
     return names::Slot(slot, "");
 }
 
-LobbyInfo Lobby() {
-    LobbyInfo l;
-    l.hosting = g.running && g.host && !g.join.active;
-    l.joining = g.running && g.join.active && !g.host;
+session::LobbyInfo Lobby() {
+    session::LobbyInfo l;
+    l.hosting = g.running && HostRole() && !g.join.active;
+    l.joining = g.running && g.join.active && !HostRole();
     l.port = g.port;
-    l.partner = l.hosting ? Other().conn != nullptr : l.joining && g.clientWelcomed;
+    l.partner = l.hosting ? Other().who().conn != nullptr : l.joining && g.clientWelcomed;
     l.players = l.hosting ? PlayersIn() : 0;
-    l.admitted = g_playersAdmitted;
-    ENetPeer* peer = l.hosting ? Other().conn : l.joining ? g.clientToHost : nullptr;
+    l.admitted = session::Admitted();
+    link::Conn peer = l.hosting ? Other().who().conn : l.joining ? link::ToHost() : nullptr;
     if (peer && l.partner) l.pingMs = static_cast<int>(PingMs(peer));
     l.waitingForLoad = l.joining && g.join.awaitingHostLoad;
     l.waitingForSave = l.joining && g.join.awaitingSave;
@@ -20037,9 +17379,9 @@ LobbyInfo Lobby() {
     if (l.hosting) l.refused = g.lobbyRefused;
     if (l.hosting)
         for (Peer const& p : g.peers)
-            if (p.conn) l.others.push_back({p.slot, names::Filter(FromUtf8(p.name)), static_cast<int>(PingMs(p.conn))});
+            if (p.who().conn) l.others.push_back({p.slot, names::Filter(FromUtf8(p.who().name)), static_cast<int>(PingMs(p.who().conn))});
     if (l.joining && g.clientWelcomed)
-        for (proto::RosterPlayer const& r : g.join.roster.players)
+        for (RosterEntry const& r : g.join.roster.players)
             if (r.slot != g.join.slot) l.others.push_back({r.slot, names::Filter(FromUtf8(r.name)), -1});
     return l;
 }
@@ -20048,10 +17390,10 @@ void Status(MECoopModStatus& st) {
     MECoopModStatus out{};
     out.size = sizeof out;
     if (g.running) {
-        out.role = g.host ? 1 : g.join.active ? 2 : 0;
-        out.connected = (g.host && g.host->connectedPeers > 0) || (g.join.active && g.clientWelcomed);
+        out.role = HostRole() ? 1 : g.join.active ? 2 : 0;
+        out.connected = (HostRole() && link::ConnectedCount(link::Listening()) > 0) || (g.join.active && g.clientWelcomed);
     }
-    Peer::Sync const& shown = ShownVerdict().sync;
+    check::Verdict const& shown = ShownVerdict().sync;
     out.sync = static_cast<uint8_t>(shown.status);
     out.inScene = InScene();
     out.loadHold = g.load.holding;
@@ -20059,8 +17401,8 @@ void Status(MECoopModStatus& st) {
     out.verdicts = shown.checks;
     out.verdictAgeMs = shown.verdictMs ? static_cast<uint32_t>(NowMs() - shown.verdictMs) : 0xFFFFFFFFu;
     out.repairs = shown.repairs;
-    out.actors = static_cast<uint32_t>(g.host ? g.hostActors.size() : g.clientActors.size());
-    if (g.host) out.actorsResolved = out.actors;
+    out.actors = static_cast<uint32_t>(HostRole() ? g.hostActors.size() : g.clientActors.size());
+    if (HostRole()) out.actorsResolved = out.actors;
     else
         for (auto const& [id, a] : g.clientActors) out.actorsResolved += a.local.Get() ? 1 : 0;
     out.setLocationFailed = g.setLocationFailed;
@@ -20098,17 +17440,17 @@ std::vector<std::string> StatusLines() {
     if (!g.running) return lines;
     double now = NowMs();
     char buf[256];
-    ENetPeer* peer = nullptr;
-    if (g.host) {
+    link::Conn peer = nullptr;
+    if (HostRole()) {
         std::string players;
         for (Peer const& p : g.peers)
-            if (p.conn && p.conn->state == ENET_PEER_STATE_CONNECTED) {
-                if (!peer) peer = p.conn;
-                snprintf(buf, sizeof buf, "%sslot %d ping %u ms", players.empty() ? "" : ", ", p.slot, PingMs(p.conn));
+            if (p.who().conn && link::Connected(p.who().conn)) {
+                if (!peer) peer = p.who().conn;
+                snprintf(buf, sizeof buf, "%sslot %d ping %u ms", players.empty() ? "" : ", ", p.slot, PingMs(p.who().conn));
                 players += buf;
             }
-        for (size_t i = 0; !peer && i < g.host->peerCount; ++i)
-            if (g.host->peers[i].state == ENET_PEER_STATE_CONNECTED) peer = &g.host->peers[i];
+        for (link::Conn q : link::Peers(link::Listening()))
+            if (!peer && link::Connected(q)) peer = q;
         if (!players.empty()) AddLine(lines, "ME-Coop host %s: %s", kModVersion, players.c_str());
         else if (peer) AddLine(lines, "ME-Coop host %s: client connected, ping %u ms", kModVersion, PingMs(peer));
         else AddLine(lines, "ME-Coop host %s: waiting for the client", kModVersion);
@@ -20116,7 +17458,7 @@ std::vector<std::string> StatusLines() {
         if (!g.clientWelcomed && g.join.refused.kind != RefusedJoin::Kind::None)
             return AddLine(lines, "ME-Coop client %s: refused by the host", kModVersion), lines;
         if (!g.clientWelcomed) return AddLine(lines, "ME-Coop client %s: connecting...", kModVersion), lines;
-        peer = g.clientToHost;
+        peer = link::ToHost();
         AddLine(lines, "ME-Coop client %s: connected, ping %u ms", kModVersion, PingMs(peer));
     } else {
         return lines;
@@ -20124,11 +17466,11 @@ std::vector<std::string> StatusLines() {
     uint32_t world = 0, pass = 0;
     uint8_t replayedWorld = 0;
     bool inPass = false;
-    if (g.host && rec::Position(&world, &pass, &inPass)) {
+    if (HostRole() && rec::Position(&world, &pass, &inPass)) {
         double rate = g.rates.passes.Update(pass, now);
         std::string theirs;
         for (Peer const& p : g.peers) {
-            if (!p.conn) continue;
+            if (!p.who().conn) continue;
             if (p.present.kismetWorld == static_cast<uint8_t>(world) && p.present.pass) {
                 int behind = static_cast<int>(pass) - static_cast<int>(p.present.pass);
                 snprintf(buf, sizeof buf, "%sslot %d at %u (%d behind, ~%.0f ms)", theirs.empty() ? "" : ", ", p.slot, p.present.pass, behind,
@@ -20142,34 +17484,34 @@ std::vector<std::string> StatusLines() {
         Peer const& slow = PauseHolder();
         bool braked = g.pause.applied && slow.pause.remote && slow.pause.remotePanel == "CatchingUp";
         AddLine(lines, "story: world %u pass %u, %s%s", world, pass, theirs.c_str(), braked ? (", we wait for slot " + std::to_string(slow.slot) + " (its brake)").c_str() : "");
-    } else if (!g.host && lockstep::Driven() && lockstep::ReplayedPass(&replayedWorld, &pass)) {
+    } else if (!HostRole() && lockstep::Driven() && lockstep::ReplayedPass(&replayedWorld, &pass)) {
         g.rates.passes.Update(pass, now);
         std::string stall = lockstep::StallText();
-        int behind = replayedWorld == g.join.world.hostKismetWorld ? static_cast<int>(g.join.world.hostPass) - static_cast<int>(pass) : 0;
+        int behind = replayedWorld == brake::Host().kismetWorld ? static_cast<int>(brake::Host().pass) - static_cast<int>(pass) : 0;
         char lag[48] = "";
-        if (Other().brake.lagKnown) snprintf(lag, sizeof lag, ", %.0f ms", std::max(0.0, Other().brake.lag) * 1000);
+        if (brake::Now().lagKnown) snprintf(lag, sizeof lag, ", %.0f ms", std::max(0.0, brake::Now().lag) * 1000);
         if (!stall.empty()) AddLine(lines, "story: pass %u, stalled %.1f s: %s", pass, lockstep::StallSeconds(), stall.c_str());
-        else AddLine(lines, "story: pass %u of the host's %u (%d behind%s)%s", pass, g.join.world.hostPass, std::max(0, behind), lag,
-                 Other().brake.asking ? ", the host waits for us (our brake)" : "");
+        else AddLine(lines, "story: pass %u of the host's %u (%d behind%s)%s", pass, brake::Host().pass, std::max(0, behind), lag,
+                 brake::Now().asking ? ", the host waits for us (our brake)" : "");
     } else {
-        AddLine(lines, "story: %s", g.host ? "no records (no Kismet world yet)" : "our own world (not the host's yet)");
+        AddLine(lines, "story: %s", HostRole() ? "no records (no Kismet world yet)" : "our own world (not the host's yet)");
     }
-    ENetHost* own = g.host ? g.host : g.client;
-    if (own && peer && g.host) {
-        AddLine(lines, "link: out %.1f KB/s, in %.1f KB/s", g.rates.bytesOut.Update(own->totalSentData, now) / 1024,
-                g.rates.bytesIn.Update(own->totalReceivedData, now) / 1024);
+    link::Host own = HostRole() ? link::Listening() : link::Connecting();
+    if (own && peer && HostRole()) {
+        AddLine(lines, "link: out %.1f KB/s, in %.1f KB/s", g.rates.bytesOut.Update(link::StatsOf(own).bytesOut, now) / 1024,
+                g.rates.bytesIn.Update(link::StatsOf(own).bytesIn, now) / 1024);
         for (Peer const& p : g.peers) {
-            if (!p.conn) continue;
+            if (!p.who().conn) continue;
             char loss[64] = "loss not measured yet";
-            if (p.lossOut.percent >= 0) snprintf(loss, sizeof loss, "it missed %.2f %%", p.lossOut.percent);
-            AddLine(lines, "link of slot %d: %s (copies %s), our queue %zu", p.slot, loss, p.lossOut.copying ? "on" : "off",
-                    enet_list_size(&p.conn->outgoingSendReliableCommands));
+            if (loss::Out(p.slot) >= 0) snprintf(loss, sizeof loss, "it missed %.2f %%", loss::Out(p.slot));
+            AddLine(lines, "link of slot %d: %s (copies %s), our queue %zu", p.slot, loss, loss::Copying(p.slot) ? "on" : "off",
+                    link::QueuedReliable(p.who().conn));
         }
     } else if (own && peer) {
-        AddLine(lines, "link: out %.1f KB/s, in %.1f KB/s, our queue %zu", g.rates.bytesOut.Update(own->totalSentData, now) / 1024,
-            g.rates.bytesIn.Update(own->totalReceivedData, now) / 1024, enet_list_size(&peer->outgoingSendReliableCommands));
+        AddLine(lines, "link: out %.1f KB/s, in %.1f KB/s, our queue %zu", g.rates.bytesOut.Update(link::StatsOf(own).bytesOut, now) / 1024,
+            g.rates.bytesIn.Update(link::StatsOf(own).bytesIn, now) / 1024, link::QueuedReliable(peer));
     }
-    if (g.host) {
+    if (HostRole()) {
         unsigned received = 0, taken = 0;
         for (Peer const& p : g.peers)
             if (APawn* const companion = p.remote.pawn.Get()) {
@@ -20179,7 +17521,7 @@ std::vector<std::string> StatusLines() {
         if (taken) AddLine(lines, "players' input %.0f/s", g.rates.remote.Update(received, now));
         else AddLine(lines, "companion: none taken");
         AddLine(lines, "actors %zu, snapshots %.0f/s out", g.hostActors.size(), g.rates.sent.Update(g.sent, now));
-        AddLine(lines, "throttle %u/32", peer ? peer->packetThrottle : 0u);
+        AddLine(lines, "throttle %u/32", peer ? link::Throttle(peer) : 0u);
         AddLine(lines, "Kismet world %u, %.0f passes/s", world, g.rates.passes.perSecond);
     } else {
         APawn* companion = g.join.world.granted ? g.join.world.companion.Get() : nullptr;
@@ -20190,27 +17532,27 @@ std::vector<std::string> StatusLines() {
         for (auto const& [id, a] : g.clientActors) resolved += a.local.Get() ? 1 : 0;
         AddLine(lines, "host actors %zu (%u resolved), snapshots %.0f/s in, delay %.0f ms%s", g.clientActors.size(), resolved,
             g.rates.received.Update(g.received, now), g.interp.delayMs, g.setLocationFailed ? ", puppet moves failed" : "");
-        if (Other().present.offsetKnown)
-            AddLine(lines, "throttle %u/32, the host's clock ours %+.1f ms (+-%.1f)", peer->packetThrottle, Other().present.offsetUs / 1000.0, Other().present.errorUs / 1000.0);
-        else AddLine(lines, "throttle %u/32, the host's clock not estimated yet", peer->packetThrottle);
-        AddLine(lines, "the host's Kismet world %u, %.0f passes/s replayed", g.join.world.hostKismetWorld, g.rates.passes.perSecond);
+        if (heartbeat::Clock const clock = heartbeat::HostClock(Other().slot); clock.known)
+            AddLine(lines, "throttle %u/32, the host's clock ours %+.1f ms (+-%.1f)", link::Throttle(peer), clock.offsetUs / 1000.0, clock.errorUs / 1000.0);
+        else AddLine(lines, "throttle %u/32, the host's clock not estimated yet", link::Throttle(peer));
+        AddLine(lines, "the host's Kismet world %u, %.0f passes/s replayed", brake::Host().kismetWorld, g.rates.passes.perSecond);
     }
     return lines;
 }
 
 std::string PartnerFrameRates() {
     if (!g.running) return {};
-    if (!g.host) return g.join.active && g.clientWelcomed ? ", the host's " + std::to_string((g.peers[0].present.fpsTenths + 5) / 10) : std::string();
+    if (!HostRole()) return g.join.active && g.clientWelcomed ? ", the host's " + std::to_string((heartbeat::FpsTenths(g.peers[0].slot) + 5) / 10) : std::string();
     std::string out;
     for (Peer const& p : g.peers)
-        if (p.conn) out += ", slot " + std::to_string(p.slot) + "'s " + std::to_string((p.present.fpsTenths + 5) / 10);
+        if (p.who().conn) out += ", slot " + std::to_string(p.slot) + "'s " + std::to_string((heartbeat::FpsTenths(p.slot) + 5) / 10);
     return out;
 }
 
 namespace {
 
 void HostSendConvStart(UObject* conversation, UObject* owner, UObject* target) {
-    if (!g.host || !conversation || g.host->connectedPeers == 0) return;
+    if (!HostRole() || !conversation || link::ConnectedCount(link::Listening()) == 0) return;
     auto idOf = [](UObject* o) -> uint32_t {
         for (HostActor& a : g.hostActors)
             if (a.pawn.Is(o)) return HostEnsureAnnounced(a), a.id;
@@ -20267,7 +17609,7 @@ void ClientCheckConversationCast(State::HostConversation const& h) {
     Log("net join: DIVERGENCE conversation %s: owner here %s (the host's: %s), player here %s (the host's: %s)", h.conversation.c_str(),
         PathOf(c->m_pConversationOwner).c_str(), owner ? PathOf(owner).c_str() : "not found here",
         PathOf(c->m_pConversationPlayer).c_str(), player ? PathOf(player).c_str() : "not found here");
-    ClientDiverged("the host's conversation started with another cast here");
+    ladder::Diverged("the host's conversation started with another cast here");
 }
 
 void ClientNoteConversationStart(UObject* conversation) {
@@ -20281,7 +17623,7 @@ void ClientNoteConversationStart(UObject* conversation) {
         return;
     }
     Log("net join: WARNING our replay started %s without the host's start in this gap", path.c_str());
-    ClientDiverged("our replay started a conversation the host's hasn't");
+    ladder::Diverged("our replay started a conversation the host's hasn't");
 }
 
 }
@@ -20293,14 +17635,14 @@ void AfterReplayedPass(uint32_t pass) {
         UBioActive* modal = pawn && pawn->IsA(ABioPawn::StaticClass()) && static_cast<ABioPawn*>(pawn)->m_oBehavior ? static_cast<ABioPawn*>(pawn)->m_oBehavior->m_oCurrentModalActive : nullptr;
         Log("net join: WARNING the host's conversation %s (its run %u) didn't start here by the end of pass %u (our controller's pawn %s, its modal action %s)", h.conversation.c_str(), h.run, pass,
             PathOf(pawn).c_str(), modal ? FullName(modal->Class).c_str() : "none");
-        ClientDiverged("the host's conversation didn't start here");
+        ladder::Diverged("the host's conversation didn't start here");
         agree::NotStartedHere(h.run);
     }
     g.gapStarts.erase(std::remove_if(g.gapStarts.begin(), g.gapStarts.end(), [pass](auto const& h) { return h.gap <= pass; }), g.gapStarts.end());
 }
 
 UObject* ConversationTarget(UObject* conversation, UObject*  , UObject* target) {
-    if (g.host || !g.join.active || !g.clientWelcomed) return target;
+    if (HostRole() || !g.join.active || !g.clientWelcomed) return target;
     auto* c = conversation && conversation->IsA(UBioConversation::StaticClass()) ? static_cast<UBioConversation*>(conversation) : nullptr;
     std::string path = PathOf(conversation);
     for (auto const& h : g.gapStarts) {
@@ -20332,11 +17674,11 @@ void LogConversationStartPlaces(UObject* conversation) {
 }
 
 bool OnConversation(UObject* conversation, UObject* owner, UObject* target, MECoopConversationPhase phase, bool started) {
-    if (phase == MECoopConversationPhase::BeforeStart && !g.host && lockstep::TestRefusesStart(conversation)) return false;
+    if (phase == MECoopConversationPhase::BeforeStart && !HostRole() && lockstep::TestRefusesStart(conversation)) return false;
     if (phase == MECoopConversationPhase::AfterStart && started) LogConversationStartPlaces(conversation);
     bool before = phase == MECoopConversationPhase::BeforeStart || phase == MECoopConversationPhase::BeforeEnd;
     if (!before && g_squadCall.depth > 0 && --g_squadCall.depth == 0) SquadCallEnd(nullptr);
-    if (g.host) {
+    if (HostRole()) {
         if (phase == MECoopConversationPhase::AfterStart && started) HostSendConvStart(conversation, owner, target);
         static bool runningBeforeEnd = false;
         if (phase == MECoopConversationPhase::BeforeEnd) runningBeforeEnd = LocalConversation();
@@ -20388,7 +17730,7 @@ bool LoadWaiting() {
 }
 
 bool AwaitingHostSave() {
-    return !g.host && g.join.active && g.join.awaitingSave;
+    return !HostRole() && g.join.active && g.join.awaitingSave;
 }
 
 bool InScene() {
@@ -20396,7 +17738,7 @@ bool InScene() {
 }
 
 bool IsHost() {
-    return g.host;
+    return HostRole();
 }
 
 bool InTalkOrCutscene() {
@@ -20407,19 +17749,19 @@ bool InTalkOrCutscene() {
 bool Spectating() {
     auto const& w = g.join.world;
     bool const between = w.requested || (!w.leftTag.empty() && w.offered && !w.refused.count(w.offered));
-    return !g.host && g.join.active && g.clientWelcomed && Other().load.settled && !LoadWaiting() && !w.granted && !between && !JoinInScene() &&
+    return !HostRole() && g.join.active && g.clientWelcomed && Other().load.settled && !LoadWaiting() && !w.granted && !between && !JoinInScene() &&
            !kismetbox::CreditsRunning();
 }
 
 std::wstring HackWatchersHeading() {
-    if (!g.host) return text::W(text::Id::WatchingHeading, {names::Host()});
+    if (!HostRole()) return text::W(text::Id::WatchingHeading, {names::Host()});
     size_t n = 0;
     std::wstring const who = PeerNames([](Peer const& p) { return !WithoutWorld(p); }, &n);
     return text::W(n > 1 ? text::Id::PlayersWatching : text::Id::WatchingHeading, {n ? who : names::Partner()});
 }
 
 bool HostPlayersWatching(std::wstring* heading) {
-    if (!g.host || LoadWaiting() || LocalStoryMode() || kismetbox::CreditsRunning()) return false;
+    if (!HostRole() || LoadWaiting() || LocalStoryMode() || kismetbox::CreditsRunning()) return false;
     size_t n = 0;
     std::wstring const who = PeerNames(
         [](Peer const& p) { return !WithoutWorld(p) && p.load.settled && !p.remote.pawn.Kept() && (!p.offered || p.offerTurnedDown); }, &n);
@@ -20444,6 +17786,12 @@ bool PlayingOurCompanion() {
     return OurControllerOnOurCompanion(LocalPlayerController());
 }
 
+APawn* OurPlayedCompanion() {
+    if (g_playerSwap.active) return g_playerSwap.real;
+    APlayerController* const pc = LocalPlayerController();
+    return OurControllerOnOurCompanion(pc) ? pc->Pawn : nullptr;
+}
+
 void CoverStandUp(APawn* pawn) {
     if (pawn && pawn->IsA(ABioPawn::StaticClass())) StandUpFromCover(static_cast<ABioPawn*>(pawn), true);
 }
@@ -20462,7 +17810,7 @@ bool IsSquadInventory(UObject* inventory) {
 }
 
 void HostNotices(std::vector<proto::ProgressionNotice>&& notices, char const* call) {
-    if (!g.host || !Other().conn) return;
+    if (!HostRole() || !Other().who().conn) return;
     HostProgressionSent& sent = g.hostProgression;
     for (proto::ProgressionNotice& n : notices) {
         if (sent.notices.size() >= proto::kMaxProgressionNotices) {
@@ -20490,7 +17838,7 @@ bool InPlotSetter() {
 
 bool OurMissionHackOpened() {
     bool const opened = std::exchange(g_clientMissionHack.opened, false);
-    return !g.host && opened && g_clientMissionHack.interaction && g_clientMissionHack.step.Kept() && flash::FindPanel("SkillGame");
+    return !HostRole() && opened && g_clientMissionHack.interaction && g_clientMissionHack.step.Kept() && flash::FindPanel("SkillGame");
 }
 
 bool InHostsWorld() {
@@ -20498,15 +17846,15 @@ bool InHostsWorld() {
 }
 
 proto::PartnerActivity PartnerActivity(int slot) {
-    return (g.host ? SlotPeer(slot) : g.peers[0]).pause.remoteActivity;
+    return (HostRole() ? SlotPeer(slot) : g.peers[0]).pause.remoteActivity;
 }
 
 APawn* PartnersCompanion(int slot) {
-    return g.host ? SlotPeer(slot).remote.pawn.Get() : nullptr;
+    return HostRole() ? SlotPeer(slot).remote.pawn.Get() : nullptr;
 }
 
 int PlayerSlotOf(APawn* pawn) {
-    if (!g.host || !pawn) return 0;
+    if (!HostRole() || !pawn) return 0;
     for (Peer const& p : g.peers)
         if (p.remote.pawn.Get() == pawn) return p.slot;
     return 0;
@@ -20514,7 +17862,7 @@ int PlayerSlotOf(APawn* pawn) {
 
 uint32_t PartnersCompanionId(int slot) {
     Peer const& p = SlotPeer(slot);
-    return g.host && p.remote.pawn.Get() ? p.remote.id : 0;
+    return HostRole() && p.remote.pawn.Get() ? p.remote.id : 0;
 }
 
 std::string KnockdownState(APawn* pawn) {
@@ -20534,7 +17882,7 @@ std::string KnockdownState(APawn* pawn) {
 
 PartnerBlock PartnerActionBlock(int slot) {
     Peer const& p = SlotPeer(slot);
-    if (!g.host || !p.conn || !p.remote.pawn.Get()) return PartnerBlock::NoCompanion;
+    if (!HostRole() || !p.who().conn || !p.remote.pawn.Get()) return PartnerBlock::NoCompanion;
     if (LocalStoryMode() || p.remote.suspended) return PartnerBlock::Scene;
     if (g.resync.phase == State::Resync::Phase::Saving || g.resync.phase == State::Resync::Phase::Sent) return PartnerBlock::Saving;
     ABioWorldInfo* world = World();
@@ -20543,19 +17891,19 @@ PartnerBlock PartnerActionBlock(int slot) {
 }
 
 bool PartnerTakesCompanion(int slot) {
-    if (!g.host) return g.join.active && g.join.squadIndex != kNoCompanion;
+    if (!HostRole()) return g.join.active && g.join.squadIndex != kNoCompanion;
     Peer const& p = SlotPeer(slot);
-    return p.conn && p.companionSlot != kNoCompanion;
+    return p.who().conn && p.companionSlot != kNoCompanion;
 }
 
 std::string PartnerCharacter(int slot) {
-    return g.host ? SlotPeer(slot).character : std::string();
+    return HostRole() ? SlotPeer(slot).character : std::string();
 }
 
 void ChooseCompanion(int slot, std::string const& tag, bool marked) {
-    if (!g.host || slot < 1 || slot > kSlots || tag.empty()) return;
+    if (!HostRole() || slot < 1 || slot > kSlots || tag.empty()) return;
     Peer& p = SlotPeer(slot);
-    if (!p.conn || p.companionSlot == kNoCompanion) return;
+    if (!p.who().conn || p.companionSlot == kNoCompanion) return;
     p.chosen = tag, p.character = tag, p.chosenBefore.clear(), p.picked = marked;
     std::string before;
     for (HostActor const& a : g.hostActors)
@@ -20583,137 +17931,85 @@ std::string SaveSystemBusy() {
 }
 
 unsigned PartnerSilentSeconds(Peer const& p) {
-    ENetPeer* peer = g.host ? p.conn : g.clientToHost;
-    if (!peer || peer->state != ENET_PEER_STATE_CONNECTED) return 0;
-    uint32_t const silent = HeardSilentMs(g.host ? g.host : g.client, peer);
-    return silent >= 3000 ? silent / 1000 : 0;
-}
-
-constexpr double kStallAfterMs = 3000, kStallLiftMs = 1000, kStallGapMs = 500, kStallResetMs = 10000;
-unsigned g_testHostWaitS = 0;
-
-uint32_t PartnerSilentMs(Peer const& p) {
-    ENetPeer const* peer = g.host ? p.conn : g.clientToHost;
-    if (!peer || peer->state != ENET_PEER_STATE_CONNECTED) return 0;
-    return HeardSilentMs(g.host ? g.host : g.client, peer);
+    return silence::SilentSeconds(HostRole() ? p.who().conn : link::ToHost());
 }
 
 char const* PartnerRole(Peer const& p) {
-    return !g.host ? "the host" : p.slot == 2 ? "player 3" : "player 2";
+    return !HostRole() ? "the host" : p.slot == 2 ? "player 3" : "player 2";
 }
 
 void SetPlayersAdmitted(int players) {
-    int const admitted = std::clamp(players - 1, 1, kSlots);
-    if (admitted != players - 1) return Log("net players: %d isn't a session's size (2 or 3: the host and one or two players)", players);
-    if (admitted == g_playersAdmitted) return Log("net players: %d (the host and %d admitted), as before", players, admitted);
-    g_playersAdmitted = admitted;
-    Log("net players: %d now (the host and %d admitted; %d in)", players, admitted, g.host ? PlayersIn() : 0);
+    int const admitted = players - 1;
+    if (admitted < 1 || admitted > kSlots) return Log("net players: %d isn't a session's size (2 or 3: the host and one or two players)", players);
+    if (admitted == session::Admitted()) return Log("net players: %d (the host and %d admitted), as before", players, admitted);
+    session::SetAdmitted(admitted);
+    Log("net players: %d now (the host and %d admitted; %d in)", players, admitted, HostRole() ? PlayersIn() : 0);
 }
 
 void SetTestHostWait(unsigned seconds) {
-    if (seconds == g_testHostWaitS) return;
-    g_testHostWaitS = seconds;
-    if (seconds) Log("net test: the silent-partner pause counts down %u s (tests; ours %.0f s)", seconds, kStallCountdownMs / 1000);
-    else Log("net test: the silent-partner pause counts down its own %.0f s again", kStallCountdownMs / 1000);
-    if (ENetPeer* peer = g.host ? Other().conn : g.clientToHost) {
-        enet_peer_timeout(peer, 32, PeerTimeoutMs(), PeerTimeoutMs());
-        Log("net test: the partner's ENet timeout %u ms", PeerTimeoutMs());
+    if (!silence::SetTestCountdown(seconds)) return;
+    if (link::Conn peer = HostRole() ? Other().who().conn : link::ToHost()) {
+        link::SetTimeout(peer, 32, silence::LinkTimeoutMs(), silence::LinkTimeoutMs());
+        Log("net test: the partner's ENet timeout %u ms", silence::LinkTimeoutMs());
     }
 }
 
 void EndSilentPartner(Peer& p, double now) {
-    ENetPeer* const peer = g.host ? p.conn : g.clientToHost;
+    link::Conn const peer = HostRole() ? p.who().conn : link::ToHost();
     Log("net stall: WARNING %s hasn't answered for %u ms (our pause held %.1f s, its countdown ran out): the session ends as a lost "
         "connection",
-        PartnerRole(p), PartnerSilentMs(p), (now - p.stall.heldSinceMs) / 1000);
-    if (g.host) Log("net: the link lost (our countdown ran out): no menu opened, our game plays on alone");
-    for (auto* queue : {&g.hostEvents, &g.clientEvents})
-        std::erase_if(*queue, [&](State::Received& q) {
-            if (q.event.peer != peer) return false;
-            if (q.event.type == ENET_EVENT_TYPE_RECEIVE && q.event.packet) enet_packet_destroy(q.event.packet);
-            return true;
-        });
-    if (g.host) {
+        PartnerRole(p), silence::SilentMs(peer), (now - silence::Of(p.slot).heldSinceMs) / 1000);
+    if (HostRole()) Log("net: the link lost (our countdown ran out): no menu opened, our game plays on alone");
+    inbox::Drop(peer);
+    if (HostRole()) {
         HostPlayerLeft(p, proto::LeaveReason::LostConnection, true);
-        if (peer) g.intros.erase(peer), enet_peer_disconnect_now(peer, proto::DisconnectData(proto::DisconnectReason::Dropped));
+        if (peer) handshake::Forget(peer), link::Disconnect(peer, proto::DisconnectData(proto::DisconnectReason::Dropped), link::When::Now);
         HostPeerGone(peer, PeerOf(peer));
         return;
     }
     PartnerEndedNotice(text::W(text::Id::PlayerLostConnection, {names::Host()}), "signaloff", names::Host());
     ClientMainMenuOwed("the host didn't answer");
-    g.join.link = LobbyInfo::Link::Lost;
-    if (peer) enet_peer_disconnect_now(peer, proto::DisconnectData(proto::DisconnectReason::Dropped));
+    g.join.link = session::LobbyInfo::Link::Lost;
+    if (peer) link::Disconnect(peer, proto::DisconnectData(proto::DisconnectReason::Dropped), link::When::Now);
     ClientSessionEnd("the host didn't answer");
     g.clientWelcomed = false;
 }
 
 char const* StallNotWatching(Peer const& p) {
-    ENetPeer const* peer = g.host ? p.conn : g.clientToHost;
-    if (!peer || peer->state != ENET_PEER_STATE_CONNECTED) return "the session ended";
-    if (!g.host && g_hostLoadingAtMs) return "the host's game is loading";
-    if (g.host ? WithoutWorld(p) || g.resync.phase != State::Resync::Phase::None : !g.clientWelcomed || ClientLoading())
+    link::Conn peer = HostRole() ? p.who().conn : link::ToHost();
+    if (!peer || !link::Connected(peer)) return "the session ended";
+    if (!HostRole() && g_hostLoadingAtMs) return "the host's game is loading";
+    if (HostRole() ? WithoutWorld(p) || g.resync.phase != State::Resync::Phase::None : !g.clientWelcomed || ClientLoading())
         return "player 2 joins or loads";
-    if (PauseLoading() || !p.load.settled || (!g.host && g.load.holding)) return "a load or a sync point";
+    if (PauseLoading() || !p.load.settled || (!HostRole() && g.load.holding)) return "a load or a sync point";
     return nullptr;
 }
 
-void StallTickFor(Peer& p, double now);
 void StallTick(double now) {
-    if (!g.host) return StallTickFor(g.peers[0], now);
-    for (Peer& p : g.peers) StallTickFor(p, now);
-}
-
-void StallTickFor(Peer& p, double now) {
-    Stall& s = p.stall;
-    if (char const* why = StallNotWatching(p)) {
-        if (s.held || s.deadlineMs) Log("net stall: the silent-partner pause %s (%s)", s.held ? "lifted, its countdown dropped" : "countdown dropped", why);
-        unsigned const holds = s.holds;
-        s = {}, s.holds = holds;
-        return;
-    }
-    s.watching = true;
-    uint32_t const silent = PartnerSilentMs(p);
-    if (silent > kStallGapMs) s.liveSinceMs = 0;
-    else if (!s.liveSinceMs) s.liveSinceMs = now;
-    if (!s.held && silent >= kStallAfterMs) {
-        s.held = true, s.heldSinceMs = now, ++s.holds;
-        bool const fresh = !s.deadlineMs;
-        double const countdown = g_testHostWaitS ? g_testHostWaitS * 1000.0 : kStallCountdownMs;
-        if (fresh) s.deadlineMs = now + countdown, s.deadlineTickMs = GetTickCount64() + static_cast<uint64_t>(countdown);
+    auto const where = [] {
         uint8_t replayedWorld = 0;
         uint32_t pass = 0, kismetWorld = 0;
         bool inPass = false;
-        if (g.host) rec::Position(&kismetWorld, &pass, &inPass);
+        if (HostRole()) rec::Position(&kismetWorld, &pass, &inPass);
         else lockstep::ReplayedPass(&replayedWorld, &pass), kismetWorld = replayedWorld;
-        if (now >= s.deadlineMs)
-            Log("net stall: no datagram from %s for %u ms again, the running countdown already out (hold %u): the session ends now",
-                PartnerRole(p), silent, s.holds);
-        else
-            Log("net stall: no datagram from %s for %u ms while it was in play (our pass %u of world %u, %s): our game pauses; the session "
-                "ends in %.0f s unless it answers (hold %u, %s countdown)",
-                PartnerRole(p), silent, pass, kismetWorld, InTalkOrCutscene() ? "in a scene" : "in play", (s.deadlineMs - now) / 1000, s.holds,
-                fresh ? "a new" : "the running");
-    } else if (s.held && s.liveSinceMs && now - s.liveSinceMs >= kStallLiftMs) {
-        s.held = false;
-        Log("net stall: %s answers again (its datagrams for %.0f ms, no gap over %.0f ms): our pause lifts after %.1f s; its countdown "
-            "(%.0f s left) restarts after %.0f s of a live partner",
-            PartnerRole(p), now - s.liveSinceMs, kStallGapMs, (now - s.heldSinceMs) / 1000, (s.deadlineMs - now) / 1000, kStallResetMs / 1000);
-    }
-    if (!s.held && s.deadlineMs && s.liveSinceMs && now - s.liveSinceMs >= kStallResetMs) {
-        s.deadlineMs = 0, s.deadlineTickMs = 0;
-        Log("net stall: %s live for %.0f s: the countdown is reset", PartnerRole(p), kStallResetMs / 1000);
-    }
-    if (s.held && now >= s.deadlineMs) EndSilentPartner(p, now);
+        return "our pass " + std::to_string(pass) + " of world " + std::to_string(kismetWorld) + ", " + (InTalkOrCutscene() ? "in a scene" : "in play");
+    };
+    auto const look = [&](Peer& p) {
+        link::Conn const conn = HostRole() ? p.who().conn : link::ToHost();
+        if (silence::Tick(p.slot, conn, PartnerRole(p), StallNotWatching(p), now, where)) EndSilentPartner(p, now);
+    };
+    if (!HostRole()) return look(g.peers[0]);
+    for (Peer& p : g.peers) look(p);
 }
 
-text::Id const* PanelDoing(char const* panel) {
-    static std::pair<char const*, text::Id> const panels[] = {
-        {"SkillGame", text::Id::PlayerIsHacking},
-        {"Options", text::Id::PlayerInOptions},
-        {"Save", text::Id::PlayerInSaveMenu},
-        {"Load", text::Id::PlayerInLoadMenu},
-        {"Quit", text::Id::PlayerDecidingToLeave},
-        {"Invite", text::Id::PlayerInviting},
+text::GameId const* PanelDoing(char const* panel) {
+    static std::pair<char const*, text::GameId> const panels[] = {
+        {"SkillGame", text::GameId::PlayerIsHacking},
+        {"Options", text::GameId::PlayerInOptions},
+        {"Save", text::GameId::PlayerInSaveMenu},
+        {"Load", text::GameId::PlayerInLoadMenu},
+        {"Quit", text::GameId::PlayerDecidingToLeave},
+        {"Invite", text::GameId::PlayerInviting},
     };
     for (auto const& [tag, id] : panels)
         if (_stricmp(panel, tag) == 0) return &id;
@@ -20721,40 +18017,51 @@ text::Id const* PanelDoing(char const* panel) {
 }
 
 std::wstring PartnerPageNotice(char const* panel, int slot) {
-    text::Id const* doing = PanelDoing(panel);
+    text::GameId const* doing = PanelDoing(panel);
     return doing ? text::W(*doing, {SlotName(slot)}) : std::wstring();
 }
 
 uint8_t RosterPage(int slot) {
-    if (g.host || !g.clientWelcomed) return mecoop::record::kNoOwnPage;
-    for (proto::RosterPlayer const& p : g.join.roster.players)
+    if (HostRole() || !g.clientWelcomed) return mecoop::record::kNoOwnPage;
+    for (RosterEntry const& p : g.join.roster.players)
         if (p.slot == slot) return p.page;
     return mecoop::record::kNoOwnPage;
 }
 
 double RelayedCountdownUntilMs() {
     Peer const& p = g.peers[0];
-    return !g.host && p.pause.remote && p.pause.remoteBy && _stricmp(p.pause.remotePanel.c_str(), "NotResponding") == 0
+    return !HostRole() && p.pause.remote && p.pause.remoteBy && _stricmp(p.pause.remotePanel.c_str(), "NotResponding") == 0
                ? static_cast<double>(p.pause.remoteCountdownTickMs)
                : 0;
 }
 
 bool PartnerMenuOpen() {
-    return std::any_of(g.peers.begin(), g.peers.end(), [](Peer const& p) { return (g.host ? p.conn != nullptr : &p == &g.peers[0]) && p.pause.remoteWheel; });
+    return std::any_of(g.peers.begin(), g.peers.end(), [](Peer const& p) { return (HostRole() ? p.who().conn != nullptr : &p == &g.peers[0]) && p.pause.remoteWheel; });
 }
 
 Peer& PauseNoticePeer() {
-    if (!g.host) return Other();
+    if (!HostRole()) return Other();
     for (Peer& p : g.peers)
-        if (p.conn && p.pause.remote) return PauseHolder();
+        if (p.who().conn && p.pause.remote) return PauseHolder();
     for (Peer& p : g.peers)
-        if (p.conn && p.pause.remoteWheel) return p;
+        if (p.who().conn && p.pause.remoteWheel) return p;
     return Other();
 }
 
 std::wstring PauseWho(Peer const& p) {
-    if (g.host) return PlayersIn() > 1 ? PeerName(p) : names::Other();
+    if (HostRole()) return PlayersIn() > 1 ? PeerName(p) : names::Other();
     return p.pause.remoteBy ? SlotName(p.pause.remoteBy) : names::Other();
+}
+
+menuwords::Say WheelsSay(bool weWatch) {
+    int playing = 1 + (!HostRole() && !weWatch), watching = weWatch;
+    if (HostRole()) {
+        for (Peer const& p : g.peers)
+            if (p.who().conn) ++(p.remote.id == 0 ? watching : playing);
+    } else
+        for (RosterEntry const& p : g.join.roster.players)
+            if (p.slot != g.join.slot && p.link != proto::RosterLink::Joining) ++(p.companion.empty() ? watching : playing);
+    return menuwords::For(weWatch, playing, watching);
 }
 
 bool PartnerPauseNotice(std::wstring* heading, std::wstring* line, bool* away) {
@@ -20768,15 +18075,15 @@ bool PartnerPauseNotice(std::wstring* heading, std::wstring* line, bool* away) {
         if (_stricmp(np.pause.remotePanel.c_str(), "FocusLost") == 0) return *heading = who, *away = true, true;
         if (_stricmp(np.pause.remotePanel.c_str(), "NotResponding") == 0)
             return *heading = text::W(text::Id::PlayerNotResponding, {who}),
-                   *line = text::W(np.pause.remoteCountdownTickMs ? text::Id::DroppingThemIn : text::Id::AwayHint), true;
+                   *line = np.pause.remoteCountdownTickMs ? text::W(text::Id::DroppingThemIn) : text::W(text::GameId::AwayHint), true;
         if (np.pause.remoteBy && _stricmp(np.pause.remotePanel.c_str(), "CatchingUp") == 0)
             return *heading = text::W(text::Id::WaitingFor, {who}), *line = text::W(text::Id::TheirGameCatchingUp), true;
         if (_stricmp(np.pause.remotePanel.c_str(), "Resync") == 0)
             return *heading = text::W(text::Id::WaitingFor, {who}), *line = text::W(text::Id::TheirGameStillLoading), true;
-        if (text::Id const* doing = PanelDoing(np.pause.remotePanel.c_str()))
+        if (text::GameId const* doing = PanelDoing(np.pause.remotePanel.c_str()))
             return *heading = text::W(*doing, {who}),
-                   *line = text::W(_stricmp(np.pause.remotePanel.c_str(), "SkillGame") == 0 && hackwatch::ViewUp() ? text::Id::PausedUntilDoneSeeLive
-                                                                                                                     : text::Id::PausedUntilDone),
+                   *line = text::W(_stricmp(np.pause.remotePanel.c_str(), "SkillGame") == 0 && hackwatch::ViewUp() ? text::GameId::PausedUntilDoneSeeLive
+                                                                                                                     : text::GameId::PausedUntilDone),
                    true;
     } else {
         mode = np.pause.remoteWheelMode;
@@ -20786,7 +18093,12 @@ bool PartnerPauseNotice(std::wstring* heading, std::wstring* line, bool* away) {
         case 3:
         case 4:
             if (!g.pause.applied && !g.pause.ours) return false;
-            if (!g.pause.applied) return *heading = text::W(text::Id::GamePaused), *line = text::W(text::Id::EveryoneHasMenuOpen), true;
+            if (g.pause.applied && (HostRole() || np.pause.remoteUnit != proto::PausedUnit::Wheels)) break;
+            switch (WheelsSay(g.pause.applied)) {
+                case menuwords::Say::HostPaused: break;
+                case menuwords::Say::Everyone: return *heading = text::W(text::Id::GamePaused), *line = text::W(text::Id::EveryoneHasMenuOpen), true;
+                case menuwords::Say::EveryonePlaying: return *heading = text::W(text::Id::GamePaused), *line = text::W(text::Id::EveryonePlayingHasMenuOpen), true;
+            }
             break;
         default: break;
     }
@@ -20794,8 +18106,8 @@ bool PartnerPauseNotice(std::wstring* heading, std::wstring* line, bool* away) {
 }
 
 bool HostLoadingNow() {
-    if (g.host || !g_hostLoadingAtMs || !g.clientToHost || g.clientToHost->state != ENET_PEER_STATE_CONNECTED) return false;
-    return HeardSilentMs(g.client, g.clientToHost) >= 1000;
+    if (HostRole() || !g_hostLoadingAtMs || !PlayerRole() || !link::Connected(link::ToHost())) return false;
+    return link::HeardSilentMs(link::ToHost()) >= 1000;
 }
 
 constexpr double kLoadWaitShowMs = 1000;
@@ -20810,153 +18122,62 @@ bool CatchUpNotice(std::wstring* heading, std::wstring* line, std::wstring* hint
     }
     waitSinceMs = 0;
     if (HostLoadingNow()) return *heading = text::W(text::Id::HostGameLoading, {names::Host()}), *line = text::W(text::Id::ContinueOnceDone), true;
-    if (g.host) {
+    if (HostRole()) {
         Peer const& slow = PauseHolder();
         if (!g.pause.applied || _stricmp(slow.pause.remotePanel.c_str(), "CatchingUp") != 0) return false;
         *heading = text::W(text::Id::WaitingFor, {PeerName(slow)});
-        *line = text::W(slow.brake.cantKeepUp ? text::Id::TheirGameCantKeepUp : text::Id::TheirGameCatchingUp);
+        *line = slow.brakes.cantKeepUp ? text::W(text::GameId::TheirGameCantKeepUp) : text::W(text::Id::TheirGameCatchingUp);
         return true;
     }
     static std::string logged;
     static unsigned lines = 0;
-    bool const behind = !Other().brake.asking && Other().brake.lag > kBrakeOnS && !Other().brake.cantWhy.empty();
+    bool const behind = !brake::Now().asking && brake::Now().lag > brake::kOnS && !brake::Now().cantWhy.empty();
     if (!behind) logged.clear();
-    else if (logged != Other().brake.cantWhy && lines < 50)
-        ++lines, logged = Other().brake.cantWhy,
-            Log("net brake: lag %.1f s, behind the host with no brake (%s): the notice says catching up", Other().brake.lag, Other().brake.cantWhy.c_str());
-    if (!Other().brake.asking && !behind) return false;
-    *heading = text::W(text::Id::CatchingUp);
-    *line = text::W(text::Id::YourGameCatchingUpWith, {names::Host()});
+    else if (logged != brake::Now().cantWhy && lines < 50)
+        ++lines, logged = brake::Now().cantWhy,
+            Log("net brake: lag %.1f s, behind the host with no brake (%s): the notice says catching up", brake::Now().lag, brake::Now().cantWhy.c_str());
+    if (!brake::Now().asking && !behind) return false;
+    *heading = text::W(text::GameId::CatchingUp);
+    *line = text::W(text::GameId::YourGameCatchingUpWith, {names::Host()});
     return true;
 }
-
-constexpr double kLossyPercent = 5;
-struct LinkNotice {
-    ENetPeer const* peer = nullptr;
-    double sinceMs = 0;
-    double badSinceMs = 0, fineSinceMs = 0;
-    bool shown = false;
-    std::wstring heading, line, hint;
-    char const* icon = "link";
-    int kind = 0;
-    bool named = false;
-};
-LinkNotice g_linkNotice;
-std::array<LinkNotice, kSlots> g_linkNotices;
-int g_linkShownSlot = 0;
 
 bool ResyncHeldFor(Peer const& p) {
     return PlayerResyncHeld(p.slot) && (!g.resync.ladder || g.resync.ladderSlot == p.slot);
 }
 
-bool LinkNoticeTick(Peer& np, ENetPeer const* peer, LinkNotice& n, ConnectionWords* words) {
-    if (!peer || peer->state != ENET_PEER_STATE_CONNECTED) return n = {}, false;
-    double const now = NowMs();
-    if (peer != n.peer) n = {}, n.peer = peer, n.sinceMs = now;
-    if (!WorldLive() || !np.load.settled || g.load.holding || ClientLoading()) n.sinceMs = now;
-    unsigned const silent = PartnerSilentSeconds(np);
-    unsigned ping = 0;
-    double loss = -1;
-    if (g.host) HostLinkFigures(np, &ping, &loss);
-    else ping = Other().present.hostLinkPingMs, loss = Other().present.hostLossTenths == proto::Heartbeat::kNoLoss ? -1 : Other().present.hostLossTenths / 10.0;
-    bool const settled = now - n.sinceMs >= 5000;
-    bool const slow = settled && ping > 200, lossy = settled && loss >= kLossyPercent;
-    bool const apart = !InTalkOrCutscene() && (g.host ? np.sync.partnerAwaitsSave || ResyncHeldFor(np) : g.sync.diverged || g.sync.resyncAsked);
-    bool const stalled = np.stall.held;
-    bool const silentLink = silent && !np.stall.watching && !HostLoadingNow();
-    std::wstring const who = g.host ? PeerName(np) : names::Other();
-    bool const named = g.host && PlayersIn() > 1;
-    bool const bad = stalled || silentLink || slow || lossy || apart;
-    if (bad) {
-        n.fineSinceMs = 0;
-        if (!n.badSinceMs) n.badSinceMs = now;
-        int const kind = stalled ? 4 : silentLink ? 1 : slow || lossy ? 2 : DesignerNoSave() ? 5 : 3;
-        if (n.kind == 4 && kind != 4) n.shown = false, n.badSinceMs = now, n.kind = 0;
-        if (kind != n.kind || !n.shown || n.line.empty() || named != n.named) {
-            n.kind = kind, n.named = named;
-            if (stalled) {
-                n.heading = text::W(text::Id::PlayerNotResponding, {who});
-                n.line = text::W(g.host ? text::Id::DroppingThemIn : text::Id::SessionEndsIn);
-                n.hint.clear(), n.icon = "signaloff";
-            } else if (silentLink) {
-                n.heading = text::W(text::Id::PlayerNotResponding, {who});
-                n.line = text::W(text::Id::SessionEndsIfNoAnswer);
-                n.hint.clear(), n.icon = "signaloff";
-            } else if (slow || lossy) {
-                n.heading = named ? text::W(text::Id::PlayerUnstableConnection, {who}) : text::W(text::Id::UnstableConnection);
-                n.line = text::W(text::Id::MovementsMayLag);
-                n.hint = text::W(text::Id::PingMs, {std::to_wstring((ping + 5) / 10 * 10)});
-                if (lossy) n.hint += L" \u00b7 " + text::W(text::Id::PercentLost, {std::to_wstring(static_cast<int>(loss + 0.5))});
-                n.icon = "link";
-            } else if (kind == 5) {
-                n.heading = named ? text::W(text::Id::PlayerOutOfSync, {who}) : text::W(text::Id::OutOfSync);
-                n.line = g.host ? text::W(text::Id::ResyncOnYourLoad) : text::W(text::Id::ResyncOnPlayerLoad, {names::Host()});
-                n.hint = text::W(text::Id::NoSaveHint);
-                n.icon = "warn";
-            } else {
-                n.heading = named ? text::W(text::Id::PlayerOutOfSync, {who}) : text::W(text::Id::OutOfSync);
-                n.line = text::W(text::Id::ResyncWhenSavePossible);
-                n.hint = text::W(text::Id::KeepPlaying);
-                n.icon = "warn";
-            }
-        }
-        if (silentLink || kind == 3 || kind == 4 || kind == 5 || now - n.badSinceMs >= 3000) n.shown = true;
-    } else {
-        n.badSinceMs = 0;
-        if (!n.fineSinceMs) n.fineSinceMs = now;
-        if (n.kind == 3 || n.kind == 4 || n.kind == 5 || now - n.fineSinceMs >= 3000) n.shown = false;
-    }
-    if (!n.shown) return false;
-    words->heading = n.heading, words->line = n.line, words->hint = n.hint, words->icon = n.icon, words->important = n.kind == 1 || n.kind == 4;
-    words->countdownUntilMs = n.kind == 4 ? static_cast<double>(np.stall.deadlineTickMs) : 0;
-    return true;
+notice::LinkFacts FactsOf(Peer& np, link::Conn conn) {
+    notice::LinkFacts f;
+    f.slot = np.slot, f.conn = conn;
+    f.settling = !WorldLive() || !np.load.settled || g.load.holding || ClientLoading();
+    if (HostRole()) HostLinkFigures(np, &f.pingMs, &f.loss);
+    else f.pingMs = heartbeat::HostPingMs(Other().slot), f.loss = heartbeat::HostLoss(Other().slot);
+    f.silent = PartnerSilentSeconds(np) && !silence::Of(np.slot).watching && !HostLoadingNow();
+    f.apart = !InTalkOrCutscene() && (HostRole() ? np.sync.partnerAwaitsSave || ResyncHeldFor(np) : ladder::Marked() || ladder::ResyncAsked());
+    f.resyncWaitsForLoad = DesignerNoSave();
+    f.who = HostRole() ? PeerName(np) : names::Other();
+    return f;
 }
 
-bool ConnectionNotice(ConnectionWords* words) {
-    if (!g.host) return LinkNoticeTick(g.peers[0], g.clientToHost, g_linkNotice, words);
-    ConnectionWords each[kSlots];
-    bool shown[kSlots] = {};
-    for (Peer& p : g.peers) shown[p.slot - 1] = LinkNoticeTick(p, p.conn, g_linkNotices[static_cast<size_t>(p.slot - 1)], &each[p.slot - 1]);
+bool ConnectionNotice(notice::Words* words) {
+    std::vector<notice::LinkFacts> links;
+    if (!HostRole()) {
+        if (link::ToHost()) links.push_back(FactsOf(g.peers[0], link::ToHost()));
+        return notice::LinkWords(false, links, words);
+    }
     int order[kSlots];
     int const players = SlotsByJoinOrder(order);
-    int pick = 0;
-    for (int i = 0; i < players && !pick; ++i)
-        if (shown[order[i] - 1] && each[order[i] - 1].important) pick = order[i];
-    if (!pick && g_linkShownSlot && shown[g_linkShownSlot - 1]) pick = g_linkShownSlot;
-    for (int i = 0; i < players && !pick; ++i)
-        if (shown[order[i] - 1]) pick = order[i];
-    g_linkShownSlot = pick;
-    if (!pick) return false;
-    *words = std::move(each[pick - 1]);
-    return true;
-}
-
-void SetReceiveConditions(std::string const& args) {
-    netsim::Conditions c;
-    std::string error = netsim::Parse(args, c);
-    if (!error.empty()) return Log("usage: net delay <ms> [jitter <ms>] [loss <percent>] [seed <n>] (%s)", error.c_str());
-    if (!c.seeded) {
-        LARGE_INTEGER t;
-        QueryPerformanceCounter(&t);
-        c.seed = netsim::Mix(static_cast<uint64_t>(t.QuadPart) ^ (static_cast<uint64_t>(GetCurrentProcessId()) << 40));
-    }
-    g_netSim.Set(c);
-    if (!c.Active()) return Log("net delay: off (what we receive is handled at the next frame start after it came)");
-    Log("net delay: what we receive is handled %.0f ms after it came, plus a jitter of %.1f ms on average, loss %.1f%%; seed %llu%s "
-        "(simulated conditions)",
-        c.baseMs, c.jitterMs, c.lossPercent, c.seed, c.seeded ? "" : " (from the clock)");
+    for (int i = 0; i < players; ++i) links.push_back(FactsOf(SlotPeer(order[i]), SlotPeer(order[i]).who().conn));
+    return notice::LinkWords(true, links, words);
 }
 
 void SetOrderedHold(unsigned ms) {
-    g_orderedHoldMs = ms;
-    if (ms) g.copiesIn.ahead.clear();
-    if (!ms) g_orderedHoldUntil = 0;
+    inbox::HoldOrdered(ms);
     if (ms) Log("net hold: our next ordered message and those after it for %u ms are handled at the hold's end (test)", ms);
 }
 
 void SetCopiesForced(int forced) {
-    g_copiesForced = forced;
-    Log("net copies: %s", forced < 0 ? "as the loss measure decides" : forced ? "on (forced, for measuring)" : "off (forced, for measuring)");
+    copies::Force(forced);
 }
 
 void SetCheckEvery(int ms) {
@@ -20967,8 +18188,7 @@ void SetCheckEvery(int ms) {
 }
 
 void SetCheckDump(bool on) {
-    g_checkDump = on;
-    if (!on) g.checkItems.clear();
+    check::SetDump(on);
     Log("net checkdump: %s", on ? "on (a check's differing items written to dumps)" : "off");
 }
 
@@ -21015,15 +18235,14 @@ void SetTestCoverRefused(unsigned applies) {
 }
 
 void SetTestRed(unsigned checks) {
-    if (checks == g_testRedChecks) return;
-    g_testRedChecks = checks;
+    if (!check::TestRed(checks)) return;
     Log("net test: our next %u checks see the scripts part differ, every item equal", checks);
 }
 
 void JoinFromHostSave(char const* why) {
-    if (g.host || !g.clientWelcomed || !g.clientToHost) return;
+    if (HostRole() || !g.clientWelcomed || !PlayerRole()) return;
     g.join.awaitingHostLoad = false, g.join.awaitingSave = true, g.join.newCareer = true;
-    Send(g.clientToHost, proto::ResyncRequest{proto::ResyncAsk::NoWorld});
+    SendMsg(link::ToHost(), proto::ResyncRequest{proto::ResyncAsk::NoWorld});
     Log("net join: no world of the host's here (%s): we join with its save, once its game can save", why);
 }
 
@@ -21038,8 +18257,24 @@ void SetTestProtocol(unsigned protocol) {
     uint16_t const now = protocol <= 0xffff ? static_cast<uint16_t>(protocol) : 0;
     if (now == g_testProtocol) return;
     g_testProtocol = now;
-    if (now) Log("net test: our connect and intro name protocol v%u (ours v%u)", static_cast<unsigned>(now), static_cast<unsigned>(proto::kVersion));
-    else Log("net test: our connect and intro name our own protocol v%u", static_cast<unsigned>(proto::kVersion));
+    if (now) Log("net test: our connect and intro name protocol v%u (ours v%u)", static_cast<unsigned>(now), static_cast<unsigned>(proto::kCoreVersion));
+    else Log("net test: our connect and intro name our own protocol v%u", static_cast<unsigned>(proto::kCoreVersion));
+}
+
+void SetTestGame(unsigned game) {
+    uint8_t const now = game <= 0xff ? static_cast<uint8_t>(game) : 0;
+    if (now == g_testGame) return;
+    g_testGame = now;
+    if (now) Log("net test: our intro names game %u (ours %u)", static_cast<unsigned>(now), static_cast<unsigned>(proto::kGame));
+    else Log("net test: our intro names our own game %u", static_cast<unsigned>(proto::kGame));
+}
+
+void SetTestGameProtocol(unsigned protocol) {
+    uint16_t const now = protocol <= 0xffff ? static_cast<uint16_t>(protocol) : 0;
+    if (now == g_testGameProtocol) return;
+    g_testGameProtocol = now;
+    if (now) Log("net test: our intro names game protocol v%u (ours v%u)", static_cast<unsigned>(now), static_cast<unsigned>(proto::kVersion));
+    else Log("net test: our intro names our own game protocol v%u", static_cast<unsigned>(proto::kVersion));
 }
 
 void SetTestNoTravel(bool on) {
@@ -21074,8 +18309,7 @@ void SetTestSaveCharacterUnblocked(bool on) {
 }
 
 void SetTestCut(bool on) {
-    if (on == g_testCut) return;
-    g_testCut = on;
+    if (!link::SetCut(on)) return;
     Log("net test: %s", on ? "every datagram we receive dropped (a cut link: both sides' timeouts end the session)" : "the cut link mended");
 }
 
@@ -21091,12 +18325,9 @@ void SetTestUseOff(bool on) {
 
 void SetSceneHold(unsigned frames) {
     g_sceneHoldFrames = frames;
-    if (frames) g.copiesIn.ahead.clear();
+    if (frames) copies::DropKept();
     if (frames) return Log("net hold: the host's next story mode waits %u of our frame starts more on our receiving, once (test)", frames);
-    unsigned released = 0;
-    for (auto* queue : {&g.hostEvents, &g.clientEvents})
-        for (State::Received& r : *queue)
-            if (r.holdFrames) r.holdFrames = 0, ++released;
+    unsigned const released = inbox::EndFrameHolds();
     Log("net hold: off%s", released ? " (the held story mode goes on)" : "");
 }
 
@@ -21113,15 +18344,7 @@ void LogStats() {
         "welcomed %d; host tracks %zu (announced %u, gone %u), client knows %zu (resolved %u)",
         g.sent, g.received, g.dropped, g.interp.buffer.size(), g.delayed.size(), g.interp.held, g.setLocationFailed,
         g.clientWelcomed ? 1 : 0, g.hostActors.size(), g.announced, g.gone, g.clientActors.size(), resolved);
-    netsim::Stats sim = g.hostLine.stats;
-    netsim::Stats const& other = g.clientLine.stats;
-    sim.delayed += other.delayed, sim.blocked += other.blocked, sim.resends += other.resends, sim.lost += other.lost, sim.stale += other.stale;
-    sim.extraSumMs += other.extraSumMs, sim.extraMaxMs = std::max(sim.extraMaxMs, other.extraMaxMs);
-    if (netsim::Conditions const& c = g_netSim.Get(); c.Active() || sim.delayed || sim.stale)
-        Log("net delay: %.0f ms, jitter %.1f ms, loss %.1f%%, seed %llu: delayed %u packets, extra delay mean %.1f ms, max %.1f ms; "
-            "reliable: held behind an earlier one %u, resends simulated %u; snapshots lost %u, dropped as stale %u",
-            c.baseMs, c.jitterMs, c.lossPercent, c.seed, sim.delayed, sim.delayed ? sim.extraSumMs / sim.delayed : 0.0, sim.extraMaxMs,
-            sim.blocked, sim.resends, sim.lost, sim.stale);
+    inbox::LogDelay();
     if (!g.interp.buffer.empty()) {
         double now = NowMs();
         Log("net interp: buffer host time %.0f..%.0f ms, render time %.0f (offset %.0f, delay %.0f ms)",
@@ -21134,7 +18357,7 @@ void LogStats() {
         g.world.droppedStale, g.world.droppedUnsynced);
     Log("net freeze: steps on Shepard routed to our controller %u (targets changed in their call %u); the input share counted %u, reset %u, "
         "the host's resets followed %u (skipped by a test %u), flips %u",
-        g_routes.rewrites, g_routes.changed, g_share.counted, g_share.resets, g_share.followed, g_share.skipped, g_share.flips);
+        steps::Routed(), steps::RoutedChanged(), g_share.counted, g_share.resets, g_share.followed, g_share.skipped, g_share.flips);
     Log("net areas: %zu streaming area volumes; wall stopped our companion %u times (%u frames), replayed units moved it %u times; "
         "companion brought to Shepard %u times (no free spot %u); our companion put back from out of the world %u times; disabled doors: "
         "the companion brought in %u times (no free spot %u), on Shepard's side %u times",
@@ -21178,16 +18401,12 @@ void LogStats() {
     Log("net squad loops (reached, under a conversation's hold, held here): a \"disable combat\" step %u %u %u; a conversation's start %u %u %u; its end %u %u %u; an entry's start from its update %u %u %u",
         g_squadLoop.reached[0], g_squadLoop.underHold[0], g_squadLoop.begun[0], g_squadLoop.reached[1], g_squadLoop.underHold[1], g_squadLoop.begun[1],
         g_squadLoop.reached[2], g_squadLoop.underHold[2], g_squadLoop.begun[2], g_squadLoop.reached[3], g_squadLoop.underHold[3], g_squadLoop.begun[3]);
-    Log("net movers: %zu named, %zu names collided, %u levels walked, the longest walk %.2f ms", g_movers.byKey.size(), g_movers.collided.size(), g_movers.levels, g_movers.longestMs);
+    Log("net movers: %zu named, %zu names collided, %u levels walked, the longest walk %.2f ms", movers::All().byKey.size(), movers::All().collided.size(), movers::All().levels, movers::All().longestMs);
     Log("net bodies: held %u, reported %u, removed when neither saw them %u, destroyed sent %u, destroyed here %u, not found %u; death "
         "effects' ends removing their actor %u, ours held %u, taken by the host's removal %u, held now %zu",
         g_corpseStats.held, g_corpseStats.reported, g_corpseStats.removedBoth, g_corpseStats.sent, g_corpseStats.destroyedHere,
         g_corpseStats.notFound, g_deathEffectEnds, g_deathEffectHeld, g_deathEffectTaken, g_heldRemovals.size());
-    Log("net events' variables: %zu classes hooked; our own blocked %u", g_setVarsVtables.size(), g_eventVarStats.ownBlocked);
-    Log("net timed steps: %zu classes hooked; at the host's end: ours held then released %u, forced %u, native %u (held %u); "
-        "outputs differed %u, inputs while held %u, released with their own outputs %u",
-        g_latentVtables.size(), g_latentStats.released, g_latentStats.forced, g_latentStats.native, g_latentStats.held,
-        g_latentStats.outputsDiffered, g_latentStats.inputsWhileHeld, g_latentStats.ownReleased);
+    steps::LogStats();
     Log("net pause: local sent %d, remote %d, applied %d (sent %u, received %u)", g.pause.localSent, Other().pause.remote,
         g.pause.applied, g.pause.sent, g.pause.received);
     Log("net frames: frame starts %u, engine frame ends %u (their work waited for a live world in %u), world frames %u", g.frameStarts,
@@ -21239,20 +18458,7 @@ void LogLatent(std::string const& running) {
         return true;
     });
     for (auto const& [cls, c] : classes) Log("net latent: %-40s %4u loaded, %3u running, %4u end at the host's", cls.c_str(), c.loaded, c.active, c.mirrored);
-    auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    std::map<void**, std::string> vtableClass;
-    kismet::ForEachLoadedObject([&](USequenceObject* o) {
-        vtableClass.emplace(*reinterpret_cast<void***>(o), kismet::ClassShortName(o));
-        return true;
-    });
-    for (auto const& [vtable, original] : g_latentVtables)
-        Log("net latent: %-40s vtable 0x%llx, UpdateOp 0x%llx, DeActivated 0x%llx", vtableClass.count(vtable) ? vtableClass[vtable].c_str() : "?",
-            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vtable) - base),
-            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(original.update) - base),
-            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(original.deActivated) - base));
-    size_t held = 0;
-    for (auto const& [op, run] : g_latentRuns) held += run.heldSinceMs ? 1 : 0;
-    Log("net latent: %zu classes hooked, %zu of ours held", g_latentVtables.size(), held);
+    steps::LogClasses();
 }
 
 void LogAnim(std::string const& arg) {
@@ -21260,9 +18466,9 @@ void LogAnim(std::string const& arg) {
     if (sscanf(arg.c_str(), "%*s %15s %31s %15s", what, who, watch) >= 2 && std::string(what) == "power") {
         APawn* p = nullptr;
         uint32_t id = 0;
-        if (std::string(who) == "ours") p = LocalPlayerController() ? LocalPlayerController()->Pawn : nullptr, id = p ? (g.host ? HostIdOf(p) : ClientActorId(p)) : 0;
+        if (std::string(who) == "ours") p = LocalPlayerController() ? LocalPlayerController()->Pawn : nullptr, id = p ? (HostRole() ? HostIdOf(p) : ClientActorId(p)) : 0;
         else if (sscanf(who, "%u", &id) == 1) {
-            if (g.host) {
+            if (HostRole()) {
                 for (HostActor const& a : g.hostActors)
                     if (a.id == id) p = a.pawn.Get();
             } else if (auto it = g.clientActors.find(id); it != g.clientActors.end()) p = it->second.local.Get();
@@ -21278,7 +18484,7 @@ void LogAnim(std::string const& arg) {
         animbranch::Inputs in;
         if (animbranch::Read(p, &in, true)) Log("anim now: id %u %s: %s", id, PathOf(p).c_str(), animbranch::Describe(in).c_str());
     };
-    if (g.host)
+    if (HostRole())
         for (HostActor const& a : g.hostActors) line(a.id, a.pawn.Get());
     else
         for (auto const& [id, a] : g.clientActors) line(id, a.local.Get());
@@ -21356,7 +18562,7 @@ bool BleedOutEnabled(UBioPawnBehavior* b) {
 ABioPawn* BleedOutOwner() {
     APawn* shepard = Shepard();
     if (!shepard || !shepard->IsA(ABioPawn::StaticClass())) return nullptr;
-    bool const player2 = !g.host && g.join.active && g.clientWelcomed && !g_testBleedOutStays;
+    bool const player2 = !HostRole() && g.join.active && g.clientWelcomed && !g_testBleedOutStays;
     if (!player2) return static_cast<ABioPawn*>(shepard);
     APlayerController* pc = LocalPlayerController();
     APawn* own = pc ? pc->Pawn : nullptr;
@@ -21406,7 +18612,7 @@ void SetTestBleedOutStays(bool on) {
 void AnimWatchTick() {
     if (!WorldLive() || ClientLoading()) return;
     animbranch::PowerWatchTick();
-    if (g.host) {
+    if (HostRole()) {
         for (HostActor const& a : g.hostActors)
             if (APawn* const p = a.pawn.Get()) animbranch::Watch(DriverOf(p) ? "host copy" : "host", a.id, p);
         return;
@@ -21418,12 +18624,12 @@ void AnimWatchTick() {
 
 void HostTellsMapStart() {
     static uint32_t toldWorld = 0;
-    if (!g.host || g.load.startPending || !loadscreen::MapLoadScreenUp()) return;
+    if (!HostRole() || g.load.startPending || !loadscreen::MapLoadScreenUp()) return;
     uint32_t world = 0, pass = 0;
     bool inPass = false;
     rec::Position(&world, &pass, &inPass);
-    if (!SendAll(proto::HostLoading{pass})) return;
-    enet_host_flush(g.host);
+    if (!TellHostLoading(pass)) return;
+    link::Flush(link::Listening());
     if (std::exchange(toldWorld, world) != world) Log("net host: our loading screen is still up after the meeting at %s: the players told our game loads", g.load.map.c_str());
 }
 
@@ -21440,16 +18646,16 @@ void FrameStart() {
     OwedProfileTick();
     optionspage::FrameStart(ClientInSession(), !ClientInSession() && !g_own.captured);
     BleedOutTick();
-    bool const session = (g.host && Other().conn) || ClientInSession();
-    profileread::SessionMovieModeOff(session, session ? (g.host ? "player 2 accepted" : "the host's welcome") : "no session");
+    bool const session = (HostRole() && Other().who().conn) || ClientInSession();
+    profileread::SessionMovieModeOff(session, session ? (HostRole() ? "player 2 accepted" : "the host's welcome") : "no session");
     ClientMainMenuTick();
     HostStoryEndTick();
-    ClientCreditsCloseTick();
-    if (!g_closing.empty()) ServiceClosing(false);
+    storygame::CreditsCloseTick();
+    if (link::Closing()) ServiceClosingHosts(false);
     if (!g.running && !g_handover) casts::FrameStart(false), grenades::FrameStart(false);
     if (g_handover || !g.running) return;
     ++g.frameStarts;
-    if (g.host) HostCompanionGameOverTick();
+    if (HostRole()) HostCompanionGameOverTick();
     HostStasisTick();
     if (g.load.minStepDue) {
         g.load.minStepDue = false;
@@ -21460,7 +18666,7 @@ void FrameStart() {
     }
     double now = NowMs();
     LoadTick(now);
-    if (!g.host) ClientLoadTick();
+    if (!HostRole()) ClientLoadTick();
     if (g_testNoPawn && g.load.startPending && g.load.matchStarted == g.world.own) {
         APlayerController* pc = LocalPlayerController();
         if (pc && pc->Pawn) {
@@ -21473,13 +18679,13 @@ void FrameStart() {
     StartPointTick(now);
     if (WorldLive()) ElevatorLinesTick(now);
     hackwatch::SenderTick();
-    if (!g.host) ClientPuppetFallTick();
+    if (!HostRole()) ClientPuppetFallTick();
     Work(NowMs());
     if (g.frameEnded) g.frameEnded = false, FrameEndWork();
     ClientEnsureForm();
     HostProgressionScan();
-    if (g.host) loot::HostStampCrates();
-    if (!g.host && g.join.active && g.clientWelcomed && !ClientLoading()) ClientReleaseEquip();
+    if (HostRole()) loot::HostStampCrates();
+    if (!HostRole() && g.join.active && g.clientWelcomed && !ClientLoading()) ClientReleaseEquip();
     casts::FrameStart(ClientLoading());
     grenades::FrameStart(ClientLoading());
     lockstep::FrameStart(ClientLoading());
@@ -21491,13 +18697,19 @@ void FrameStart() {
 }
 
 void ClientMainMenuTick() {
+    if (std::exchange(g_leaveAsked, false)) {
+        if (HostRole()) return Log("net host: our player ends the session while another player holds the game"), Stop();
+        notice::DropEnded("our player leaves by the way out");
+        ClientMainMenuOwed("our player left while another player held the game");
+        Stop();
+    }
     if (g_mainMenu.issued) {
         if (!MainMenuUp()) return;
         g_mainMenu = {};
         notice::EndedAgain(8000, "player 2's main menu is up after the session's end");
         return Log("net: our main menu is up after the session's end");
     }
-    if (!g_mainMenu.owed || g.host) return;
+    if (!g_mainMenu.owed || HostRole()) return;
     if (g.join.active && g.clientWelcomed) return;
     if (ClientLoading() || g.load.inMapLoad || g.load.clearing) return;
     char const* const why = g_mainMenu.why;
@@ -21520,10 +18732,10 @@ void StartPointTick(double now) {
     if (world && !g.load.clearing && !pc->Pawn && g.load.matchStarted == g.world.own && !g.load.noPawnLogged) {
         g.load.noPawnLogged = true;
         Log("net: WARNING map %s not at its start point: our player has no pawn after our world's match started (nothing brings one)", g.load.map.c_str());
-        if (!g.host) ClientDiverged("our player has no pawn after our world's match started: our start point can't come");
+        if (!HostRole()) ladder::Diverged("our player has no pawn after our world's match started: our start point can't come");
         else HostLoadFailed("our player has no pawn after our world's match started");
     }
-    if (g.host && world && !g.load.hostLoadFailed) {
+    if (HostRole() && world && !g.load.hostLoadFailed) {
         std::string const& held = rec::OldWorldHeld();
         if (!held.empty() && _stricmp(held.substr(0, held.find('.')).c_str(), g.load.map.c_str()) == 0)
             HostLoadFailed("the old world outlived our load of the same map");
@@ -21543,8 +18755,8 @@ void StartPointTick(double now) {
     if (unsigned const delay = std::exchange(g_testStartDelayMs, 0u)) {
         Log("net: test: our start point of %s held %u ms (a slow load)", g.load.map.c_str(), delay);
         for (double const until = NowMs() + delay; NowMs() < until;) {
-            Service(g.host, true, NowMs());
-            Service(g.client, false, NowMs());
+            inbox::Service(true, NowMs());
+            inbox::Service(false, NowMs());
             Sleep(1);
         }
         if (!g.load.startPending || !g.load.startCancel.empty())
@@ -21554,38 +18766,38 @@ void StartPointTick(double now) {
     g.load.startPending = false;
     g.load.ready = true;
     rec::OnStartPoint();
-    if (g.host) HostBuildTable("our start point");
-    auto connected = [] { return g.host ? g.host->connectedPeers > 0 && !g.join.active : g.clientWelcomed; };
+    if (HostRole()) HostBuildTable("our start point");
+    auto connected = [] { return HostRole() ? link::ConnectedCount(link::Listening()) > 0 && !g.join.active : g.clientWelcomed; };
     Log("net: map %s at its start point after %.0f ms (world time %.2f, story time %.2f)", g.load.map.c_str(), now - g.load.sinceMs,
         world->TimeSeconds, GameTime());
     if (APawn* pawn = pc->Pawn) {
         Log("net: our player %s at (%.1f, %.1f, %.1f) yaw %d at the start point", PathOf(pawn).c_str(), pawn->Location.X, pawn->Location.Y,
             pawn->Location.Z, pawn->Rotation.Yaw);
-        if (!g.host && g.join.active && g.clientWelcomed) lockstep::HoldPlayerForLevels(pawn);
+        if (!HostRole() && g.join.active && g.clientWelcomed) lockstep::HoldPlayerForLevels(pawn);
     }
     if (!connected()) return;
-    SendMapReady(g.host ? nullptr : g.clientToHost);
+    SendMapReady(HostRole() ? nullptr : link::ToHost());
     if (!g.load.startWait) return;
     auto otherThere = [] { return OtherSideHere(); };
     char const* cause = g.load.startResync ? "both load the same save" : "both travel";
     if (!otherThere()) {
         Log("net: waiting for partner at the start point of %s (%s, resync %u)", g.load.map.c_str(), cause, g.load.startResync);
-        Peer const* const missing = g.host ? PeerNotHere() : nullptr;
+        Peer const* const missing = HostRole() ? PeerNotHere() : nullptr;
         loadscreen::WaitLine(names::Strip(text::W(text::Id::WaitingFor, {missing ? PeerName(*missing) : names::Other()})));
     }
     double nextLine = now + 10000;
     g.load.startWaiting = true;
     while (!otherThere() && connected() && g.load.startCancel.empty()) {
-        if (char const* why = g.host ? PartnerWithoutWorld() : nullptr) {
+        if (char const* why = HostRole() ? PartnerWithoutWorld() : nullptr) {
             g.load.startCancel = why;
             break;
         }
-        if (!g.host && g.load.startResync && g.load.startResync == g.load.hostGaveUp) {
+        if (!HostRole() && g.load.startResync && g.load.startResync == g.load.hostGaveUp) {
             g.load.startCancel = "the host gave this resync up";
             break;
         }
-        Service(g.host, true, NowMs());
-        Service(g.client, false, NowMs());
+        inbox::Service(true, NowMs());
+        inbox::Service(false, NowMs());
         Sleep(1);
         if (NowMs() >= nextLine) {
             nextLine += 10000;
@@ -21614,32 +18826,31 @@ void Tick() {
             now - g.lastFrameEndMs);
     }
     g.lastTickMs = now;
-    Receive(g.host, g.hostEvents, g.hostLine);
-    Receive(g.client, g.clientEvents, g.clientLine);
+    inbox::Receive();
 }
 
 void Work(double now) {
-    Service(g.host, true, now);
-    Service(g.client, false, now);
+    inbox::Service(true, now);
+    inbox::Service(false, now);
     if (now >= g.nextSnapshotMs) {
         g.nextSnapshotMs = now + kSnapshotIntervalMs;
         HostSendSnapshot(now);
     }
     SendHeartbeat(now);
-    if (g.host) HostSendRoster();
+    if (HostRole()) HostSendRoster();
     if (g.recordsStopped) {
         g.recordsStopped = false;
-        if (g.host && Other().conn && g.resync.phase == State::Resync::Phase::None) HostResyncStart("our records to the client stopped", false);
+        if (HostRole() && Other().who().conn && g.resync.phase == State::Resync::Phase::None) HostResyncStart("our records to the client stopped", false);
         else g.resync.ladder = false;
     }
     HostProgressionScan();
     if (now >= g.nextApplyMs) {
         g.nextApplyMs = now + kApplyIntervalMs;
-        bool clientLoading = !g.host && g.resync.clientPhase != State::Resync::ClientPhase::None;
+        bool clientLoading = !HostRole() && g.resync.clientPhase != State::Resync::ClientPhase::None;
         ClientReleaseDelayed(now);
-        if (!clientLoading && !g.host && g.join.active && g.clientWelcomed) ClientBlockAutoSave(true);
-        if (!g.host && g.join.active && g.clientWelcomed && lockstep::Driven()) g.clientWasDriven = true;
-        if (!clientLoading) ClientTutorialsGate(!g.host && g.join.active && g.clientWelcomed);
+        if (!clientLoading && !HostRole() && g.join.active && g.clientWelcomed) ClientBlockAutoSave(true);
+        if (!HostRole() && g.join.active && g.clientWelcomed && lockstep::Driven()) g.clientWasDriven = true;
+        if (!clientLoading) ClientTutorialsGate(!HostRole() && g.join.active && g.clientWelcomed);
         animbranch::DrivesBegin();
         for (Peer& p : g.peers) HostApplyRemote(p, now);
         if (!clientLoading) JoinTick(now);
@@ -21647,24 +18858,24 @@ void Work(double now) {
         hacks::SessionTick();
         StallTick(now);
         PauseTick();
-        if (g.host && g.host->connectedPeers > 0 && now >= g.sync.nextCheckMs && CheckPlayersSettled()) {
+        if (HostRole() && link::ConnectedCount(link::Listening()) > 0 && now >= g.sync.nextCheckMs && CheckPlayersSettled()) {
             g.sync.nextCheckMs = now + (g_checkEveryMs ? g_checkEveryMs : kStateCheckIntervalMs);
-            HostSendStateCheck();
+            check::Send();
         }
         if (g.castLogMs && now >= g.castLogMs) {
             g.castLogMs = 0;
-            LogMatineeCast(g.host ? "host" : "join");
+            LogMatineeCast(HostRole() ? "host" : "join");
         }
-        if (g.host) conversation::Tick();
-        if (g.host) HostSendPointing();
-        else ClientSendPointer(g.join.active && g.clientWelcomed && !clientLoading && g.clientToHost);
+        if (HostRole()) conversation::Tick();
+        if (HostRole()) HostSendPointing();
+        else ClientSendPointer(g.join.active && g.clientWelcomed && !clientLoading && PlayerRole());
         if (g.join.active && g.clientWelcomed && !clientLoading) {
             if (lockstep::Driven()) ClientProgressionAfterMenu(), ClientProgressionJoins();
             ClientHeldMoveTick();
             ClientVoidTick();
             conversation::Tick();
         }
-        if (g.host)
+        if (HostRole())
             for (Peer& p : g.peers) HostVoidTick(p);
     }
 }
@@ -21683,4 +18894,37 @@ bool OnProfileSave(int argument) {
     return ProfileSaveAnswer(argument);
 }
 
+wayout::Held HeldNow() {
+    if ((!HostRole() && !PlayerRole()) || !PauseConnected() || ClientLoading()) return {};
+    if (AnyStallHeld()) return {wayout::Kind::Silent, -1};
+    int slot = 0;
+    if (screens::PartnerPageWaited(&slot)) return {wayout::Kind::Page, slot};
+    Peer const& p = PauseHolder();
+    if (!p.pause.remote || p.pause.remoteUnit == proto::PausedUnit::Wheels) return {};
+    if (heldleave::Up() ? p.pause.remoteUnit != proto::PausedUnit::None && !g.pause.unitHold : !(g.pause.applied && g.pause.form == State::Pause::Form::Pauser))
+        return {};
+    char const* const panel = p.pause.remotePanel.c_str();
+    int const holder = HostRole() ? p.slot : p.pause.remoteBy;
+    if (_stricmp(panel, "NotResponding") == 0) return {wayout::Kind::Silent, holder};
+    if (_stricmp(panel, "CatchingUp") == 0 || _stricmp(panel, "Resync") == 0) return {wayout::Kind::CatchingUp, holder};
+    return {wayout::Kind::Pause, holder};
+}
+void LeaveWhileHeld() { g_leaveAsked = true; }
+
+}
+
+namespace movers {
+
+uint32_t KeyOfActor(AActor* actor) { return net::LevelActorKey(actor); }
+bool Named(AInterpActor const* actor) { return actor->bPawnCanBaseOn; }
+std::function<bool(AActor*)> LeftOut() {
+    return [crosshair = galaxy::Crosshair()](AActor* mover) { return mover == crosshair; };
+}
+
+}
+
+namespace riders {
+bool FarMove(AActor* actor, FVector const& to, bool attached) {
+    return GWorld && *GWorld && FarMoveActorTarget()(*GWorld, actor, &to, 0, 1, attached ? 1 : 0) != 0;
+}
 }

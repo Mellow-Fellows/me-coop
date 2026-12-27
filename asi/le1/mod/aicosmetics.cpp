@@ -11,12 +11,12 @@
 
 #include "LESDK/Headers.hpp"
 #include "common/engine.hpp"
-#include "common/log.hpp"
-#include "common/objref.hpp"
+#include "core/base/log.hpp"
+#include "core/base/objref.hpp"
 #include "common/protocol.hpp"
-#include "common/reflect.hpp"
-#include "counters.hpp"
-#include "kismet.hpp"
+#include "core/base/reflect.hpp"
+#include "core/base/counters.hpp"
+#include "core/lockstep/kismet.hpp"
 #include "net.hpp"
 
 using namespace mecoop;

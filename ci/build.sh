@@ -41,7 +41,7 @@ echo "ci/build.sh: $(git -C "$src" rev-parse HEAD) version ${version:-(dev)} in 
 rm -rf "$build"
 cmake -S "$src" -B "$build" -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/clang-cl-xwin.cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DXWIN_DIR=/opt/xwin -DFFDEC_JAR=/opt/ffdec/ffdec.jar ${version:+-DMECOOP_VERSION="$version"}
-cmake --build "$build" -j "${JOBS:-2}" --target MECoopLoader MECoopMod
+cmake --build "$build" -j "${JOBS:-2}" --target MECoopLoader-LE1 MECoopMod-LE1
 python3 -I "$here/package.py" --src "$src" --build "$build" --out "$out"
 echo "ci/build.sh: done:"
 cat "$out/SHA256SUMS"

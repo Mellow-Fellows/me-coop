@@ -11,15 +11,15 @@
 #include <vector>
 
 #include "bag.hpp"
-#include "counters.hpp"
+#include "core/base/counters.hpp"
 #include "common/engine.hpp"
 #include "gear.hpp"
 #include "loot.hpp"
-#include "common/loader_guard.hpp"
-#include "common/log.hpp"
+#include "core/base/loader_guard.hpp"
+#include "core/base/log.hpp"
 #include "net.hpp"
 #include "screens.hpp"
-#include "wrap.hpp"
+#include "core/base/wrap.hpp"
 
 using namespace mecoop;
 

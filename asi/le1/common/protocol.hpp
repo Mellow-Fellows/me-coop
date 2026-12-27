@@ -11,18 +11,23 @@
 #include <variant>
 #include <vector>
 
-#include "common/record.hpp"
-#include "common/wire.hpp"
+#include "core/lockstep/pass_items.hpp"
+#include "core/lockstep/record.hpp"
+#include "core/base/wire.hpp"
+#include "core/lockstep/mover_place.hpp"
+#include "core/net/datagram.hpp"
+#include "core/session/agree_wire.hpp"
+#include "core/session/protocol.hpp"
 
 namespace mecoop::proto {
 
-constexpr uint16_t kVersion = 264;
-constexpr uint16_t kDefaultPort = 27960;
+constexpr uint16_t kVersion = 270;
+constexpr bool kFoldsNames = false;
+constexpr uint8_t kGame = 1;
+static_assert(kGame == kGameBeforeTheSplit, "an intro without its game byte reads as this game's");
 
-constexpr size_t kMaxString = 0xFFFF, kMaxList = 0xFFFF;
 constexpr size_t kMaxLargeList = size_t{1} << 22;
 constexpr size_t kMaxPausePanel = 30, kMaxMenuPanel = 32, kMaxCareerText = 1024, kMaxLevelName = 255, kMaxMoverPath = 255;
-constexpr size_t kMaxSaveFile = size_t{16} << 20;
 
 constexpr uint8_t kWorldGeneration = 0x7f, kWorldSyncPoint = 0x80;
 
@@ -46,44 +51,30 @@ struct Environment {
     std::string proton;
 };
 
-struct Hello {
+struct HelloGame {
     uint64_t gameVersion = 0;
     uint8_t exeSha256[32] = {};
     JoinStart start = JoinStart::HostSave;
     Environment environment;
     uint8_t companionSlot = 1;
     std::string companionCharacter;
-    std::string name;
-    uint64_t player = 0;
-};
-constexpr size_t kMaxPlayerName = 64;
-
-struct PlayerName {
-    std::string name;
 };
 
-struct HostLoading {
+struct HostLoadingGame {
     uint32_t pass = 0;
 };
 
-enum class Refusal : uint8_t {
+enum class GameRefusal : uint8_t {
     None = 0,
     GameVersion = 1,
     UnsupportedBuild = 2,
-    ModRelease = 3,
-    SessionFull = 4,
 };
-MECOOP_WIRE_ENUM(Refusal, None, SessionFull)
+MECOOP_WIRE_ENUM(GameRefusal, None, UnsupportedBuild)
 
-struct Welcome {
-    bool accepted = false;
-    uint32_t hostTimeMs = 0;
-    Refusal refusal = Refusal::None;
+struct WelcomeGame {
     Environment environment;
     JoinStart start = JoinStart::HostSave;
     uint64_t gameVersion = 0;
-    std::string name;
-    uint8_t slot = 0;
 };
 
 struct Position {
@@ -113,7 +104,7 @@ MECOOP_WIRE_ENUM(GoneReason, Removed, Hidden)
 struct ActorGone {
     uint32_t id = 0;
     GoneReason reason = GoneReason::Removed;
-    std::string deadRef;
+    std::string deadRef{};
     Position at{};
 };
 
@@ -197,7 +188,7 @@ struct ProgressionNotice {
 };
 constexpr size_t kMaxProgressionNoticeTitle = 128;
 constexpr size_t kMaxProgressionListItems = 512;
-static_assert(record::kMaxLootItems == kMaxProgressionListItems, "the momentary loot's section keeps to the lists' maximum (record.hpp)");
+static_assert(record::kMaxLootItems == kMaxProgressionListItems, "the momentary loot's section keeps to the lists' maximum (record_items.hpp)");
 constexpr uint8_t kProgressionSquad = 1, kProgressionMembers = 2, kProgressionRecords = 4, kProgressionBag = 8, kProgressionPending = 16;
 constexpr size_t kMaxProgressionMembers = 8, kMaxProgressionTag = 64, kMaxProgressionNotices = 64;
 struct Progression {
@@ -261,35 +252,10 @@ MECOOP_WIRE_ENUM(PausedUnit, None, Wheels)
 enum class PartnerActivity : uint8_t { None, Looting, Hacking };
 MECOOP_WIRE_ENUM(PartnerActivity, None, Hacking)
 
-constexpr size_t kMaxRosterPlayers = 2;
-enum class RosterLink : uint8_t {
-    Joining = 0,
-    InWorld = 1,
-    Silent = 2,
-};
-MECOOP_WIRE_ENUM(RosterLink, Joining, Silent)
-struct RosterPlayer {
-    uint8_t slot = 0;
-    std::string name;
+struct RosterPlayerGame {
     std::string companion;
-    RosterLink link = RosterLink::Joining;
     PartnerActivity activity = PartnerActivity::None;
     uint8_t page = 0xFF;
-    uint32_t join = 0;
-};
-enum class LeaveReason : uint8_t {
-    Left = 0,
-    LostConnection = 1,
-    Crashed = 2,
-};
-MECOOP_WIRE_ENUM(LeaveReason, Left, Crashed)
-struct RosterLeave {
-    uint8_t slot = 0;
-    LeaveReason reason = LeaveReason::Left;
-};
-struct Roster {
-    std::vector<RosterPlayer> players;
-    std::vector<RosterLeave> left;
 };
 
 struct PauseState {
@@ -398,9 +364,9 @@ struct FireState {
     uint32_t id = 0;
     uint8_t place = 0;
     bool firing = false;
-    ShotAim shot;
+    ShotAim shot{};
     uint32_t burst = 0;
-    WeaponHeat weapon;
+    WeaponHeat weapon{};
 };
 struct ShotAimEntry {
     uint32_t id = 0;
@@ -513,7 +479,7 @@ struct AiOutput {
     uint32_t pawn = 0;
     uint32_t target = 0;
     int32_t value = 0;
-    std::string targetRef;
+    std::string targetRef{};
 };
 struct AiOutputs {
     std::vector<AiOutput> items;
@@ -746,8 +712,9 @@ enum class UseRefusal : uint8_t {
     Scene = 4,
     PlayerOnly = 5,
     Menu = 6,
+    ShepardFar = 7,
 };
-MECOOP_WIRE_ENUM(UseRefusal, None, Menu)
+MECOOP_WIRE_ENUM(UseRefusal, None, ShepardFar)
 
 enum class CarAction : uint8_t { Enter = 0, Exit = 1, LeaveWorld = 2, Repair = 3, Guns = 4 };
 MECOOP_WIRE_ENUM(CarAction, Enter, Guns)
@@ -786,8 +753,9 @@ struct UseOutcome {
 
 enum class UiKind : uint8_t {
     SkillGame = 1,
+    TaskKey = 2,
 };
-MECOOP_WIRE_ENUM(UiKind, SkillGame, SkillGame)
+MECOOP_WIRE_ENUM(UiKind, SkillGame, TaskKey)
 
 enum class SaveReason : uint8_t {
     HostLoad = 0,
@@ -796,13 +764,9 @@ enum class SaveReason : uint8_t {
     Retry = 3,
 };
 MECOOP_WIRE_ENUM(SaveReason, HostLoad, Retry)
-struct SaveFile {
-    uint32_t sequence = 0;
-    std::string name;
-    std::vector<uint8_t> file;
+struct SaveFileGame {
     bool ladder = false;
     SaveReason reason = SaveReason::HostLoad;
-    uint32_t orderedBefore = 0;
 };
 
 enum class MenuKind : uint8_t {
@@ -994,122 +958,14 @@ struct ScreenAnswer {
     std::string memberTag;
 };
 
-struct ConvPlace {
-    uint32_t run = 0;
-    uint8_t kismetWorld = 0;
-    uint32_t gap = 0;
-    uint32_t item = 0;
-    bool operator==(ConvPlace const&) const = default;
-};
-struct AgreePress {
-    uint8_t location = 0;
-    int32_t reply = -1;
-    int32_t exportId = 0;
-    uint8_t command = 0;
-};
-enum class AgreeKind : uint8_t { View, Pick, Skip, OutOfStep, Box, BoxOutOfStep };
-MECOOP_WIRE_ENUM(AgreeKind, View, BoxOutOfStep)
 enum class AgreeBoxKind : uint8_t { PartyConfirm, MapConfirm, StoryBox, AreaMapReturn, Specialization, CareerStart };
 MECOOP_WIRE_ENUM(AgreeBoxKind, PartyConfirm, CareerStart)
-struct AgreeBox {
-    AgreeBoxKind kind = AgreeBoxKind::PartyConfirm;
-    uint8_t kismetWorld = 0;
-    uint32_t gap = 0;
-    uint32_t item = 0;
-    bool operator==(AgreeBox const&) const = default;
-};
-struct AgreePlace {
-    uint8_t kismetWorld = 0;
-    uint32_t gap = 0;
-    uint32_t items = 0;
-    bool operator==(AgreePlace const&) const = default;
-};
-constexpr bool AtOrAfter(AgreePlace const& a, AgreePlace const& b) {
-    return a.kismetWorld == b.kismetWorld && (a.gap != b.gap ? a.gap > b.gap : a.items >= b.items);
-}
-constexpr bool IsConversationAgree(AgreeKind k) {
-    return k == AgreeKind::View || k == AgreeKind::Pick || k == AgreeKind::Skip || k == AgreeKind::OutOfStep;
-}
-constexpr size_t kMaxAgreeWhy = 255;
-struct Agree {
-    uint32_t sequence = 0;
-    AgreeKind kind = AgreeKind::View;
-    ConvPlace round;
-    uint8_t page = 0;
-    uint16_t pageCount = 0;
-    bool wheel = false;
-    ConvPlace line;
-    AgreePress press;
-    std::string why;
-    AgreeBox box;
-};
-enum class AgreePlayers : uint8_t { Both, HostAlone, OutOfStep };
-MECOOP_WIRE_ENUM(AgreePlayers, Both, OutOfStep)
-enum class AgreeEvent : uint8_t { None, Committed, Refused, Cancelled };
-MECOOP_WIRE_ENUM(AgreeEvent, None, Cancelled)
-enum class AgreeBoxRule : uint8_t { Ready, ReadyCancel, Pick };
-MECOOP_WIRE_ENUM(AgreeBoxRule, Ready, Pick)
-enum class AgreeBoxPick : uint8_t { None, A, B };
-MECOOP_WIRE_ENUM(AgreeBoxPick, None, B)
-inline char const* AgreeBoxRuleName(AgreeBoxRule r) {
-    switch (r) {
-        case AgreeBoxRule::Ready: return "ready";
-        case AgreeBoxRule::ReadyCancel: return "readycancel";
-        case AgreeBoxRule::Pick: return "pick";
-    }
-    return "?";
-}
-struct AgreeMarks {
-    uint8_t slot = 0;
-    uint32_t acked = 0;
-    bool pick = false;
-    AgreePress press;
-    bool skip = false;
-    AgreeBoxPick boxPick = AgreeBoxPick::None;
-    bool out = false;
-    bool boxOut = false;
-};
-struct AgreeState {
-    uint32_t sequence = 0;
-    bool conversation = false;
-    ConvPlace round;
-    uint8_t page = 0;
-    uint16_t pageCount = 0;
-    bool wheel = false;
-    bool closed = false;
-    bool hostPick = false;
-    AgreePress host;
-    ConvPlace line;
-    bool hostSkip = false;
-    AgreePlayers players = AgreePlayers::Both;
-    AgreeEvent event = AgreeEvent::None;
-    bool box = false;
-    AgreeBox boxKey;
-    AgreeBoxRule boxRule = AgreeBoxRule::ReadyCancel;
-    AgreeBoxPick boxHostPick = AgreeBoxPick::None;
-    AgreePlayers boxPlayers = AgreePlayers::Both;
-    AgreeEvent boxEvent = AgreeEvent::None;
-    uint8_t boxBy = 0;
-    AgreePlace place, opened;
-    std::vector<AgreeMarks> others;
-};
 
-struct Heartbeat {
-    uint64_t sentUs = 0;
-    uint64_t echoUs = 0;
-    uint64_t echoReceivedUs = 0;
+struct HeartbeatGame {
     float gameTime = 0;
     uint8_t kismetWorld = 0;
     uint32_t pass = 0;
-    uint16_t fpsTenths = 0;
-    uint32_t datagramsIn = 0;
-    uint32_t simulatedLost = 0;
     bool hostCouldPause = false;
-    static constexpr uint16_t kNoLoss = 0xFFFF;
-    uint64_t prevSentUs = 0;
-    uint32_t prevDatagramsOut = 0;
-    uint16_t linkPingMs = 0;
-    uint16_t lossTenths = kNoLoss;
 };
 
 struct MenuCareer {
@@ -1127,10 +983,6 @@ struct MenuPointer {
     uint8_t slot = 0;
     std::string panel;
     float stage[2] = {};
-};
-
-struct SaveLoading {
-    uint32_t sequence = 0;
 };
 
 enum class ResyncAsk : uint8_t {
@@ -1188,12 +1040,6 @@ struct TimerValue {
 struct ExistsLevel {
     uint32_t level = 0;
     uint32_t count = 0, sum = 0;
-};
-struct MoverPlace {
-    uint32_t key = 0;
-    float place[3] = {};
-    int32_t rotation[3] = {};
-    uint8_t atRest = 0;
 };
 struct MapCheck {
     bool up = false;
@@ -1331,6 +1177,7 @@ struct ScriptItem {
 struct ScriptDetail {
     std::vector<ScriptItem> items;
     uint32_t check = 0;
+    uint8_t slot = 0;
     Position at{};
 };
 
@@ -1347,6 +1194,7 @@ struct FixItem {
 struct ScriptFix {
     std::vector<FixItem> items;
     uint32_t check = 0;
+    uint8_t slot = 0;
     Position at{};
 };
 
@@ -1409,12 +1257,6 @@ constexpr uint8_t kCoverLean = 0x10;
 constexpr uint8_t kCoverPlayer = 0x20;
 constexpr uint8_t kCoverShrunk = 0x40;
 
-constexpr size_t kDatagramMax = 1392;
-constexpr size_t kSealOverhead = 24;
-constexpr size_t kEnetMtu = kDatagramMax - kSealOverhead;
-constexpr size_t kUnreliableBudget = kEnetMtu - 4 - 24;
-static_assert(kUnreliableBudget == 1340, "the budget before the seal");
-constexpr size_t kReliableCapacity = size_t{32} << 20;
 constexpr size_t kActorStateWireSize = 78;
 constexpr size_t kSnapshotOverhead = 33;
 constexpr uint16_t kActorsPerSnapshotPacket = static_cast<uint16_t>((kUnreliableBudget - kSnapshotOverhead) / kActorStateWireSize);
@@ -1472,47 +1314,25 @@ template <class IO> void Fields(IO& io, Environment& m) {
     io.U32(m.mxcsr, "mxcsr");
     io.Str(m.proton, kMaxEnvironmentText, "proton");
 }
-template <class IO> void Fields(IO& io, Hello& m) {
+template <class IO> void Fields(IO& io, HelloGame& m) {
     io.U64(m.gameVersion, "gameVersion");
     io.Bytes(m.exeSha256, "exeSha256");
     io.Enum(m.start, "start");
     Fields(io, m.environment);
     io.U8(m.companionSlot, "companionSlot");
     io.Str(m.companionCharacter, kMaxEnvironmentText, "companionCharacter");
-    io.Str(m.name, kMaxPlayerName, "name");
-    io.U64(m.player, "player");
 }
-template <class IO> void Fields(IO& io, Welcome& m) {
-    io.Bool(m.accepted, "accepted");
-    io.U32(m.hostTimeMs, "hostTimeMs");
-    io.Enum(m.refusal, "refusal");
+template <class IO> void Fields(IO& io, WelcomeGame& m) {
     Fields(io, m.environment);
     io.Enum(m.start, "start");
     io.U64(m.gameVersion, "gameVersion");
-    io.Str(m.name, kMaxPlayerName, "name");
-    io.U8(m.slot, "slot");
 }
-template <class IO> void Fields(IO& io, RosterPlayer& m) {
-    io.U8(m.slot, "slot");
-    io.Str(m.name, kMaxPlayerName, "name");
+template <class IO> void Fields(IO& io, RosterPlayerGame& m) {
     io.Str(m.companion, kMaxEnvironmentText, "companion");
-    io.Enum(m.link, "link");
     io.Enum(m.activity, "activity");
     io.U8(m.page, "page");
-    io.Varint32(m.join, "join");
 }
-template <class IO> void Fields(IO& io, RosterLeave& m) {
-    io.U8(m.slot, "slot");
-    io.Enum(m.reason, "reason");
-}
-template <class IO> void Fields(IO& io, Roster& m) {
-    io.Array(m.players, kMaxRosterPlayers, "players");
-    io.Array(m.left, kMaxRosterPlayers, "left");
-}
-template <class IO> void Fields(IO& io, PlayerName& m) {
-    io.Str(m.name, kMaxPlayerName, "name");
-}
-template <class IO> void Fields(IO& io, HostLoading& m) {
+template <class IO> void Fields(IO& io, HostLoadingGame& m) {
     io.U32(m.pass, "pass");
 }
 template <class IO> void Fields(IO& io, Position& m) {
@@ -2073,15 +1893,10 @@ template <class IO> void Fields(IO& io, UseResult& m) {
     io.Bool(m.skillGame, "skillGame");
     io.Bool(m.paused, "paused");
 }
-template <class IO> void Fields(IO& io, SaveFile& m) {
-    io.U32(m.sequence, "sequence");
-    io.Str(m.name, kMaxString, "name");
-    io.Blob(m.file, kMaxSaveFile, "file");
+template <class IO> void Fields(IO& io, SaveFileGame& m) {
     io.Bool(m.ladder, "ladder");
     io.Enum(m.reason, "reason");
-    io.U32(m.orderedBefore, "orderedBefore");
 }
-template <class IO> void Fields(IO& io, SaveLoading& m) { io.U32(m.sequence, "sequence"); }
 template <class IO> void Fields(IO& io, ResyncRequest& m) {
     io.Enum(m.why, "why");
 }
@@ -2116,21 +1931,11 @@ template <class IO> void Fields(IO& io, MenuCareer& m) {
     io.U8(m.templ, "templ");
     io.Str(m.text, kMaxCareerText, "text");
 }
-template <class IO> void Fields(IO& io, Heartbeat& m) {
-    io.U64(m.sentUs, "sentUs");
-    io.U64(m.echoUs, "echoUs");
-    io.U64(m.echoReceivedUs, "echoReceivedUs");
+template <class IO> void Fields(IO& io, HeartbeatGame& m) {
     io.F32(m.gameTime, "gameTime");
     io.U8(m.kismetWorld, "kismetWorld");
     io.U32(m.pass, "pass");
-    io.U16(m.fpsTenths, "fpsTenths");
-    io.U32(m.datagramsIn, "datagramsIn");
-    io.U32(m.simulatedLost, "simulatedLost");
     io.Bool(m.hostCouldPause, "hostCouldPause");
-    io.U64(m.prevSentUs, "prevSentUs");
-    io.U32(m.prevDatagramsOut, "prevDatagramsOut");
-    io.U16(m.linkPingMs, "linkPingMs");
-    io.U16(m.lossTenths, "lossTenths");
 }
 template <class IO> void Fields(IO& io, PanelPointer& m) {
     io.Str(m.panel, kMaxMenuPanel, "panel");
@@ -2249,90 +2054,6 @@ template <class IO> void Fields(IO& io, ClientPointer& m) {
 template <class IO> void Fields(IO& io, PlayerPointing& m) {
     io.U8(m.slot, "slot");
     Fields(io, m.view);
-}
-template <class IO> void Fields(IO& io, ConvPlace& m) {
-    io.Varint32(m.run, "run");
-    io.U8(m.kismetWorld, "kismetWorld");
-    io.Varint32(m.gap, "gap");
-    io.Varint32(m.item, "item");
-}
-template <class IO> void Fields(IO& io, AgreePress& m) {
-    io.U8(m.location, "location");
-    io.I32(m.reply, "reply");
-    io.I32(m.exportId, "exportId");
-    io.U8(m.command, "command");
-}
-template <class IO> void Fields(IO& io, AgreeBox& m) {
-    io.Enum(m.kind, "kind");
-    io.U8(m.kismetWorld, "kismetWorld");
-    io.Varint32(m.gap, "gap");
-    io.Varint32(m.item, "item");
-}
-template <class IO> void Fields(IO& io, AgreePlace& m) {
-    io.U8(m.kismetWorld, "kismetWorld");
-    io.Varint32(m.gap, "gap");
-    io.Varint32(m.items, "items");
-}
-template <class IO> void Fields(IO& io, Agree& m) {
-    io.U32(m.sequence, "sequence");
-    io.Enum(m.kind, "kind");
-    if (IsConversationAgree(m.kind)) {
-        Fields(io, m.round);
-        io.U8(m.page, "page");
-        io.U16(m.pageCount, "pageCount");
-        io.Bool(m.wheel, "wheel");
-        Fields(io, m.line);
-    } else {
-        Fields(io, m.box);
-    }
-    if (m.kind == AgreeKind::Pick || m.kind == AgreeKind::Skip) Fields(io, m.press);
-    if (m.kind == AgreeKind::Box) io.U8(m.press.command, "command");
-    if (m.kind == AgreeKind::OutOfStep || m.kind == AgreeKind::BoxOutOfStep) io.Str(m.why, kMaxAgreeWhy, "why");
-}
-template <class IO> void Fields(IO& io, AgreeState& m) {
-    io.U32(m.sequence, "sequence");
-    io.Bool(m.conversation, "conversation");
-    if (m.conversation) {
-        Fields(io, m.round);
-        io.U8(m.page, "page");
-        io.U16(m.pageCount, "pageCount");
-        io.Bool(m.wheel, "wheel");
-        io.Bool(m.closed, "closed");
-        io.Bool(m.hostPick, "hostPick");
-        if (m.hostPick) Fields(io, m.host);
-        Fields(io, m.line);
-        io.Bool(m.hostSkip, "hostSkip");
-        io.Enum(m.players, "players");
-        io.Enum(m.event, "event");
-    }
-    io.Bool(m.box, "box");
-    if (m.box) {
-        Fields(io, m.boxKey);
-        io.Enum(m.boxRule, "boxRule");
-        io.Enum(m.boxHostPick, "boxHostPick");
-        io.Enum(m.boxPlayers, "boxPlayers");
-        io.Enum(m.boxEvent, "boxEvent");
-        io.U8(m.boxBy, "boxBy");
-        Fields(io, m.place);
-        Fields(io, m.opened);
-    }
-    size_t n = m.others.size();
-    io.Count(n, kMaxRosterPlayers, 2, "others");
-    if constexpr (IO::kDecodes) m.others.assign(n, {});
-    for (AgreeMarks& o : m.others) {
-        io.U8(o.slot, "slot");
-        io.Varint32(o.acked, "acked");
-        if (m.conversation) {
-            io.Bool(o.pick, "pick");
-            if (o.pick) Fields(io, o.press);
-            io.Bool(o.skip, "skip");
-            io.Bool(o.out, "out");
-        }
-        if (m.box) {
-            io.Enum(o.boxPick, "boxPick");
-            io.Bool(o.boxOut, "boxOut");
-        }
-    }
 }
 template <class IO> void Fields(IO& io, ScreenCall& m) {
     io.Enum(m.call, "call");
@@ -2541,12 +2262,6 @@ template <class IO> void Fields(IO& io, CheckCompanion& m) {
     io.Varint32(m.personal, "personal");
     io.U32(m.personalList, "personalList");
 }
-template <class IO> void Fields(IO& io, MoverPlace& m) {
-    io.U32(m.key, "key");
-    for (float& f : m.place) io.F32(f, "place");
-    for (int32_t& r : m.rotation) io.I32(r, "rotation");
-    io.U8(m.atRest, "atRest");
-}
 template <class IO> void Fields(IO& io, ExistsLevel& m) {
     io.U32(m.level, "level");
     io.U32(m.count, "count");
@@ -2569,6 +2284,7 @@ template <class IO> void Fields(IO& io, ScriptItem& m) {
 template <class IO> void Fields(IO& io, ScriptDetail& m) {
     Fields(io, m.at);
     io.U32(m.check, "check");
+    io.U8(m.slot, "slot");
     io.Array(m.items, kMaxLargeList, "items");
 }
 template <class IO> void Fields(IO& io, ScriptQuery& m) {
@@ -2587,6 +2303,7 @@ template <class IO> void Fields(IO& io, FixItem& m) {
 template <class IO> void Fields(IO& io, ScriptFix& m) {
     Fields(io, m.at);
     io.U32(m.check, "check");
+    io.U8(m.slot, "slot");
     io.Array(m.items, kMaxList, "items");
 }
 template <class IO> void Fields(IO& io, PawnRef& m) {
@@ -2608,159 +2325,6 @@ template <class IO> void Fields(IO& io, SyncVerdict& m) {
     io.U8(m.kismetWorld, "kismetWorld");
     io.U32(m.gap, "gap");
 }
-
-#define MECOOP_PASS_ITEMS(X)          \
-    X(Event,         1, Input)        \
-    X(Plot,          2, Input)        \
-    X(TimedEnd,      3, Input)        \
-    X(Running,       4, Input)        \
-    X(Draw,          5, Input)        \
-    X(Preload,       6, Input)        \
-    X(Squad,         7, Input)        \
-    X(Collision,     8, Input)        \
-    X(Hit,           9, Input)        \
-    X(PlaceableSet, 10, Input)        \
-    X(Matinee,      11, Input)        \
-    X(Trigger,      12, Input)        \
-    X(Activation,   16, Expectation)  \
-    X(UpdateInput,  17, Expectation)  \
-    X(End,          18, Expectation)  \
-    X(Fired,        19, Expectation)  \
-    X(PlotWritten,  20, Expectation)  \
-    X(Request,      21, Expectation)  \
-    X(Conversation, 22, Expectation)  \
-    X(Made,         23, Expectation)  \
-    X(Retouched,    24, Expectation)
-
-enum class ItemRole : uint8_t { Input, Expectation };
-struct ItemRow {
-    uint8_t id;
-    ItemRole role;
-    char const* name;
-};
-inline constexpr ItemRow kItemRows[] = {
-#define MECOOP_ITEM_ROW(item, id, role) {id, ItemRole::role, #item},
-    MECOOP_PASS_ITEMS(MECOOP_ITEM_ROW)
-#undef MECOOP_ITEM_ROW
-};
-template <class T> struct ItemOf;
-#define MECOOP_ITEM_OF(item, id_, role_)                                \
-    template <> struct ItemOf<record::item> {                           \
-        static constexpr uint8_t id = id_;                              \
-        static constexpr ItemRole role = ItemRole::role_;               \
-    };
-MECOOP_PASS_ITEMS(MECOOP_ITEM_OF)
-#undef MECOOP_ITEM_OF
-
-template <class V> constexpr auto ItemIds() {
-    return []<size_t... I>(std::index_sequence<I...>) {
-        return std::array<uint8_t, sizeof...(I)>{ItemOf<std::variant_alternative_t<I, V>>::id...};
-    }(std::make_index_sequence<std::variant_size_v<V>>{});
-}
-inline constexpr auto kInputItems = ItemIds<record::Input>();
-inline constexpr auto kTraceItems = ItemIds<record::TraceItem>();
-inline constexpr auto kAllItems = [] {
-    std::array<uint8_t, kInputItems.size() + kTraceItems.size()> all{};
-    size_t n = 0;
-    for (uint8_t id : kInputItems) all[n++] = id;
-    for (uint8_t id : kTraceItems) all[n++] = id;
-    return all;
-}();
-template <class V> consteval bool AllOfRole(ItemRole role) {
-    return [role]<size_t... I>(std::index_sequence<I...>) {
-        return ((ItemOf<std::variant_alternative_t<I, V>>::role == role) && ...);
-    }(std::make_index_sequence<std::variant_size_v<V>>{});
-}
-consteval bool ItemIdsUnique() {
-    bool seen[256] = {};
-    for (ItemRow const& r : kItemRows) {
-        if (r.id == 0 || seen[r.id]) return false;
-        seen[r.id] = true;
-    }
-    return true;
-}
-static_assert(AllOfRole<record::Input>(ItemRole::Input) && AllOfRole<record::TraceItem>(ItemRole::Expectation),
-              "record::Input's alternatives are the inputs, record::TraceItem's the expectations");
-static_assert(std::size(kItemRows) == kAllItems.size(), "every item row is an alternative of record::Input or record::TraceItem");
-static_assert(ItemIdsUnique(), "item ids are 1-255 and unique");
-
-constexpr ItemRow const* ItemRowOf(uint8_t id) {
-    for (ItemRow const& r : kItemRows)
-        if (r.id == id) return &r;
-    return nullptr;
-}
-
-template <class V, class IO> void ItemAlternative(IO& io, uint8_t id, V& v) {
-    [&]<size_t... I>(std::index_sequence<I...>) {
-        (void)((ItemOf<std::variant_alternative_t<I, V>>::id == id && (Fields(io, v.template emplace<I>()), true)) || ...);
-    }(std::make_index_sequence<std::variant_size_v<V>>{});
-}
-template <class V> uint8_t ItemIdOf(V const& v) {
-    return std::visit([](auto const& x) { return ItemOf<std::decay_t<decltype(x)>>::id; }, v);
-}
-
-template <class IO> void Items(IO& io, std::vector<record::Placed>& inputs, std::vector<record::TraceItem>& trace) {
-    size_t n = inputs.size() + trace.size();
-    io.Count(n, record::kMaxItems, 2, "items");
-    if constexpr (IO::kDecodes) {
-        inputs.clear();
-        trace.clear();
-        for (size_t i = 0; i < n && io.ok(); ++i) {
-            uint8_t id = 0;
-            io.Kind(id, trace.empty() ? std::span<uint8_t const>(kAllItems) : std::span<uint8_t const>(kTraceItems), "item");
-            ItemRow const* row = ItemRowOf(id);
-            if (!row) return;
-            if (row->role == ItemRole::Input) {
-                record::Placed& p = inputs.emplace_back();
-                io.Framed([&](auto& s) {
-                    Fields(s, p.place);
-                    ItemAlternative(s, id, p.input);
-                }, "item");
-            } else {
-                record::TraceItem& t = trace.emplace_back();
-                io.Framed([&](auto& s) { ItemAlternative(s, id, t); }, "item");
-            }
-        }
-    } else {
-        for (record::Placed& p : inputs) {
-            uint8_t id = ItemIdOf(p.input);
-            io.Kind(id, kInputItems, "item");
-            io.Framed([&](auto& s) {
-                Fields(s, p.place);
-                std::visit([&](auto& x) { Fields(s, x); }, p.input);
-            }, "item");
-        }
-        for (record::TraceItem& t : trace) {
-            uint8_t id = ItemIdOf(t);
-            io.Kind(id, kTraceItems, "item");
-            io.Framed([&](auto& s) { std::visit([&](auto& x) { Fields(s, x); }, t); }, "item");
-        }
-    }
-}
-
-}
-
-namespace mecoop::record {
-template <class IO> void Fields(IO& io, SubPass& m) {
-    io.Ref(Dict::Op, m.sequence, "sequence");
-    io.U32(m.callerRva, "callerRva");
-    io.U16(m.ordinal, "ordinal");
-    io.U32(m.deltaBits, "delta");
-    proto::Items(io, m.inputs, m.trace);
-}
-template <class IO> void Fields(IO& io, Expect& m) {
-    uint8_t id = 0;
-    if constexpr (!IO::kDecodes) id = proto::ItemIdOf(m.item);
-    io.Kind(id, proto::kTraceItems, "item");
-    if constexpr (IO::kDecodes) {
-        if (proto::ItemRowOf(id)) proto::ItemAlternative(io, id, m.item);
-    } else {
-        std::visit([&](auto& x) { Fields(io, x); }, m.item);
-    }
-}
-}
-
-namespace mecoop::proto {
 
 template <class T> struct GapMessage {
     uint32_t gap = 0;
@@ -2820,16 +2384,6 @@ struct PathQuery {
     uint8_t kismetWorld = 0;
     std::vector<uint64_t> hashes;
 };
-struct CopiedPacket {
-    uint32_t number = 0;
-    std::vector<uint8_t> packet;
-};
-struct Copies {
-    std::vector<CopiedPacket> packets;
-};
-constexpr size_t kMaxCopiedPacket = 1300;
-constexpr size_t kMaxCopies = 3;
-
 struct PathEntry {
     uint64_t hash = 0;
     std::string path;
@@ -2873,11 +2427,6 @@ template <class IO> void Fields(IO& io, PathQuery& m) {
     io.U8(m.kismetWorld, "kismetWorld");
     io.Array(m.hashes, kMaxList, "hashes");
 }
-template <class IO> void Fields(IO& io, CopiedPacket& m) {
-    io.U32(m.number, "number");
-    io.Blob(m.packet, kMaxCopiedPacket, "packet");
-}
-template <class IO> void Fields(IO& io, Copies& m) { io.Array(m.packets, kMaxCopies, "packets"); }
 template <class IO> void Fields(IO& io, PathEntry& m) {
     io.U64(m.hash, "hash");
     io.Str(m.path, kMaxString, "path");
@@ -3028,141 +2577,132 @@ private:
 };
 
 enum class MsgClass : uint8_t { Session, Interaction, WorldState, PassStream };
-enum class Direction : uint8_t { HostToClient = 1, ClientToHost = 2, Both = 3 };
-enum class Channel : uint8_t {
-    State = 0,
-    Ordered = 1,
-    Bulk = 2,
-    Copies = 3,
-};
-constexpr uint8_t kChannelCount = 4;
-constexpr bool Reliable(Channel c) {
-    return c == Channel::Ordered || c == Channel::Bulk;
+
+#define MECOOP_MESSAGES(X)                                            \
+    X(Snapshot,          16, WorldState,  HostToClient, State,    1)  \
+    X(ActorAnnounce,     17, PassStream,  HostToClient, Ordered,  2)  \
+    X(ActorGone,         18, PassStream,  HostToClient, Ordered,  2)  \
+    X(ControlRequest,    19, Interaction, ClientToHost, Ordered,  3)  \
+    X(ControlGrant,      20, Interaction, HostToClient, Ordered,  3)  \
+    X(ClientSnapshot,    21, WorldState,  ClientToHost, State,    3)  \
+    X(PauseState,        22, Session,     Both,         Ordered,  5)  \
+    X(ForcedMove,        23, PassStream,  HostToClient, Ordered,  6)  \
+    X(SpectateState,     24, PassStream,  HostToClient, Ordered,  7)  \
+    X(ActorDead,         25, PassStream,  HostToClient, Ordered, 11)  \
+    X(PlotState,         26, PassStream,  HostToClient, Ordered, 13)  \
+    X(StateCheck,        27, PassStream,  HostToClient, Ordered, 15)  \
+    X(SyncVerdict,       28, Interaction, ClientToHost, Ordered, 15)  \
+    X(ConvStart,         29, PassStream,  HostToClient, Ordered, 18)  \
+    X(MapReady,          30, Session,     Both,         Ordered, 19)  \
+    X(SyncDone,          31, PassStream,  HostToClient, Ordered, 22)  \
+    X(SyncAck,           32, Session,     ClientToHost, Ordered, 22)  \
+    X(Hit,               33, Interaction, ClientToHost, Ordered, 25)  \
+    X(FireState,         34, WorldState,  Both,         Ordered, 26)  \
+    X(Damage,            35, PassStream,  HostToClient, Ordered, 30)  \
+    X(UseRequest,        36, Interaction, ClientToHost, Ordered, 32)  \
+    X(UseResult,         37, Interaction, HostToClient, Ordered, 32)  \
+    X(UiDecision,        38, Interaction, ClientToHost, Ordered, 32)  \
+    X(ResyncRequest,     39, Session,     ClientToHost, Ordered, 35)  \
+    X(ScriptDetail,      40, PassStream,  HostToClient, Ordered, 43)  \
+    X(ScriptQuery,       41, Interaction, ClientToHost, Ordered, 45)  \
+    X(CorpseUnseen,      42, Interaction, ClientToHost, Ordered, 51)  \
+    X(ActorDestroyed,    43, PassStream,  HostToClient, Ordered, 51)  \
+    X(ScriptFix,         44, PassStream,  HostToClient, Ordered, 53)  \
+    X(ActorRevived,      45, PassStream,  HostToClient, Ordered, 56)  \
+    X(GameOver,          46, PassStream,  HostToClient, Ordered, 56)  \
+    X(MenuStart,         47, Session,     HostToClient, Ordered, 60)  \
+    X(MenuInput,         48, Session,     HostToClient, Ordered, 60)  \
+    X(MenuCareer,        49, Session,     HostToClient, Ordered, 60)  \
+    X(Pointing,          50, WorldState,  HostToClient, Ordered, 61)  \
+    X(Pass,              51, PassStream,  HostToClient, Ordered, 71)  \
+    X(Event,             52, PassStream,  HostToClient, Ordered, 71)  \
+    X(Plot,              53, PassStream,  HostToClient, Ordered, 71)  \
+    X(Levels,            54, PassStream,  HostToClient, Ordered, 71)  \
+    X(Trigger,           55, PassStream,  HostToClient, Ordered, 71)  \
+    X(Nested,            56, PassStream,  HostToClient, Ordered, 71)  \
+    X(Clock,             57, PassStream,  HostToClient, Ordered, 71)  \
+    X(Transition,        58, PassStream,  HostToClient, Ordered, 72)  \
+    X(Skip,              59, PassStream,  HostToClient, Ordered, 72)  \
+    X(UiClose,           60, PassStream,  HostToClient, Ordered, 100) \
+    X(Collect,           61, PassStream,  HostToClient, Ordered, 147) \
+    X(WorldBegin,        62, PassStream,  HostToClient, Ordered, 72)  \
+    X(WorldEnd,          63, PassStream,  HostToClient, Ordered, 72)  \
+    X(PathQuery,         64, Interaction, ClientToHost, Ordered, 71)  \
+    X(PathAnswer,        65, Interaction, HostToClient, Ordered, 71)  \
+    X(SubPass,           66, PassStream,  HostToClient, Ordered, 71)  \
+    X(Expect,            67, PassStream,  HostToClient, Ordered, 71)  \
+    X(PlaceableState,    68, PassStream,  HostToClient, Ordered, 73)  \
+    X(Preload,           69, PassStream,  HostToClient, Ordered, 73)  \
+    X(Matinee,           70, PassStream,  HostToClient, Ordered, 74)  \
+    X(GameOptions,       71, PassStream,  HostToClient, Ordered, 79)  \
+    X(CompanionReleased,  72, PassStream, HostToClient, Ordered, 86)  \
+    X(ExistsAsk,         73, Interaction, ClientToHost, Ordered, 88)  \
+    X(ExistsDetail,      74, Interaction, HostToClient, Ordered, 88)  \
+    X(Draw,              75, PassStream,  HostToClient, Ordered, 88)  \
+    X(Squad,             76, PassStream,  HostToClient, Ordered, 90)  \
+    X(Collision,         77, PassStream,  HostToClient, Ordered, 91)  \
+    X(ResyncGivenUp,     78, Session,     HostToClient, Ordered, 91)  \
+    X(ControlOffer,      79, PassStream,  HostToClient, Ordered, 91)  \
+    X(ActorSpawned,      80, PassStream,  HostToClient, Ordered, 93)  \
+    X(UseOutcome,        81, Interaction, HostToClient, Ordered, 95)  \
+    X(ControlReturn,     82, Interaction, ClientToHost, Ordered, 96)  \
+    X(ScreenCommand,     83, PassStream,  HostToClient, Ordered, 100) \
+    X(ActorPath,         84, PassStream,  HostToClient, Ordered, 105) \
+    X(UnitRuns,          85, PassStream,  HostToClient, Ordered, 106) \
+    X(Progression,       86, PassStream,  HostToClient, Ordered, 108) \
+    X(ClientPointer,     87, WorldState,  ClientToHost, Ordered, 110) \
+    X(ScreenRequest,     88, Interaction, ClientToHost, Ordered, 111) \
+    X(ScreenAnswer,      89, Interaction, HostToClient, Ordered, 111) \
+    X(Agree,             90, Interaction, ClientToHost, Ordered, 112) \
+    X(AgreeState,        91, Interaction, HostToClient, Ordered, 112) \
+    X(HackOpen,          92, WorldState,  Both,         Ordered, 134) \
+    X(HackStart,         93, WorldState,  Both,         Ordered, 134) \
+    X(HackState,         94, WorldState,  Both,         State,   134) \
+    X(HackEnd,           95, WorldState,  Both,         Ordered, 134) \
+    X(HackClose,         96, WorldState,  Both,         Ordered, 134) \
+    X(HackHover,         97, WorldState,  Both,         Ordered, 138) \
+    X(MenuSound,         98, WorldState,  Both,         Ordered, 142) \
+    X(CastStart,         99, WorldState,  Both,         Ordered, 144) \
+    X(CastRelease,      100, WorldState,  Both,         Ordered, 144) \
+    X(CastEnd,          101, WorldState,  Both,         Ordered, 144) \
+    X(ProjectileEnd,    102, WorldState,  Both,         Ordered, 144) \
+    X(CastImpact,       103, PassStream,  HostToClient, Ordered, 148) \
+    X(CarAim,           104, WorldState,  Both,         State,   151) \
+    X(CarFire,          105, WorldState,  Both,         Ordered, 151) \
+    X(CarDrive,         106, WorldState,  Both,         State,   152) \
+    X(CarUse,           107, Interaction, ClientToHost, Ordered, 153) \
+    X(CarUseAnswer,     108, Interaction, HostToClient, Ordered, 153) \
+    X(CastHit,          109, Interaction, ClientToHost, Ordered, 154) \
+    X(GrenadeStart,     110, WorldState,  Both,         Ordered, 155) \
+    X(GrenadeLaunch,    111, WorldState,  Both,         Ordered, 155) \
+    X(GrenadeStick,     112, WorldState,  Both,         Ordered, 155) \
+    X(GrenadeExplode,   113, WorldState,  Both,         Ordered, 155) \
+    X(GrenadeEnd,       114, WorldState,  Both,         Ordered, 155) \
+    X(GrenadeAnswer,    115, Interaction, HostToClient, Ordered, 160) \
+    X(PhysicsFlight,    116, WorldState,  HostToClient, State,   168) \
+    X(PhysicsRest,      117, WorldState,  HostToClient, Ordered, 168) \
+    X(EquipEvents,      118, WorldState,  HostToClient, Ordered, 170) \
+    X(EquipAsk,         119, Interaction, ClientToHost, Ordered, 170) \
+    X(StatusPut,        120, PassStream,  HostToClient, Ordered, 187) \
+    X(AiOutputs,        121, WorldState,  HostToClient, Ordered, 189) \
+    X(ShotAims,         122, WorldState,  Both,         State,   247) \
+    X(MenuPartnerInput, 123, Session,  ClientToHost, Ordered, 248)    \
+    X(MenuTalents,      124, Session,     HostToClient, Ordered, 248) \
+    X(MenuPointer,      125, Session,     HostToClient, Ordered, 252) \
+    X(HostOptions,      126, Session,     HostToClient, Ordered, 255)
+
+constexpr MsgClass CoreClassOf(uint8_t id) {
+    return id == KindOf<Copies>::id ? MsgClass::PassStream : MsgClass::Session;
 }
 
-#define MECOOP_MESSAGES(X)                                       \
-    X(Hello,           1, Session,     ClientToHost, Ordered,  1) \
-    X(Welcome,         2, Session,     HostToClient, Ordered,  1) \
-    X(Snapshot,        3, WorldState,  HostToClient, State,    1) \
-    X(ActorAnnounce,   4, PassStream,  HostToClient, Ordered,  2) \
-    X(ActorGone,       5, PassStream,  HostToClient, Ordered,  2) \
-    X(ControlRequest,  6, Interaction, ClientToHost, Ordered,  3) \
-    X(ControlGrant,    7, Interaction, HostToClient, Ordered,  3) \
-    X(ClientSnapshot,  8, WorldState,  ClientToHost, State,    3) \
-    X(PauseState,      9, Session,     Both,         Ordered,  5) \
-    X(ForcedMove,     10, PassStream,  HostToClient, Ordered,  6) \
-    X(SpectateState,  11, PassStream,  HostToClient, Ordered,  7) \
-    X(ActorDead,      13, PassStream,  HostToClient, Ordered, 11) \
-    X(PlotState,      15, PassStream,  HostToClient, Ordered, 13) \
-    X(StateCheck,     17, PassStream,  HostToClient, Ordered, 15) \
-    X(SyncVerdict,    18, Interaction, ClientToHost, Ordered, 15) \
-    X(ConvStart,      20, PassStream,  HostToClient, Ordered, 18) \
-    X(MapReady,       21, Session,     Both,         Ordered, 19) \
-    X(SyncDone,       23, PassStream,  HostToClient, Ordered, 22) \
-    X(SyncAck,        24, Session,     ClientToHost, Ordered, 22) \
-    X(Hit,            25, Interaction, ClientToHost, Ordered, 25) \
-    X(FireState,      26, WorldState,  Both,         Ordered, 26) \
-    X(Damage,         27, PassStream,  HostToClient, Ordered, 30) \
-    X(UseRequest,     29, Interaction, ClientToHost, Ordered, 32) \
-    X(UseResult,      30, Interaction, HostToClient, Ordered, 32) \
-    X(UiDecision,     31, Interaction, ClientToHost, Ordered, 32) \
-    X(SaveFile,       32, Session,     HostToClient, Bulk,    35) \
-    X(SaveLoading,    33, Session,     ClientToHost, Ordered, 35) \
-    X(ResyncRequest,  34, Session,     ClientToHost, Ordered, 35) \
-    X(ScriptDetail,   37, PassStream,  HostToClient, Ordered, 43) \
-    X(ScriptQuery,    38, Interaction, ClientToHost, Ordered, 45) \
-    X(CorpseUnseen,   41, Interaction, ClientToHost, Ordered, 51) \
-    X(ActorDestroyed, 42, PassStream,  HostToClient, Ordered, 51) \
-    X(ScriptFix,      43, PassStream,  HostToClient, Ordered, 53) \
-    X(ActorRevived,   44, PassStream,  HostToClient, Ordered, 56) \
-    X(GameOver,       45, PassStream,  HostToClient, Ordered, 56) \
-    X(MenuStart,      46, Session,     HostToClient, Ordered, 60) \
-    X(MenuInput,      47, Session,     HostToClient, Ordered, 60) \
-    X(MenuCareer,     48, Session,     HostToClient, Ordered, 60) \
-    X(Pointing,       49, WorldState,  HostToClient, Ordered, 61) \
-    X(Pass,           50, PassStream,  HostToClient, Ordered, 71) \
-    X(Event,          51, PassStream,  HostToClient, Ordered, 71) \
-    X(Plot,           52, PassStream,  HostToClient, Ordered, 71) \
-    X(Levels,         53, PassStream,  HostToClient, Ordered, 71) \
-    X(Trigger,        54, PassStream,  HostToClient, Ordered, 71) \
-    X(Nested,         55, PassStream,  HostToClient, Ordered, 71) \
-    X(Clock,          56, PassStream,  HostToClient, Ordered, 71) \
-    X(Transition,     57, PassStream,  HostToClient, Ordered, 72) \
-    X(Skip,           58, PassStream,  HostToClient, Ordered, 72) \
-    X(UiClose,        59, PassStream,  HostToClient, Ordered, 100) \
-    X(Collect,        60, PassStream,  HostToClient, Ordered, 147) \
-    X(WorldBegin,     61, PassStream,  HostToClient, Ordered, 72) \
-    X(WorldEnd,       62, PassStream,  HostToClient, Ordered, 72) \
-    X(PathQuery,      63, Interaction, ClientToHost, Ordered, 71) \
-    X(PathAnswer,     64, Interaction, HostToClient, Ordered, 71) \
-    X(SubPass,        65, PassStream,  HostToClient, Ordered, 71) \
-    X(Expect,         66, PassStream,  HostToClient, Ordered, 71) \
-    X(PlaceableState, 67, PassStream,  HostToClient, Ordered, 73) \
-    X(Preload,        68, PassStream,  HostToClient, Ordered, 73) \
-    X(Matinee,        69, PassStream,  HostToClient, Ordered, 74) \
-    X(Copies,         70, PassStream,  HostToClient, Copies,  75) \
-    X(Heartbeat,      71, Session,     Both,         State,   78) \
-    X(GameOptions,    72, PassStream,  HostToClient, Ordered, 79) \
-    X(CompanionReleased, 74, PassStream, HostToClient, Ordered, 86) \
-    X(ExistsAsk,      75, Interaction, ClientToHost, Ordered, 88) \
-    X(ExistsDetail,   76, Interaction, HostToClient, Ordered, 88) \
-    X(Draw,           77, PassStream,  HostToClient, Ordered, 88) \
-    X(Squad,          78, PassStream,  HostToClient, Ordered, 90) \
-    X(Collision,      79, PassStream,  HostToClient, Ordered, 91) \
-    X(ResyncGivenUp,  80, Session,     HostToClient, Ordered, 91) \
-    X(ControlOffer,   81, PassStream,  HostToClient, Ordered, 91) \
-    X(ActorSpawned,   82, PassStream,  HostToClient, Ordered, 93) \
-    X(UseOutcome,     83, Interaction, HostToClient, Ordered, 95) \
-    X(ControlReturn,  84, Interaction, ClientToHost, Ordered, 96) \
-    X(ScreenCommand,  85, PassStream,  HostToClient, Ordered, 100) \
-    X(ActorPath,      86, PassStream,  HostToClient, Ordered, 105) \
-    X(UnitRuns,       87, PassStream,  HostToClient, Ordered, 106) \
-    X(Progression,    88, PassStream,  HostToClient, Ordered, 108) \
-    X(ClientPointer,  89, WorldState,  ClientToHost, Ordered, 110) \
-    X(ScreenRequest,  90, Interaction, ClientToHost, Ordered, 111) \
-    X(ScreenAnswer,   91, Interaction, HostToClient, Ordered, 111) \
-    X(Agree,          92, Interaction, ClientToHost, Ordered, 112) \
-    X(AgreeState,     93, Interaction, HostToClient, Ordered, 112) \
-    X(HackOpen,       96, WorldState,  Both,         Ordered, 134) \
-    X(HackStart,      97, WorldState,  Both,         Ordered, 134) \
-    X(HackState,      98, WorldState,  Both,         State,   134) \
-    X(HackEnd,        99, WorldState,  Both,         Ordered, 134) \
-    X(HackClose,     100, WorldState,  Both,         Ordered, 134) \
-    X(HackHover,     101, WorldState,  Both,         Ordered, 138) \
-    X(MenuSound,     102, WorldState,  Both,         Ordered, 142) \
-    X(CastStart,     103, WorldState,  Both,         Ordered, 144) \
-    X(CastRelease,   104, WorldState,  Both,         Ordered, 144) \
-    X(CastEnd,       105, WorldState,  Both,         Ordered, 144) \
-    X(ProjectileEnd, 106, WorldState,  Both,         Ordered, 144) \
-    X(CastImpact,    107, PassStream,  HostToClient, Ordered, 148) \
-    X(CarAim,        108, WorldState,  Both,         State,   151) \
-    X(CarFire,       109, WorldState,  Both,         Ordered, 151) \
-    X(CarDrive,      110, WorldState,  Both,         State,   152) \
-    X(CarUse,        111, Interaction, ClientToHost, Ordered, 153) \
-    X(CarUseAnswer, 112, Interaction, HostToClient, Ordered, 153) \
-    X(CastHit,       113, Interaction, ClientToHost, Ordered, 154) \
-    X(GrenadeStart,  120, WorldState,  Both,         Ordered, 155) \
-    X(GrenadeLaunch, 121, WorldState,  Both,         Ordered, 155) \
-    X(GrenadeStick,  122, WorldState,  Both,         Ordered, 155) \
-    X(GrenadeExplode,123, WorldState,  Both,         Ordered, 155) \
-    X(GrenadeEnd,    124, WorldState,  Both,         Ordered, 155) \
-    X(GrenadeAnswer, 125, Interaction, HostToClient, Ordered, 160) \
-    X(PhysicsFlight, 126, WorldState,  HostToClient, State,   168) \
-    X(PhysicsRest,   127, WorldState,  HostToClient, Ordered, 168) \
-    X(EquipEvents,   128, WorldState,  HostToClient, Ordered, 170) \
-    X(EquipAsk,      129, Interaction, ClientToHost, Ordered, 170) \
-    X(StatusPut,     130, PassStream,  HostToClient, Ordered, 187) \
-    X(AiOutputs,     131, WorldState,  HostToClient, Ordered, 189) \
-    X(PlayerName,    132, Session,     Both,         Ordered, 204) \
-    X(Roster,        133, Session,     HostToClient, Ordered, 229) \
-    X(HostLoading,   134, Session,     HostToClient, Ordered, 236) \
-    X(ShotAims,      135, WorldState,  Both,         State,   247) \
-    X(MenuPartnerInput, 136, Session,  ClientToHost, Ordered, 248) \
-    X(MenuTalents,   137, Session,     HostToClient, Ordered, 248) \
-    X(MenuPointer,   138, Session,     HostToClient, Ordered, 252) \
-    X(HostOptions,   139, Session,     HostToClient, Ordered, 255)
+#define MECOOP_GAME_KIND_OF(kind, id, cls, dir, channel, since) MECOOP_KIND_OF(kind, id, channel)
+MECOOP_MESSAGES(MECOOP_GAME_KIND_OF)
+#undef MECOOP_GAME_KIND_OF
 
 enum class MsgType : uint8_t {
+#define MECOOP_CORE_MSG_ENUM(kind, id, ...) kind = id,
+    MECOOP_CORE_MESSAGES(MECOOP_CORE_MSG_ENUM)
+#undef MECOOP_CORE_MSG_ENUM
 #define MECOOP_MSG_ENUM(kind, id, ...) kind = id,
     MECOOP_MESSAGES(MECOOP_MSG_ENUM)
 #undef MECOOP_MSG_ENUM
@@ -3178,19 +2718,15 @@ struct Row {
 };
 
 inline constexpr Row kRows[] = {
+#define MECOOP_CORE_AS_ROW(kind, id, dir, channel, since) {MsgType::kind, #kind, CoreClassOf(id), Direction::dir, Channel::channel, since},
+    MECOOP_CORE_MESSAGES(MECOOP_CORE_AS_ROW)
+#undef MECOOP_CORE_AS_ROW
 #define MECOOP_MSG_ROW(kind, id, cls, dir, channel, since) {MsgType::kind, #kind, MsgClass::cls, Direction::dir, Channel::channel, since},
     MECOOP_MESSAGES(MECOOP_MSG_ROW)
 #undef MECOOP_MSG_ROW
 };
 constexpr size_t kKinds = sizeof kRows / sizeof kRows[0];
-
-template <class M> struct KindOf;
-#define MECOOP_MSG_KIND(kind, ...)                        \
-    template <> struct KindOf<kind> {                     \
-        static constexpr MsgType type = MsgType::kind;    \
-    };
-MECOOP_MESSAGES(MECOOP_MSG_KIND)
-#undef MECOOP_MSG_KIND
+constexpr size_t kGameKinds = kKinds - kCoreKinds;
 
 struct RowIndex {
     uint8_t of[256] = {};
@@ -3206,21 +2742,27 @@ constexpr Row const* RowOf(uint8_t id) {
     return kRowIndex.of[id] ? &kRows[kRowIndex.of[id] - 1] : nullptr;
 }
 template <class M> constexpr Row const& RowOf() {
-    return kRows[kRowIndex.of[static_cast<uint8_t>(KindOf<M>::type)] - 1];
+    return kRows[kRowIndex.of[KindOf<M>::id] - 1];
 }
 
 consteval bool IdsUnique() {
     bool seen[256] = {};
-    for (Row const& r : kRows) {
-        uint8_t id = static_cast<uint8_t>(r.type);
-        if (id == 0 || seen[id]) return false;
+    for (size_t i = 0; i < kKinds; ++i) {
+        uint8_t id = static_cast<uint8_t>(kRows[i].type);
+        if (id == 0 || seen[id] || (i < kCoreKinds) != (id < kFirstGameKind)) return false;
         seen[id] = true;
     }
     return true;
 }
+consteval bool CoreRowsKept() {
+    for (size_t i = 0; i < kCoreKinds; ++i)
+        if (static_cast<uint8_t>(kRows[i].type) != kCoreRows[i].id || kRows[i].dir != kCoreRows[i].dir || kRows[i].channel != kCoreRows[i].channel)
+            return false;
+    return true;
+}
 consteval bool SinceValid() {
-    for (Row const& r : kRows)
-        if (r.since == 0 || r.since > kVersion) return false;
+    for (size_t i = kCoreKinds; i < kKinds; ++i)
+        if (kRows[i].since == 0 || kRows[i].since > kVersion) return false;
     return true;
 }
 consteval bool UnreliableOnlySnapshots() {
@@ -3231,159 +2773,9 @@ consteval bool UnreliableOnlySnapshots() {
             return false;
     return true;
 }
-static_assert(IdsUnique(), "message ids are 1-255 and unique");
+static_assert(IdsUnique(), "the core's ids are under kFirstGameKind, this game's from it to 255, each once");
+static_assert(CoreRowsKept(), "the core's rows here are the core table's");
 static_assert(SinceValid(), "a kind's since is a protocol version up to kVersion");
 static_assert(UnreliableOnlySnapshots(), "only Snapshot, ClientSnapshot, Heartbeat, HackState, CarAim, CarDrive, PhysicsFlight and ShotAims go on the unreliable channel");
-
-constexpr uint8_t kEnvelopeVersion = 1;
-constexpr size_t kEnvelopeHeader = 2;
-
-template <class M> bool Decode(uint8_t const* p, size_t n, M& m, wire::Failure& why, wire::RefDecoder* refs = nullptr) {
-    wire::Reader r(p, n);
-    r.SetRefs(refs);
-    Fields(r, m);
-    if (r.Finish()) return true;
-    why = r.failure();
-    return false;
-}
-
-template <class M> bool EncodePacket(M const& m, uint8_t world, std::vector<uint8_t>& out, wire::Failure& why, wire::RefEncoder* refs = nullptr) {
-    Row const& row = RowOf<M>();
-    M& fields = const_cast<M&>(m);
-    size_t capacity = Reliable(row.channel) ? kReliableCapacity : kUnreliableBudget;
-    if (refs) {
-        wire::Writer payload(capacity);
-        payload.SetRefs(refs);
-        Fields(payload, fields);
-        if (!payload.ok()) return why = payload.failure(), false;
-        wire::Writer w(capacity);
-        w.reserve(kEnvelopeHeader + 1 + wire::VarintSize(payload.size()) + payload.size());
-        w.U8(kEnvelopeVersion, "envelope version");
-        w.U8(world, "world");
-        w.U8(static_cast<uint8_t>(row.type), "kind");
-        w.Varint(payload.size(), "length");
-        w.Raw(payload.bytes().data(), payload.size(), "payload");
-        if (!w.ok()) return why = w.failure(), false;
-        out = std::move(w.bytes());
-        return true;
-    }
-    wire::Sizer sizer;
-    Fields(sizer, fields);
-    wire::Writer w(capacity);
-    w.reserve(kEnvelopeHeader + 1 + wire::VarintSize(sizer.size()) + sizer.size());
-    w.U8(kEnvelopeVersion, "envelope version");
-    w.U8(world, "world");
-    w.U8(static_cast<uint8_t>(row.type), "kind");
-    w.Varint(sizer.size(), "length");
-    size_t start = w.size();
-    Fields(w, fields);
-    if (w.ok() && w.size() - start != sizer.size()) {
-        why = {wire::Fail::LeftOver, "length", 0};
-        return false;
-    }
-    if (!w.ok()) {
-        why = w.failure();
-        if (why.offset >= start) why.offset -= start;
-        return false;
-    }
-    out = std::move(w.bytes());
-    return true;
-}
-
-class EnvelopeReader {
-public:
-    EnvelopeReader(uint8_t const* data, size_t size) : data_(data), size_(size), pos_(kEnvelopeHeader) {}
-    bool HeaderOk() const { return size_ >= kEnvelopeHeader && data_[0] == kEnvelopeVersion; }
-    uint8_t Version() const { return size_ ? data_[0] : 0; }
-    uint8_t World() const { return size_ >= kEnvelopeHeader ? data_[1] : 0; }
-    enum class Next { Message, End, Broken };
-    Next Read(uint8_t& kind, uint8_t const*& payload, size_t& length) {
-        if (!HeaderOk() || pos_ >= size_) return Next::End;
-        kind = data_[pos_];
-        wire::Reader r(data_ + pos_ + 1, size_ - pos_ - 1);
-        uint64_t n = 0;
-        r.Varint(n, "length");
-        if (!r.ok() || n > r.remaining()) {
-            pos_ = size_;
-            return Next::Broken;
-        }
-        payload = data_ + pos_ + 1 + r.offset();
-        length = static_cast<size_t>(n);
-        pos_ += 1 + r.offset() + length;
-        return Next::Message;
-    }
-    size_t Offset() const { return pos_; }
-
-private:
-    uint8_t const* data_;
-    size_t size_;
-    size_t pos_;
-};
-
-constexpr uint16_t kConnectMagic = 0x4D43;
-constexpr uint32_t ConnectData() {
-    return uint32_t{kConnectMagic} << 16 | kVersion;
-}
-constexpr bool OurConnect(uint32_t data) {
-    return data == ConnectData();
-}
-enum class DisconnectReason : uint16_t {
-    End = 0,
-    Protocol = 1,
-    Format = 2,
-    Resync = 3,
-    HostLoad = 4,
-    Repeat = 5,
-    GameStopped = 6,
-    Crashed = 7,
-    Dropped = 8,
-    StoryEnd = 9,
-};
-constexpr uint32_t DisconnectData(DisconnectReason r) {
-    return uint32_t(r) << 16 | kVersion;
-}
-constexpr uint32_t ConnectDataOf(uint16_t protocol) {
-    return uint32_t{kConnectMagic} << 16 | protocol;
-}
-
-constexpr uint16_t kFirstIntroProtocol = 174;
-constexpr uint8_t kIntroMarker = 0xFF;
-constexpr size_t kIntroHeader = 12;
-static_assert(kEnvelopeVersion != kIntroMarker, "an envelope's version byte never reads as the intro's marker");
-static_assert(kVersion >= kFirstIntroProtocol, "this release sends and reads the intro");
-
-struct Intro {
-    uint16_t protocol = 0;
-    uint64_t buildId = 0;
-    std::string release;
-};
-
-constexpr bool IntroExpected(uint32_t connectData) {
-    return connectData >> 16 == kConnectMagic && (connectData & 0xffff) >= kFirstIntroProtocol;
-}
-
-inline bool IsIntro(uint8_t const* data, size_t size) {
-    return size >= 1 && data[0] == kIntroMarker;
-}
-
-inline std::vector<uint8_t> EncodeIntro(Intro const& in) {
-    size_t const n = in.release.size() < 255 ? in.release.size() : 255;
-    std::vector<uint8_t> out(kIntroHeader + n);
-    out[0] = kIntroMarker;
-    for (unsigned i = 0; i < 2; ++i) out[1 + i] = static_cast<uint8_t>(in.protocol >> (8 * i));
-    for (unsigned i = 0; i < 8; ++i) out[3 + i] = static_cast<uint8_t>(in.buildId >> (8 * i));
-    out[11] = static_cast<uint8_t>(n);
-    for (size_t i = 0; i < n; ++i) out[kIntroHeader + i] = static_cast<uint8_t>(in.release[i]);
-    return out;
-}
-
-inline bool DecodeIntro(uint8_t const* data, size_t size, Intro& out) {
-    if (!IsIntro(data, size) || size < kIntroHeader || size < kIntroHeader + data[11]) return false;
-    out.protocol = static_cast<uint16_t>(data[1] | data[2] << 8);
-    out.buildId = 0;
-    for (unsigned i = 0; i < 8; ++i) out.buildId |= uint64_t{data[3 + i]} << (8 * i);
-    out.release.assign(reinterpret_cast<char const*>(data + kIntroHeader), data[11]);
-    return true;
-}
 
 }
