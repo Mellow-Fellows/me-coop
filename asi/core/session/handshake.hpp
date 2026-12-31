@@ -10,13 +10,14 @@
 #include <vector>
 
 #include "core/net/link.hpp"
+#include "core/session/build_rule.hpp"
 #include "core/session/players.hpp"
 #include "core/session/protocol.hpp"
 
 namespace mecoop::handshake {
 
 struct RefusedJoin {
-    enum class Kind : unsigned char { None, Release, GameVersion, UnsupportedBuild, SessionFull, OtherGame } kind = Kind::None;
+    enum class Kind : unsigned char { None, Release, GameVersion, GameFile, GameFileUnread, SessionFull, OtherGame } kind = Kind::None;
     std::string theirs, ours;
     std::string name;
     std::string theirVersion;
@@ -54,6 +55,8 @@ protected:
     ~Game() = default;
 };
 void SetGame(Game* game);
+
+RefusedJoin GameBuildRefusal(game_build::Mismatch what, uint64_t theirVersion);
 
 bool HostConnect(link::Conn conn, uint32_t connectData);
 void HostPacket(link::Conn conn, uint8_t channel, uint8_t const* data, size_t size, double now);

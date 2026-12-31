@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <string>
 
+#include "core/ui/place.hpp"
+
 class UObject;
 class UFunction;
 class UBioSFPanel;
@@ -41,7 +43,7 @@ void OnOtherMenuPointer(mecoop::proto::MenuPointer const& m);
 void OnClipEvent(uint32_t eventId, bool after);
 struct CreationPointer {
     std::string panel;
-    float stageX = 0, stageY = 0;
+    place::Place where;
     uint32_t rgb = 0;
     char const* whose = "";
 };

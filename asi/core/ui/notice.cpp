@@ -14,6 +14,7 @@
 
 #include "LESDK/Headers.hpp"
 #include "core/base/log.hpp"
+#include "core/session/game_build.hpp"
 #include "core/session/names.hpp"
 #include "core/ui/biosf.hpp"
 #include "core/ui/overlay/movies.hpp"
@@ -428,9 +429,12 @@ void JoinRefused(handshake::RefusedJoin const& r, bool host, std::wstring const&
     } else if (r.kind == K::GameVersion) {
         line = host ? text::W(Id::TheyRunGameVersion, {theirs, ours}) : text::W(Id::PlayerRunsGameVersion, {other, theirs, ours});
         hint = text::W(Id::SameVersionNeeded);
-    } else if (r.kind == K::UnsupportedBuild) {
-        line = text::W(host ? Id::TheirBuildUnsupported : Id::YourBuildUnsupported);
-        hint = text::W(Id::ItsVersion, {host ? theirs : ours});
+    } else if (r.kind == K::GameFile) {
+        line = text::W(host ? Id::TheirGameFileDiffers : Id::HostRefusesGameFile);
+        hint = text::W(Id::SameModVersionNeeded);
+    } else if (r.kind == K::GameFileUnread) {
+        line = text::W(Id::TheirGameFileUnread);
+        hint = text::W(Id::TheyShouldRestart);
     } else if (r.kind == K::OtherGame) {
         line = host ? text::W(Id::TheyPlayOtherGame, {theirs, ours}) : text::W(Id::PlayerPlaysOtherGame, {other, theirs, ours});
         hint = text::W(Id::SameGameNeeded);
@@ -441,6 +445,14 @@ void JoinRefused(handshake::RefusedJoin const& r, bool host, std::wstring const&
         return;
     }
     Ended(host ? text::W(Id::PlayerCouldntJoin, {other}) : text::W(Id::CouldntJoin), line, kEndedMs, hint, "warn", !host);
+}
+
+void GameBuildRefused() {
+    using M = game_build::Mismatch;
+    using text::Id;
+    M const why = game_build::Current().mismatch;
+    Ended(text::W(Id::CoopCouldntStart), text::W(why == M::Version ? Id::GameVersionUnsupported : why == M::Unread ? Id::GameFileUnread : Id::GameFileDiffers), kEndedMs,
+          text::W(why == M::Version ? Id::SameVersionNeeded : why == M::Unread ? Id::TryRestarting : Id::VerifyGameFiles), "warn");
 }
 
 void BuildsDisagree() {

@@ -10,6 +10,7 @@
 
 #include "core/base/log.hpp"
 #include "core/net/reach.hpp"
+#include "core/session/game_build.hpp"
 #include "core/session/outbox.hpp"
 
 namespace mecoop::handshake {
@@ -118,6 +119,14 @@ void SendIntro(link::Conn peer) {
         static_cast<unsigned>(ours.game), static_cast<unsigned>(ours.gameProtocol), ours.release.c_str(), g_game->BuildText());
 }
 
+}
+
+RefusedJoin GameBuildRefusal(game_build::Mismatch what, uint64_t theirVersion) {
+    using M = game_build::Mismatch;
+    RefusedJoin r;
+    r.kind = what == M::Version ? RefusedJoin::Kind::GameVersion : what == M::Unread ? RefusedJoin::Kind::GameFileUnread : RefusedJoin::Kind::GameFile;
+    r.theirs = game_build::VersionText(theirVersion), r.ours = game_build::VersionText(game_build::Current().version);
+    return r;
 }
 
 RefusedJoin ReleaseRefusal(proto::Intro const* theirs, uint16_t theirProtocol) {
@@ -292,6 +301,7 @@ bool HostConnect(link::Conn conn, uint32_t connectData) {
         return false;
     }
     g_ourDisconnects.erase(conn);
+    link::AnswerOnceDropped(conn, proto::DisconnectData(proto::DisconnectReason::Dropped));
     return true;
 }
 
@@ -331,6 +341,7 @@ Verdict Judge(link::Conn conn, proto::Hello const& hello, bool gameRefuses) {
 
 void PlayerConnect(link::Conn conn) {
     g_ourDisconnects.erase(conn);
+    link::AnswerOnceDropped(conn, proto::DisconnectData(proto::DisconnectReason::Dropped));
     g_host = {};
     if (OurIntro().protocol >= proto::kFirstIntroProtocol) SendIntro(conn);
 }

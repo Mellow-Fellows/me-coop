@@ -76,6 +76,8 @@ struct MECoopLogStats {
 };
 using MECoopLoaderLogStatsFn = bool(MECoopLogFile* file, MECoopLogStats* stats);
 
+using MECoopLoaderCursorFn = bool(void* from, void* to);
+
 #define MECOOP_LOADER_FILE L"MECoopLoader.asi"
 #define MECOOP_LOADER_LOGOPEN "MECoopLoaderLogOpen"
 #define MECOOP_LOADER_LOGTEXT "MECoopLoaderLogText"
@@ -83,6 +85,7 @@ using MECoopLoaderLogStatsFn = bool(MECoopLogFile* file, MECoopLogStats* stats);
 #define MECOOP_LOADER_LOGHOLD "MECoopLoaderLogHold"
 #define MECOOP_LOADER_LOGLIMIT "MECoopLoaderLogLimit"
 #define MECOOP_LOADER_LOGSTATS "MECoopLoaderLogStats"
+#define MECOOP_LOADER_CURSOR "MECoopLoaderCursor"
 #define MECOOP_LOADER_ENTER "MECoopLoaderEnter"
 #define MECOOP_LOADER_LEAVE "MECoopLoaderLeave"
 

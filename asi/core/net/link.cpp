@@ -5,9 +5,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <cstring>
 
 #include "core/base/log.hpp"
+#include "core/net/live_peer.hpp"
 #include "core/net/seal.hpp"
+#include "core/net/signs.hpp"
+
+extern "C" int mecoop_enet_socket_send(ENetSocket socket, ENetAddress const* address, ENetBuffer const* buffers, size_t bufferCount);
 
 namespace mecoop::link {
 
@@ -36,6 +42,7 @@ double NowMs() {
 
 FirstLook g_firstLook = nullptr;
 bool g_cut = false;
+bool g_loseParting = false;
 
 struct Heard {
     ENetHost const* host = nullptr;
@@ -55,11 +62,181 @@ void NoteHeard(ENetHost* host) {
     *slot = {host, host->receivedAddress.host, host->receivedAddress.port, enet_time_get()};
 }
 
+struct Deadline {
+    ENetPeer* peer = nullptr;
+    enet_uint32 connectId = 0;
+    uint32_t limitMs = 0;
+    double servedMs = 0;
+    double silentMs = 0;
+    double heardMs = 0;
+    double heldUntilMs = 0;
+    enet_uint32 calmMs = 0, calmVarianceMs = 0;
+};
+std::vector<Deadline> g_deadlines;
+constexpr double kStepMs = 500;
+constexpr enet_uint32 kNeverMs = 80000000;
+
+void Alive(ENetPeer const* peer) {
+    for (Deadline& d : g_deadlines)
+        if (d.peer == peer) d.silentMs = 0;
+}
+
+ENetPeer const* SenderOf(ENetHost const* host) {
+    enet_uint16 raw = 0;
+    if (host->receivedDataLength < sizeof raw) return nullptr;
+    std::memcpy(&raw, host->receivedData, sizeof raw);
+    raw = ENET_NET_TO_HOST_16(raw);
+    enet_uint16 const id = raw & ~(ENET_PROTOCOL_HEADER_FLAG_MASK | ENET_PROTOCOL_HEADER_SESSION_MASK);
+    if (id >= host->peerCount) return nullptr;
+    ENetPeer const& peer = host->peers[id];
+    bool const its = peer.address.host == host->receivedAddress.host && peer.address.port == host->receivedAddress.port &&
+                     peer.incomingSessionID == (raw & ENET_PROTOCOL_HEADER_SESSION_MASK) >> ENET_PROTOCOL_HEADER_SESSION_SHIFT;
+    return its ? &peer : nullptr;
+}
+
+void AddSilence(ENetHost const* host) {
+    std::erase_if(g_deadlines, [](Deadline const& d) { return d.peer->state == ENET_PEER_STATE_DISCONNECTED || d.peer->connectID != d.connectId; });
+    double const now = NowMs();
+    for (Deadline& d : g_deadlines)
+        if (d.peer->host == host) d.silentMs += std::min(kStepMs, now - d.servedMs), d.servedMs = now;
+}
+
+ENetPeer* Overdue(ENetHost* host) {
+    for (Deadline const& d : g_deadlines) {
+        if (d.peer->host != host || d.silentMs < d.limitMs) continue;
+        ENetPeer* const peer = d.peer;
+        Log("net: nothing from %s for %.0f ms: its connection ends", FormatAddress({peer->address.host, peer->address.port}).c_str(), d.silentMs);
+        host->recalculateBandwidthLimits = 1;
+        enet_peer_reset(peer);
+        return peer;
+    }
+    return nullptr;
+}
+
+constexpr double kStandMs = 1000;
+constexpr double kHoldMs = 1000;
+
+void Stood(ENetPeer const* peer) {
+    double const now = NowMs();
+    for (Deadline& d : g_deadlines) {
+        if (d.peer != peer) continue;
+        if (now - d.heardMs > kStandMs) {
+            if (now >= d.heldUntilMs) d.calmMs = peer->roundTripTime, d.calmVarianceMs = peer->roundTripTimeVariance;
+            d.heldUntilMs = now + kHoldMs;
+        }
+        d.heardMs = now;
+    }
+}
+
+void HoldRoundTrip(ENetHost const* host) {
+    double const now = NowMs();
+    for (Deadline const& d : g_deadlines) {
+        ENetPeer* const peer = d.peer;
+        if (peer->host != host || peer->connectID != d.connectId || now >= d.heldUntilMs || peer->roundTripTime <= d.calmMs) continue;
+        peer->roundTripTime = d.calmMs, peer->roundTripTimeVariance = d.calmVarianceMs;
+        enet_uint32 const timeout = d.calmMs + 4 * d.calmVarianceMs;
+        for (ENetListIterator it = enet_list_begin(&peer->sentReliableCommands); it != enet_list_end(&peer->sentReliableCommands); it = enet_list_next(it)) {
+            auto* const c = reinterpret_cast<ENetOutgoingCommand*>(it);
+            if (c->sendAttempts != 1 || c->roundTripTimeout <= timeout) continue;
+            c->roundTripTimeout = timeout;
+            if (static_cast<int32_t>(c->sentTime + timeout - peer->nextTimeout) < 0) peer->nextTimeout = c->sentTime + timeout;
+        }
+    }
+}
+
+struct Known {
+    ENetHost* host = nullptr;
+    ENetPeer const* peer = nullptr;
+    ENetAddress address{};
+    enet_uint32 data = 0;
+    enet_uint16 theirId = 0, ourId = 0;
+    enet_uint8 theirSession = 0, ourSession = 0;
+    bool answered = false;
+    enet_uint32 answeredMs = 0;
+};
+std::vector<Known> g_known;
+constexpr size_t kMaxDropped = 8;
+constexpr enet_uint32 kAnswerEveryMs = 250;
+
+template <class Which>
+void Forget(Which which) {
+    g_known.erase(std::remove_if(g_known.begin(), g_known.end(), which), g_known.end());
+}
+void ForgetPeer(ENetPeer const* peer) {
+    Forget([=](Known const& k) { return k.peer == peer; });
+}
+
+bool SendDropped(Known const& k) {
+    enet_uint8 bytes[offsetof(ENetProtocolHeader, sentTime) + sizeof(ENetProtocolDisconnect)];
+    enet_uint16 const id = ENET_HOST_TO_NET_16(static_cast<enet_uint16>(k.theirId | k.theirSession << ENET_PROTOCOL_HEADER_SESSION_SHIFT));
+    ENetProtocolDisconnect end{};
+    end.header.command = static_cast<enet_uint8>(int{ENET_PROTOCOL_COMMAND_DISCONNECT} | int{ENET_PROTOCOL_COMMAND_FLAG_UNSEQUENCED});
+    end.header.channelID = 0xFF;
+    end.header.reliableSequenceNumber = ENET_HOST_TO_NET_16(1);
+    end.data = ENET_HOST_TO_NET_32(k.data);
+    std::memcpy(bytes, &id, sizeof id);
+    std::memcpy(bytes + sizeof id, &end, sizeof end);
+    ENetBuffer buffer{};
+    buffer.data = bytes, buffer.dataLength = sizeof bytes;
+    return mecoop_enet_socket_send(k.host->socket, &k.address, &buffer, 1) > 0;
+}
+
+void EndNow(ENetPeer* peer, uint32_t data) {
+    signs::Ended(peer);
+    if (LivePeer(peer->host, peer->address, peer)) {
+        Log("net: an old connection of %s ended without a word: it has a new one", FormatAddress({peer->address.host, peer->address.port}).c_str());
+        enet_peer_reset(peer);
+    } else {
+        enet_peer_disconnect_now(peer, data);
+    }
+}
+
+void MarkDropped(Known k) {
+    ForgetPeer(k.peer);
+    k.peer = nullptr;
+    g_known.push_back(k);
+    auto const dropped = [](Known const& d) { return !d.peer; };
+    if (static_cast<size_t>(std::count_if(g_known.begin(), g_known.end(), dropped)) > kMaxDropped)
+        g_known.erase(std::find_if(g_known.begin(), g_known.end(), dropped));
+}
+
+bool AnswerDropped(ENetHost* host) {
+    if (g_known.empty() || host->receivedDataLength < offsetof(ENetProtocolHeader, sentTime)) return false;
+    enet_uint16 raw = 0;
+    std::memcpy(&raw, host->receivedData, sizeof raw);
+    raw = ENET_NET_TO_HOST_16(raw);
+    enet_uint16 const id = raw & ~(ENET_PROTOCOL_HEADER_FLAG_MASK | ENET_PROTOCOL_HEADER_SESSION_MASK);
+    enet_uint8 const session = (raw & ENET_PROTOCOL_HEADER_SESSION_MASK) >> ENET_PROTOCOL_HEADER_SESSION_SHIFT;
+    if (id >= ENET_PROTOCOL_MAXIMUM_PEER_ID) return false;
+    auto const k = std::find_if(g_known.begin(), g_known.end(), [&](Known const& d) {
+        return !d.peer && d.host == host && d.address.host == host->receivedAddress.host && d.address.port == host->receivedAddress.port &&
+               d.ourId == id && d.ourSession == session;
+    });
+    if (k == g_known.end() || LivePeer(host, host->receivedAddress)) return false;
+    size_t const first = raw & ENET_PROTOCOL_HEADER_FLAG_SENT_TIME ? sizeof(ENetProtocolHeader) : offsetof(ENetProtocolHeader, sentTime);
+    if (host->receivedDataLength > first && (host->receivedData[first] & ENET_PROTOCOL_COMMAND_MASK) == ENET_PROTOCOL_COMMAND_DISCONNECT) return false;
+    enet_uint32 const now = enet_time_get();
+    if (k->answered && now - k->answeredMs < kAnswerEveryMs) return true;
+    bool const sent = SendDropped(*k);
+    if (!k->answered)
+        Log("net: %s still sends on a connection we dropped: told so%s", FormatAddress({k->address.host, k->address.port}).c_str(),
+            sent ? "" : " (WARNING the answer didn't go out)");
+    k->answered = true, k->answeredMs = now;
+    return true;
+}
+
 int ENET_CALLBACK Intercept(ENetHost* host, ENetEvent*) {
     if (g_firstLook && g_firstLook(host)) return 1;
     if (g_cut) return 1;
+    if (ENetPeer const* of = nullptr; signs::Take(host, of)) {
+        Alive(of);
+        return 1;
+    }
     if (seal::Open(host)) return 1;
+    if (AnswerDropped(host)) return 1;
     NoteHeard(host);
+    if (ENetPeer const* const peer = SenderOf(host)) Alive(peer), Stood(peer);
+    signs::Heard(host);
     return 0;
 }
 
@@ -152,6 +329,7 @@ void Close(Host handle, char const* role, uint32_t data, bool silent) {
     if (!h) return;
     if (h == g_listening) g_listening = nullptr;
     if (h == g_connecting) g_connecting = nullptr, g_toHost = nullptr;
+    signs::Closed(h);
     if (silent) return DestroyHost(h);
     enet_host_flush(h);
     for (size_t i = 0; i < h->peerCount; ++i) {
@@ -203,6 +381,7 @@ bool Closing() {
 }
 
 void TellEnd(Host handle, uint32_t data, double waitMs, char const* what) {
+    signs::Hush();
     ENetHost* const h = Access::Of(handle);
     if (!h) return;
     enet_host_flush(h);
@@ -229,6 +408,9 @@ ENetHost* MakeHost(ENetAddress const* address, size_t peers, size_t channels) {
 }
 
 void DestroyHost(ENetHost* host) {
+    Forget([=](Known const& k) { return k.host == host; });
+    std::erase_if(g_deadlines, [=](Deadline const& d) { return d.peer->host == host; });
+    signs::Closed(host);
     seal::Detach(host);
     enet_host_destroy(host);
 }
@@ -263,6 +445,10 @@ bool Cut() {
     return g_cut;
 }
 
+void SetLoseParting(bool on) {
+    g_loseParting = on;
+}
+
 bool Send(Conn conn, uint8_t channel, Delivery delivery, uint8_t const* data, size_t size) {
     ENetPeer* const peer = Access::Peer(conn);
     if (!peer) return false;
@@ -285,15 +471,44 @@ void Flush(Host host) {
 void Disconnect(Conn conn, uint32_t data, When when) {
     ENetPeer* const peer = Access::Peer(conn);
     if (!peer) return;
+    signs::Ended(peer);
+    ForgetPeer(peer);
     switch (when) {
-        case When::Now: enet_peer_disconnect_now(peer, data); break;
+        case When::Now: EndNow(peer, data); break;
         case When::Queued: enet_peer_disconnect(peer, data); break;
         case When::Later: enet_peer_disconnect_later(peer, data); break;
     }
 }
 
-void SetTimeout(Conn conn, uint32_t limit, uint32_t minimumMs, uint32_t maximumMs) {
-    if (ENetPeer* const peer = Access::Peer(conn)) enet_peer_timeout(peer, limit, minimumMs, maximumMs);
+void AnswerOnceDropped(Conn conn, uint32_t data) {
+    ENetPeer const* const peer = Access::Peer(conn);
+    if (!peer || peer->state != ENET_PEER_STATE_CONNECTED) return;
+    Forget([=](Known const& k) {
+        return k.peer == peer || (!k.peer && k.host == peer->host && k.address.host == peer->address.host && k.address.port == peer->address.port);
+    });
+    Known k;
+    k.host = peer->host, k.peer = peer, k.address = peer->address, k.data = data;
+    k.theirId = peer->outgoingPeerID, k.theirSession = peer->outgoingSessionID;
+    k.ourId = peer->incomingPeerID, k.ourSession = peer->incomingSessionID;
+    g_known.push_back(k);
+}
+
+void DropSilent(Conn conn, uint32_t data) {
+    ENetPeer* const peer = Access::Peer(conn);
+    if (!peer) return;
+    auto const k = std::find_if(g_known.begin(), g_known.end(), [=](Known const& c) { return c.peer == peer; });
+    if (k != g_known.end()) MarkDropped(*k);
+    EndNow(peer, data);
+}
+
+void SetDeadline(Conn conn, uint32_t limitMs) {
+    ENetPeer* const peer = Access::Peer(conn);
+    if (!peer || peer->state == ENET_PEER_STATE_DISCONNECTED) return;
+    enet_peer_timeout(peer, 0, kNeverMs, kNeverMs);
+    auto const its = std::find_if(g_deadlines.begin(), g_deadlines.end(), [=](Deadline const& d) { return d.peer == peer; });
+    Deadline& d = its != g_deadlines.end() ? *its : g_deadlines.emplace_back();
+    if (d.peer != peer || d.connectId != peer->connectID) d = {.peer = peer, .connectId = peer->connectID, .servedMs = NowMs(), .heardMs = NowMs()};
+    d.limitMs = limitMs;
 }
 
 void SetThrottleDeceleration(Conn conn, uint32_t deceleration) {
@@ -331,15 +546,33 @@ int Service(Host handle, Event& out, uint32_t waitMs) {
     ENetHost* const host = Access::Of(handle);
     if (!host) return 0;
     ENetEvent e{};
-    int const got = enet_host_service(host, &e, waitMs);
-    if (got <= 0) return got;
+    signs::Served(host);
+    AddSilence(host);
+    int got = enet_host_service(host, &e, waitMs);
+    HoldRoundTrip(host);
+    if (got < 0) return got;
+    if (!got) {
+        ENetPeer* const over = Overdue(host);
+        if (!over) return 0;
+        e = {}, e.type = ENET_EVENT_TYPE_DISCONNECT, e.peer = over, got = 1;
+    }
     out.peer = Access::MakeConn(e.peer);
     out.channelID = e.channelID;
     out.data = e.data;
     switch (e.type) {
-        case ENET_EVENT_TYPE_CONNECT: out.type = EventType::Connect; break;
+        case ENET_EVENT_TYPE_CONNECT: out.type = EventType::Connect, signs::Connected(e.peer); break;
         case ENET_EVENT_TYPE_RECEIVE: out.type = EventType::Receive, Access::Raw(out.packet) = e.packet; break;
-        case ENET_EVENT_TYPE_DISCONNECT: out.type = EventType::Disconnect; break;
+        case ENET_EVENT_TYPE_DISCONNECT:
+            out.type = EventType::Disconnect;
+            signs::Ended(e.peer);
+            if (auto const k = std::find_if(g_known.begin(), g_known.end(), [&](Known const& c) { return c.peer == e.peer; });
+                !e.data && k != g_known.end()) {
+                Known const dropped = *k;
+                MarkDropped(dropped);
+                if (!g_cut && !g_loseParting && !LivePeer(dropped.host, dropped.address) && SendDropped(dropped)) Log("net: the deadline dropped %s: told so once", FormatAddress({dropped.address.host, dropped.address.port}).c_str());
+            }
+            ForgetPeer(e.peer);
+            break;
         default: out.type = EventType::None; break;
     }
     return got;
@@ -379,15 +612,6 @@ Host HostOf(Conn conn) {
 uint32_t RoundTripMs(Conn conn) {
     ENetPeer const* const peer = Access::Peer(conn);
     return peer ? peer->roundTripTime : 0;
-}
-
-RoundTrip RoundTripOf(Conn conn) {
-    ENetPeer const* const peer = Access::Peer(conn);
-    return peer ? RoundTrip{peer->roundTripTime, peer->roundTripTimeVariance} : RoundTrip{};
-}
-
-void SetRoundTrip(Conn conn, RoundTrip const& trip) {
-    if (ENetPeer* const peer = Access::Peer(conn)) peer->roundTripTime = trip.ms, peer->roundTripTimeVariance = trip.varianceMs;
 }
 
 uint32_t Throttle(Conn conn) {

@@ -3,6 +3,7 @@
 // See LICENSE.md.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -22,5 +23,10 @@ bool Datagrams(_ENetHost* host, _ENetAddress const& address, uint32_t* out, uint
 void Detach(_ENetHost* host);
 int Open(_ENetHost* host);
 bool PairSecret(_ENetHost* host, _ENetAddress const& address, uint8_t (&out)[32]);
+
+constexpr size_t kSignTag = 16;
+bool SignKeys(_ENetHost* host, _ENetAddress const& address, uint32_t connectId, uint8_t (&tx)[32], uint8_t (&rx)[32]);
+void SignTag(uint8_t const (&key)[32], uint8_t const* bytes, size_t size, uint8_t* tag);
+bool SignTagFits(uint8_t const (&key)[32], uint8_t const* bytes, size_t size, uint8_t const* tag);
 
 }

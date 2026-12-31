@@ -32,6 +32,7 @@ void EqualAt(uint32_t check, uint32_t parts);
 void SaveLoaded();
 void NewWorld();
 void FirstCheck(bool equal);
+void StandsStill(double now, bool inHostWorld, bool saveComing, bool cantGoOn, bool unmarkedToo = false);
 bool RepeatKnown();
 void ForgetRepeats();
 void Reset();

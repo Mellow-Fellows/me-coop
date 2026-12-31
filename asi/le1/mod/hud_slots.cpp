@@ -87,9 +87,7 @@ struct MedigelDraw {
     void* movie = nullptr;
 };
 MedigelDraw g_medigelDraw;
-void* g_readyMovie = nullptr;
-constexpr char kReadyToken[] = "_root.mecoopHudSlotsReady";
-double const g_readyToken = static_cast<double>(GetTickCount64() % 1000000000ull) + 1;
+flash::MovieMark g_ready{"_root.mecoopHudSlotsReady"};
 bool g_medigelDiffered = false;
 bool g_testNoFill = false;
 
@@ -103,7 +101,7 @@ bool MedigelText(int type, int count, std::string* out) {
 void ExpectMedigel(UBioSFHandler_HUD* hud, int type, int count) {
     if (hud != menu_lock::HudHandler()) return;
     g_medigelDraw.movie = flash::Movie::Of(hud->oPanel).Raw();
-    g_medigelDraw.expected = g_medigelDraw.movie && g_medigelDraw.movie == g_readyMovie && MedigelText(type, count, &g_medigelDraw.text);
+    g_medigelDraw.expected = g_medigelDraw.movie && g_medigelDraw.movie == g_ready.Raw() && MedigelText(type, count, &g_medigelDraw.text);
 }
 constexpr char const* kMedigelText = "TeamBG.firstAid.equipMC.textMC.textBox.text";
 
@@ -274,9 +272,9 @@ uintptr_t CallTarget(uintptr_t base, CallSite const& c) {
 void FrameStart() {
     if (!net::ClientInSession()) return;
     flash::Movie const movie = menu_lock::HudMovie();
-    if (!movie || (movie.Raw() == g_readyMovie && movie.Number(kReadyToken, -1) == g_readyToken)) return;
-    if (movie.Raw() == g_readyMovie) g_readyMovie = nullptr, g_medigelDraw = {};
-    if (movie.Defined("UpdateCustomButtons")) movie.Set(kReadyToken, flash::Value(g_readyToken)), g_readyMovie = movie.Raw();
+    if (!movie || g_ready.On(movie)) return;
+    if (movie.Raw() == g_ready.Raw()) g_ready.Forget(), g_medigelDraw = {};
+    if (movie.Defined("UpdateCustomButtons")) (void)g_ready.Put(movie);
 }
 
 int ShepardRole() {
@@ -296,7 +294,7 @@ int RoleOf(APawn* pawn) {
 }
 
 void OnMapLoadEntry() {
-    g_medigelDraw = {}, g_readyMovie = nullptr;
+    g_medigelDraw = {}, g_ready.Forget();
     if (g_testNoFill) g_testNoFill = false, Log("hud test: our medi-gel fill back at the map load");
 }
 
@@ -363,7 +361,7 @@ bool Install() {
     }
     g_roles = {};
     g_button = Button::Unknown;
-    g_medigelDraw = {}, g_readyMovie = nullptr, g_medigelDiffered = false, g_testNoFill = false;
+    g_medigelDraw = {}, g_ready.Forget(), g_medigelDiffered = false, g_testNoFill = false;
     g_installed = true;
     Log("hud: the sift, the face, the medi-gel button and the %zu page natives hooked", kPages);
     return true;

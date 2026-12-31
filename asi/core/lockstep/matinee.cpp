@@ -75,6 +75,8 @@ struct Track {
     bool dry = false;
     mecoop::ObjRef<> level;
     bool outside = false;
+    bool taken = false;
+    bool takenLogged = false;
     bool waited = false;
     std::vector<Body> bodies;
     std::vector<float> keys;
@@ -109,7 +111,7 @@ bool WriteSlot(void** slot, void* fn) {
 }
 
 bool Splits(USeqAct_Interp* op) {
-    return op->InterpData && op->InterpData->InterpLength > 0 && op->PlayRate > 0;
+    return op->InterpData && op->InterpData->InterpLength > 0;
 }
 
 void OwesNothing(Track& t) {
@@ -196,32 +198,35 @@ bool InWorld(Track const& t, std::vector<UObject*> const& attached) {
     return t.level.Held() && std::find(attached.begin(), attached.end(), t.level.Raw()) != attached.end();
 }
 
-float Advance(float position, float deltaTime, float rate, float length, bool reverse, bool looping, int* wraps, bool* ended) {
-    float d = deltaTime * rate;
-    float n;
-    *wraps = 0, *ended = false;
-    if (!reverse) {
-        n = d + position;
-        if (n > length) {
-            if (looping) {
-                do n -= length, ++*wraps;
-                while (n > length);
-            } else {
-                n = length, *ended = true;
-            }
-        }
-    } else {
-        n = position - d;
-        if (!(n >= 0)) {
-            if (looping) {
-                do n += length, ++*wraps;
-                while (n < 0);
-            } else {
-                n = 0, *ended = true;
-            }
-        }
+std::vector<USequence*> g_hostNested;
+std::vector<UObject*> g_hostLevels;
+
+bool HostHas(UObject* level) {
+    return std::find(g_hostLevels.begin(), g_hostLevels.end(), level) != g_hostLevels.end();
+}
+
+bool UnderReference(UObject* op) {
+    for (UObject* o = op->Outer; o && !o->IsA(ULevel::StaticClass()); o = o->Outer)
+        if (o->IsA(USequenceReference::StaticClass())) return true;
+    return false;
+}
+
+void HostsLevels(USequence* root, std::vector<USequence*> const& hosts) {
+    if (hosts == g_hostNested) return;
+    std::vector<UObject*> now;
+    auto const add = [&](UObject* level) {
+        if (level && std::find(now.begin(), now.end(), level) == now.end()) now.push_back(level);
+    };
+    add(LevelOf(root));
+    for (USequence* s : hosts) add(LevelOf(s));
+    for (auto& [op, t] : g_tracks) {
+        if (!t.level.Held() || !t.self.Held()) continue;
+        UObject* const level = t.level.Raw();
+        bool const named = std::find(now.begin(), now.end(), level) != now.end();
+        if (named) t.taken = t.takenLogged = false;
+        else if (HostHas(level) && !UnderReference(op)) t.taken = true;
     }
-    return n;
+    g_hostNested = hosts, g_hostLevels = std::move(now);
 }
 
 void HostsDryRun(USeqAct_Interp* op, Track const& t) {
@@ -295,16 +300,16 @@ void PictureStep(USeqAct_Interp* op, float deltaTime) {
     ++g_counts.pictureSteps;
 }
 
-void PictureJump(USeqAct_Interp* op, float to) {
+void PictureJump(USeqAct_Interp* op, float to, bool jump = true) {
     Kept k = Keep(op);
     USeqAct_Interp* const outer = std::exchange(g_picture, op);
     {
         InTrack work(op);
-        g_updateInterp(op, to, 0, 1);
+        g_updateInterp(op, to, 0, jump ? 1 : 0);
     }
     g_picture = outer;
     PutBack(op, k);
-    ++g_counts.jumps;
+    ++(jump ? g_counts.jumps : g_counts.pictureSteps);
 }
 
 void SkippedNodeRule(USeqAct_Interp* op, Track& t) {
@@ -338,7 +343,7 @@ void ControlStep(Control& c, float deltaTime, uint32_t preview) {
     float length = op->InterpData->InterpLength;
     int wraps = 0;
     bool ended = false;
-    float n = Advance(position, deltaTime, op->PlayRate, length, op->bReversePlayback, op->bLooping, &wraps, &ended);
+    float n = picturerule::Advance(position, deltaTime, op->PlayRate, length, op->bReversePlayback, op->bLooping, &wraps, &ended);
     c.stepped = true;
     ++g_counts.controlSteps;
     Track& t = *c.track;
@@ -363,9 +368,12 @@ bool OwnRestartJump(USeqAct_Interp* op, uintptr_t caller) {
     auto it = g_tracks.find(op);
     if (it == g_tracks.end() || !Current(it->second, op) || !lockstep::Driven()) return false;
     if (caller == kPlayJumpReturnRva) {
-        void* frames[3];
+        void* frames[6];
         uintptr_t const exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-        if (RtlCaptureStackBackTrace(1, 2, frames, nullptr) < 2 || reinterpret_cast<uintptr_t>(frames[1]) - exe != kRestartPlayReturnRva) return false;
+        USHORT const n = RtlCaptureStackBackTrace(0, 6, frames, nullptr);
+        USHORT play = 0;
+        while (play < n && reinterpret_cast<uintptr_t>(frames[play]) - exe != kPlayJumpReturnRva) ++play;
+        if (play + 1 >= n || reinterpret_cast<uintptr_t>(frames[play + 1]) - exe != kRestartPlayReturnRva) return false;
     }
     if (it->second.restartsSkipped++ == 0)
         Log("matinee: B's own loading screen's restart of %s skipped (its %s): the host's comes as its item", it->second.path.c_str(),
@@ -488,6 +496,11 @@ void StepPicture(USeqAct_Interp* op, Track& t, float deltaSeconds) {
         Level(t, op, op->Position);
         return;
     }
+    if (!(rate > 0)) {
+        if (t.picture != t.control) PictureJump(op, t.control, t.pictureLoops != t.controlLoops);
+        Level(t, op, op->Position);
+        return;
+    }
     float arg = 0;
     int wraps = 0;
     bool ended = false, corrected = false, held = false;
@@ -510,7 +523,7 @@ void StepPicture(USeqAct_Interp* op, Track& t, float deltaSeconds) {
         }
         arg = static_cast<float>(step / rate);
         while (arg > 0) {
-            float n = Advance(t.picture, arg, rate, length, reverse, false, &wraps, &ended);
+            float n = picturerule::Advance(t.picture, arg, rate, length, reverse, false, &wraps, &ended);
             if (!ended && (reverse ? n >= hold : n <= hold)) break;
             arg = std::nextafter(arg, 0.0f);
         }
@@ -521,7 +534,7 @@ void StepPicture(USeqAct_Interp* op, Track& t, float deltaSeconds) {
         if (stop >= 0) want = stop;
         arg = static_cast<float>((want - from) / rate);
         while (arg > 0) {
-            float n = Advance(t.picture, arg, rate, length, reverse, true, &wraps, &ended);
+            float n = picturerule::Advance(t.picture, arg, rate, length, reverse, true, &wraps, &ended);
             if (stop < 0 || Progress(n, t.pictureLoops + wraps, length, reverse) < stop) break;
             arg = std::nextafter(arg, 0.0f);
         }
@@ -554,6 +567,11 @@ bool RunsDry(UObject const* matinee) {
     return op->m_bBioIsUnderLoadingScreen && op->bBioDryRunRequired;
 }
 
+Track* TakenRun(USeqAct_Interp* op) {
+    auto const it = g_tracks.find(op);
+    return it != g_tracks.end() && it->second.taken && Current(it->second, op) ? &it->second : nullptr;
+}
+
 bool SplitOnPlayerTwo(UObject* o) {
     if (!o || !o->IsA(USeqAct_Interp::StaticClass()) || !kismet::IsLevelKismet(o)) return false;
     return Splits(static_cast<USeqAct_Interp*>(o));
@@ -565,11 +583,23 @@ TrackWork const* InTrackWork() {
 
 uint32_t ControlUpdate(USequenceOp* o, float deltaTime, UpdateFn original) {
     auto* op = static_cast<USeqAct_Interp*>(o);
+    if (Track* t = TakenRun(op)) {
+        if (op->InterpData && !std::exchange(t->takenLogged, true))
+            Log("matinee: %s: its level has left the host's world: no step of it from %.4f on", t->path.c_str(), t->control);
+        t->updateFrom = op->Position = t->control;
+        staged::RunOver(op);
+        UInterpData* const data = std::exchange(op->InterpData, nullptr);
+        uint32_t const done = original(o, deltaTime);
+        op->InterpData = data;
+        Level(*t, op, op->Position);
+        t->done = done != 0;
+        return done;
+    }
     if (!SplitOnPlayerTwo(op)) {
         auto it = g_tracks.find(op);
         if (it == g_tracks.end() || !Current(it->second, op)) return original(o, deltaTime);
         op->Position = it->second.control;
-        Log("matinee: %s isn't split any more (rate %.3f): native from the control's position", it->second.path.c_str(), op->PlayRate);
+        Log("matinee: %s isn't split any more (its data is gone or has no length): native from the control's position", it->second.path.c_str());
         g_tracks.erase(it);
         staged::RunOver(op);
         return original(o, deltaTime);
@@ -638,7 +668,7 @@ void StepPictures(float deltaSeconds, UObject* root) {
             it = g_tracks.erase(it);
             continue;
         }
-        t.outside = !InWorld(t, attached);
+        t.outside = t.taken || !InWorld(t, attached);
         if (t.outside) {
             staged::RunOver(op);
             if (!t.waited && t.level.Held() && op->bActive && op->bIsPlaying && !op->bPaused) {
@@ -769,7 +799,8 @@ void ReplayHostTick(USeqAct_Interp* op, Track& t) {
     t.replayLogged = true;
 }
 
-void BeginUnit(float hostLastDelta) {
+void BeginUnit(float hostLastDelta, USequence* root, std::vector<USequence*> const& hosts) {
+    HostsLevels(root, hosts);
     g_unitDelta = hostLastDelta, g_unitBetweenPasses = false;
     for (auto& [op, t] : g_tracks) t.host.Unit(t.control), LookAtBodies(t);
 }
@@ -778,12 +809,44 @@ void BetweenPasses() {
     g_unitBetweenPasses = true;
 }
 
-void BeforeDeActivated(UObject* o) {
-    if (!o->IsA(USeqAct_Interp::StaticClass())) return;
+bool BeforeDeActivated(UObject* o) {
+    if (!o->IsA(USeqAct_Interp::StaticClass())) return true;
     auto* op = static_cast<USeqAct_Interp*>(o);
+    if (TakenRun(op)) return false;
     auto it = g_tracks.find(op);
-    if (it == g_tracks.end() || !Current(it->second, op) || !Splits(op)) return;
+    if (it == g_tracks.end() || !Current(it->second, op) || !Splits(op)) return true;
     ReplayHostTick(op, it->second);
+    return true;
+}
+
+struct Spared {
+    USequence* sequence;
+    unsigned at;
+    USequenceObject* op;
+};
+std::vector<Spared> g_spared;
+
+void BeforeLevelLeaves(UObject* level) {
+    AfterLevelLeft();
+    if (!level || g_hostLevels.empty() || HostHas(level)) return;
+    for (auto& [o, t] : g_tracks) {
+        if (!t.self.Held() || !t.level.Is(level) || t.taken) continue;
+        auto* op = static_cast<USeqAct_Interp*>(o);
+        USequence* const parent = op->ParentSequence;
+        if (!parent || !op->bIsPlaying || !Current(t, op) || UnderReference(op)) continue;
+        auto& objects = parent->SequenceObjects;
+        for (unsigned k = 0; k < objects.Count(); ++k)
+            if (objects.GetData()[k] == op) {
+                objects.GetData()[k] = nullptr;
+                g_spared.push_back({parent, k, op});
+                Log("matinee: %s: begun after its level left the host's world: keeps its data as its level leaves ours (at %.4f)", t.path.c_str(), t.control);
+            }
+    }
+}
+
+void AfterLevelLeft() {
+    for (Spared const& s : g_spared) s.sequence->SequenceObjects.GetData()[s.at] = s.op;
+    g_spared.clear();
 }
 
 void Reset(char const* why) {
@@ -795,7 +858,7 @@ void Reset(char const* why) {
             static_cast<unsigned long long>(g_counts.jumps), static_cast<unsigned long long>(g_counts.foreign),
             static_cast<unsigned long long>(g_counts.natives), static_cast<unsigned long long>(g_counts.ends));
     PayBodies();
-    g_tracks.clear();
+    g_tracks.clear(), g_hostNested.clear(), g_hostLevels.clear();
     staged::Reset();
     g_counts = {}, g_walkLines = 0, g_hostLines = 0, g_dryLines = 0, g_waitLines = 0;
 }
@@ -877,7 +940,7 @@ void Uninstall() {
     g_vtable = nullptr;
     g_step = nullptr;
     PayBodies();
-    g_tracks.clear();
+    g_tracks.clear(), g_hostNested.clear(), g_hostLevels.clear();
 }
 
 void Command(std::string const&  ) {

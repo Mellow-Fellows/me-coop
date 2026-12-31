@@ -32,6 +32,7 @@ void OnMapLoad();
 void OnMoveToArea();
 void BeforeSave(char const* why);
 void HostPassEnded(bool turnedPlayersOnly);
+void HostTutorialBox();
 
 bool OwnScreenUp();
 

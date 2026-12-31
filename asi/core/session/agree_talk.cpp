@@ -21,6 +21,7 @@
 #include "core/session/agree_game.hpp"
 #include "core/session/agreement.hpp"
 #include "core/session/names.hpp"
+#include "core/ui/owncolour.hpp"
 #include "core/ui/wheellook.hpp"
 
 using namespace mecoop;
@@ -630,6 +631,7 @@ void TestHideWheel(bool on) {
 void ShowTalk(Role side) {
     g_line.clear();
     wheellook::Look look;
+    look.ownRgb = owncolour::Now();
     if (side == Role::Host && g_h.keyed && g_host.partnerIn) {
         Other const* first = PartnerOther();
         bool const wheel = g_h.wheel && !(first && first->talk.out && StepSlots().empty());

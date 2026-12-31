@@ -37,6 +37,7 @@ constexpr float kFar = std::numeric_limits<float>::max();
 struct {
     UFunction *bar = nullptr, *visible = nullptr, *text = nullptr, *color = nullptr, *pulsing = nullptr;
     UFunction *miniGame = nullptr, *crouch = nullptr, *key = nullptr;
+    UFunction *playSound = nullptr, *stopSound = nullptr;
 } g_f;
 
 int Us() {
@@ -94,6 +95,14 @@ struct Field {
     float ours = kFar;
     bool byUs = false;
     int shown = -1;
+    ObjRef<USeqAct_PlaySound> alarm;
+    bool taken = false;
+    ObjRef<AActor> levelsPlace;
+    bool levelSafe = true;
+    bool over = false;
+    bool runs = false;
+    bool warned = false;
+    ObjRef<AActor> soundsAt;
 };
 std::vector<Field> g_fields;
 struct Known {
@@ -118,6 +127,31 @@ bool Distances(USequence* top, Field& f) {
     for (auto const& [s, v] : limits)
         if (v.size() == 2 && v[0] != v[1]) return f.deadly = std::min(v[0], v[1]), f.safe = std::max(v[0], v[1]), true;
     return false;
+}
+
+USeqAct_PlaySound* AlarmOf(USequence* top) {
+    std::unordered_map<USequenceOp*, unsigned> inputs;
+    std::vector<USeqAct_PlaySound*> sounds;
+    EachUnder(top, [&](USequenceObject* o) {
+        if (!o->IsA(USequenceOp::StaticClass())) return;
+        auto* const op = static_cast<USequenceOp*>(o);
+        for (unsigned i = 0; i < op->OutputLinks.Count(); ++i)
+            for (unsigned k = 0; k < op->OutputLinks.GetData()[i].Links.Count(); ++k) {
+                auto const& link = op->OutputLinks.GetData()[i].Links.GetData()[k];
+                if (link.LinkedOp && link.InputLinkIdx >= 0 && link.InputLinkIdx < 32) inputs[link.LinkedOp] |= 1u << link.InputLinkIdx;
+            }
+        if (!o->IsA(USeqAct_PlaySound::StaticClass()) || !static_cast<USeqAct_PlaySound*>(o)->PlaySound) return;
+        if (USequenceVariable* const at = Var(op, L"Target"); at && at->IsA(USeqVar_Player::StaticClass())) sounds.push_back(static_cast<USeqAct_PlaySound*>(o));
+    });
+    USeqAct_PlaySound* found = nullptr;
+    unsigned count = 0;
+    for (USeqAct_PlaySound* const s : sounds) {
+        bool used = (inputs[s] & 3) == 3;
+        for (USequence* in = s->ParentSequence; used && in && in != top; in = in->ParentSequence) used = inputs[in] != 0;
+        if (used) found = s, ++count;
+    }
+    if (count > 1) Log("own steps: %s has %u warning sounds on the player: left as the game's own", kismet::PathOf(top).c_str(), count);
+    return count == 1 ? found : nullptr;
 }
 
 int FieldOfSequence(USequence* s) {
@@ -147,6 +181,8 @@ int FieldOfSequence(USequence* s) {
         return -1;
     }
     Log("own steps: a mine field: %s (deadly at %.0f, safe from %.0f), entered through %s", kismet::PathOf(s).c_str(), f.deadly, f.safe, kismet::PathOf(touch->Originator).c_str());
+    f.alarm = AlarmOf(s);
+    if (USeqAct_PlaySound* const alarm = f.alarm.Get()) Log("own steps: its warning sound: %s", kismet::PathOf(alarm).c_str());
     g_fields.push_back(f);
     return g_fieldOf[s].field = static_cast<int>(g_fields.size()) - 1;
 }
@@ -191,6 +227,11 @@ void Measured(Field& f, USeqAct_GetDistance* op) {
     if (USequenceVariable* const v = Var(op, L"Distance"); v && v->IsA(USeqVar_Float::StaticClass())) static_cast<USeqVar_Float*>(v)->FloatValue = d;
 }
 
+bool Listed(USeqEvent_Touch* touch, AActor* shepard) {
+    AActor** const list = touch->TouchedList.GetData();
+    return std::find(list, list + touch->TouchedList.Count(), shepard) != list + touch->TouchedList.Count();
+}
+
 void FieldTick() {
     std::vector<APawn*> const players = net::PlayersCompanions();
     for (APawn* p : players)
@@ -210,11 +251,12 @@ void FieldTick() {
         AActor* const volume = f.volume.Get();
         USeqEvent_Touch* const touch = f.touch.Get();
         if (!volume || !touch || !shepard) continue;
-        if (In(shepard, volume)) {
+        bool const shepardIn = In(shepard, volume);
+        if (shepardIn && Listed(touch, shepard)) {
             f.byUs = false;
             continue;
         }
-        bool const inside = std::any_of(players.begin(), players.end(), [&](APawn* p) { return In(p, volume); });
+        bool const inside = (shepardIn && (f.byUs || !players.empty())) || std::any_of(players.begin(), players.end(), [&](APawn* p) { return In(p, volume); });
         if (inside == f.byUs) continue;
         bool done = false;
         if (inside) {
@@ -225,7 +267,11 @@ void FieldTick() {
             CallFunction(touch, L"CheckTouchActivate", &p, true);
             touch->bForceOverlapping = overlap;
             done = p.ReturnValue;
+            AActor** const list = touch->TouchedList.GetData();
+            unsigned const count = touch->TouchedList.Count();
+            if (done) touch->TouchedList.Resize(static_cast<unsigned>(std::remove(list, list + count, static_cast<AActor*>(shepard)) - list));
         } else {
+            if (!Listed(touch, shepard)) touch->TouchedList.Add(shepard);
             USeqEvent_Touch_execCheckUnTouchActivate_Parms p;
             p.InOriginator = volume, p.InInstigator = shepard;
             CallFunction(touch, L"CheckUnTouchActivate", &p, true);
@@ -237,12 +283,85 @@ void FieldTick() {
     }
 }
 
+bool Measures() {
+    return OurPawn() && (net::ClientInSession() || !net::PlayersCompanions().empty());
+}
+
+void SoundRound(Field& f, float ours, int levels) {
+    if (!f.taken && (net::ClientInSession() || net::IsHost()) && f.alarm.Get()) {
+        f.taken = true;
+        USeqAct_PlaySound* const step = f.alarm.Get();
+        UObject* const at = step->bActive && step->Targets.Count() ? step->Targets.GetData()[0] : nullptr;
+        if (at && at->IsA(AActor::StaticClass())) f.levelsPlace = static_cast<AActor*>(at), f.soundsAt = static_cast<AActor*>(at);
+    }
+    f.runs = true;
+    f.levelSafe = levels <= 0;
+    if (f.levelSafe) f.over = false;
+    if (ours == kFar) return;
+    if (ours >= f.safe) f.warned = false;
+    else if (ours > f.deadly) f.warned = true;
+}
+
+void BarHidden(UBioSeqAct_DUISetElementVisible* step) {
+    if (step->bVisible) return;
+    if (Field* const f = FieldOf(step)) f->runs = false;
+}
+
+bool LevelsSound(UStruct* f, FFrame* stack) {
+    UObject* op = nullptr;
+    rec::Slot slot = rec::Slot::Update;
+    uint32_t j = 0;
+    if (g_fields.empty() || !stack->Locals || !rec::CurrentCall(&op, &slot, &j)) return false;
+    for (Field& field : g_fields) {
+        if (!field.taken || !field.alarm.Is(static_cast<USeqAct_PlaySound*>(op))) continue;
+        if (f == g_f.playSound) {
+            field.levelsPlace = reinterpret_cast<APlayerController_eventKismet_ClientPlaySound_Parms const*>(stack->Locals)->SourceActor;
+            field.over = false;
+        } else {
+            field.levelsPlace = nullptr;
+            field.over = !field.levelSafe;
+        }
+        return true;
+    }
+    return false;
+}
+
+void SoundTick(Field& f) {
+    USeqAct_PlaySound* const step = f.taken ? f.alarm.Get() : nullptr;
+    APlayerController* const pc = LocalPlayerController();
+    if (!step || !pc) return;
+    AActor* at = f.levelsPlace.Get();
+    if (Measures()) {
+        APawn* const us = OurPawn();
+        if (!In(us, f.volume.Get())) f.warned = false;
+        at = f.warned && !f.over ? us : nullptr;
+    }
+    if (!f.runs) at = nullptr;
+    AActor* const was = f.soundsAt.Get();
+    if (at == was) return;
+    if (was) {
+        APlayerController_eventKismet_ClientStopSound_Parms p;
+        p.ASound = step->PlaySound, p.SourceActor = was, p.FadeOutTime = step->FadeOutTime;
+        CallFunction(pc, L"Kismet_ClientStopSound", &p, true);
+    }
+    if (at) {
+        APlayerController_eventKismet_ClientPlaySound_Parms p;
+        p.ASound = step->PlaySound, p.SourceActor = at, p.VolumeMultiplier = step->VolumeMultiplier, p.PitchMultiplier = step->PitchMultiplier;
+        p.FadeInTime = step->FadeInTime, p.bSuppressSubtitles = step->bSuppressSubtitles;
+        CallFunction(pc, L"Kismet_ClientPlaySound", &p, true);
+    }
+    f.soundsAt = at;
+    if (at) Log("own steps: the mine field's warning sounds at %s", kismet::PathOf(at).c_str());
+    else Log("own steps: the mine field's warning stops here");
+}
+
 bool OwnBar(UBioSeqAct_DUISetBarFillPercent* step) {
     Field* const f = FieldOf(step);
     if (!f) return false;
     float const ours = f->ours;
     f->ours = f->nearest = kFar;
-    if (!OurPawn() || (!net::ClientInSession() && net::PlayersCompanions().empty())) return false;
+    SoundRound(*f, ours, step->nPercent);
+    if (!Measures()) return false;
     float const share = (f->safe - ours) / (f->safe - f->deadly);
     int const percent = static_cast<int>(100.0f * std::clamp(share, 0.0f, 1.0f));
     if (percent != f->shown && (percent == 0 || percent == 100 || f->shown <= 0))
@@ -343,8 +462,10 @@ bool Install() {
     g_f.miniGame = find(L"Function SFXGame.BioSeqAct_MiniGame.Activated");
     g_f.crouch = find(L"Function SFXGame.BioSeqAct_Crouch.Activated");
     g_f.key = find(L"Function SFXGame.BioSFHandler_DesignerUI.MiniGameInput");
-    bool const all = g_f.bar && g_f.visible && g_f.text && g_f.color && g_f.pulsing && g_f.miniGame && g_f.crouch && g_f.key;
-    if (!all) Log("own steps: WARNING a designer step's script isn't found: a mine field's bar and a timed task can't be one player's");
+    g_f.playSound = find(L"Function Engine.PlayerController.Kismet_ClientPlaySound");
+    g_f.stopSound = find(L"Function Engine.PlayerController.Kismet_ClientStopSound");
+    bool const all = g_f.playSound && g_f.stopSound && g_f.bar && g_f.visible && g_f.text && g_f.color && g_f.pulsing && g_f.miniGame && g_f.crouch && g_f.key;
+    if (!all) Log("own steps: WARNING a designer step's script isn't found: a mine field's bar and sound and a timed task can't be one player's");
     return all;
 }
 
@@ -356,6 +477,7 @@ void NewWorld() {
 }
 
 void FrameStart() {
+    for (Field& f : g_fields) SoundTick(f);
     if (net::ClientInSession()) g_hosted = false;
     else if (net::IsHost()) g_hosted = true;
     if (!g_hosted) return;
@@ -413,9 +535,11 @@ bool PlaysHere(UObject* miniGame) {
 bool ScriptOverride(UObject* self, FFrame* stack, void*) {
     auto* const f = stack->Node;
     if (!f || !g_f.key) return false;
+    if (f == g_f.playSound || f == g_f.stopSound) return LevelsSound(f, stack);
     if (f == g_f.miniGame) return MiniGameStep(static_cast<USequenceOp*>(self)) && !net::ClientInSession();
     if (f == g_f.bar || f == g_f.visible || f == g_f.text || f == g_f.color || f == g_f.pulsing) {
         if (Task const* const t = TaskOf(static_cast<USequenceOp*>(self)->ParentSequence)) return t->slot != Us();
+        if (f == g_f.visible) BarHidden(static_cast<UBioSeqAct_DUISetElementVisible*>(self));
         return f == g_f.bar && !g_drawing && OwnBar(static_cast<UBioSeqAct_DUISetBarFillPercent*>(self));
     }
     if (f == g_f.crouch) {

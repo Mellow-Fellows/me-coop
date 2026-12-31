@@ -68,10 +68,11 @@ struct Hit {
     uint32_t n = 0;
     float amount = 0;
     float health = 0, shield = 0;
-    float force = 0;
     float momentum[3] = {};
     bool killed = false;
     bool deathAnim = false;
+    bool knockedDown = false;
+    bool cleared = false;
     uint32_t instigatorId = 0;
     float location[3] = {};
     int32_t hitItem = 0;
@@ -83,6 +84,15 @@ struct Hit {
 struct PlaceableSet {
     ObjectName placeable;
     bool taken = false, completed = false;
+};
+
+struct Knockdown {
+    ObjectName pawn;
+    uint32_t n = 0;
+    float momentum[3] = {};
+    float place[3] = {};
+    bool fell = true;
+    bool cleared = false;
 };
 
 enum class UiCloseKind : uint8_t { GalaxyMap, MapConfirm, MessageStep, Tutorial, PartyConfirm };
@@ -124,7 +134,7 @@ enum class MenuCall : uint8_t {
     ShowCodexGui, Codex, CodexSelect, CodexView, ShowMapGui, AreaMap, AreaMapView, AreaMapReturn,
     Inventory, XMods, Loot, InventorySort, InventoryJunk, InventoryMovie, InventoryBox, InventoryRebuild, LootScreen, LootSection,
     ShopScreen, ShopSection, Shop, ShopMovie, ShopRebuild, LockerScreen, LootOpen, LootRun, LootClose, SpecializationScreen, Specialization,
-    CrateList, HackClose, CarSeats,
+    CrateList, HackClose, CarSeats, TutorialBox, TutorialAnswer,
 };
 constexpr uint8_t kCarSeatsHandover = 16;
 inline uint8_t CarSeatsValue(int driver, int gunner, bool handover, int from) {
@@ -270,6 +280,10 @@ inline char const* MenuCallName(MenuCall c) {
            : c == MenuCall::SpecializationScreen ? "ShowSpecializationGui"
            : c == MenuCall::Specialization    ? "Specialization.HandleEvent"
            : c == MenuCall::CrateList         ? "Loot.CrateList"
+           : c == MenuCall::HackClose         ? "Hack.Close"
+           : c == MenuCall::CarSeats          ? "Car.Seats"
+           : c == MenuCall::TutorialBox       ? "Tutorial.Box"
+           : c == MenuCall::TutorialAnswer    ? "Tutorial.Answer"
                                               : "?";
 }
 constexpr size_t kMaxScreenArguments = 8, kMaxScreenArgument = 32;
@@ -307,7 +321,7 @@ struct ScreenCommand {
     uint8_t press = 0;
 };
 
-using GameInput = std::variant<Squad, Collision, Hit, PlaceableSet>;
+using GameInput = std::variant<Squad, Collision, Hit, PlaceableSet, Knockdown>;
 using GameGapItem = std::variant<Squad, Collision, UiClose, ScreenCommand>;
 inline char const* GameItemName(GameGapItem const& g) {
     static char const* const names[] = {"Squad", "Collision", "UiClose", "ScreenCommand"};
@@ -317,12 +331,12 @@ inline char const* GameItemName(GameGapItem const& g) {
 
 constexpr uint8_t kTransitionKinds = 9;
 
-#define MECOOP_GAME_PASS_ITEMS(X) X(Squad, 7, Input) X(Collision, 8, Input) X(Hit, 9, Input) X(PlaceableSet, 10, Input)
+#define MECOOP_GAME_PASS_ITEMS(X) X(Squad, 7, Input) X(Collision, 8, Input) X(Hit, 9, Input) X(PlaceableSet, 10, Input) X(Knockdown, 13, Input)
 
 MECOOP_WIRE_ENUM(DrawSource, NativeRand, TutorialGate)
 MECOOP_WIRE_ENUM(UiCloseKind, GalaxyMap, PartyConfirm)
 MECOOP_WIRE_ENUM(Screen, GalaxyMap, CharacterRecord)
-MECOOP_WIRE_ENUM(MenuCall, ShowSquadGui, CarSeats)
+MECOOP_WIRE_ENUM(MenuCall, ShowSquadGui, TutorialAnswer)
 MECOOP_WIRE_ENUM(SquadForm, None, Owned)
 
 template <class IO> void Fields(IO& io, Squad& m) {
@@ -354,10 +368,11 @@ template <class IO> void Fields(IO& io, Hit& m) {
     io.F32(m.amount, "amount");
     io.F32(m.health, "health");
     io.F32(m.shield, "shield");
-    io.F32(m.force, "force");
     for (float& f : m.momentum) io.F32(f, "momentum");
     io.Bool(m.killed, "killed");
     io.Bool(m.deathAnim, "deathAnim");
+    io.Bool(m.knockedDown, "knockedDown");
+    io.Bool(m.cleared, "cleared");
     io.Varint32(m.instigatorId, "instigatorId");
     for (float& f : m.location) io.F32(f, "location");
     io.I32(m.hitItem, "hitItem");
@@ -367,6 +382,14 @@ template <class IO> void Fields(IO& io, Hit& m) {
     Fields(io, m.physMaterial);
     io.Str(m.damageType, kMaxText, "damageType");
     io.Str(m.bone, kMaxText, "bone");
+}
+template <class IO> void Fields(IO& io, Knockdown& m) {
+    Fields(io, m.pawn);
+    io.Varint32(m.n, "n");
+    for (float& f : m.momentum) io.F32(f, "momentum");
+    for (float& f : m.place) io.F32(f, "place");
+    io.Bool(m.fell, "fell");
+    io.Bool(m.cleared, "cleared");
 }
 template <class IO> void Fields(IO& io, UiClose& m) {
     io.Enum(m.kind, "kind");

@@ -487,14 +487,16 @@ void OnProcessEvent(UObject* self, UFunction* function, void* parms) {
     if (!lobby.hosting || !lobby.partner || menustream::Now() != Role::None) return;
     BeginCareer(Role::Host);
     for (int slot = 1; slot <= net::kPlayerSlots; ++slot) g_followers[slot - 1] = net::PlayerFollowsCreation(slot);
-    net::SendMenu(proto::MenuStart{proto::MenuKind::NewCareer});
+    proto::MenuStart start{proto::MenuKind::NewCareer};
+    net::HostPageOptions(&start);
+    net::SendMenu(start);
 }
 
 template <class Wire>
 menustream::Event FromWire(Wire const& m) {
     menustream::Event e;
     static_assert(sizeof e.event == sizeof m.event);
-    e.panel = m.panel, e.mouse = m.mouse, e.stage[0] = m.stage[0], e.stage[1] = m.stage[1];
+    e.panel = m.panel, e.mouse = m.mouse, e.where = m.where;
     memcpy(e.event, m.event, sizeof e.event);
     return e;
 }
@@ -503,14 +505,14 @@ template <class Wire>
 Wire ToWire(menustream::Event const& e) {
     Wire m{};
     static_assert(sizeof e.event == sizeof m.event);
-    m.panel = e.panel, m.mouse = e.mouse, m.stage[0] = e.stage[0], m.stage[1] = e.stage[1];
+    m.panel = e.panel, m.mouse = e.mouse, m.where = e.where;
     memcpy(m.event, e.event, sizeof m.event);
     return m;
 }
 
 void ToPlayers(menustream::Event const& e) {
     proto::MenuInput m = ToWire<proto::MenuInput>(e);
-    m.from = e.from, m.frame = e.frame;
+    m.passes = static_cast<uint8_t>(e.passes), m.from = e.from, m.frame = e.frame;
     net::SendMenu(m);
 }
 
@@ -525,6 +527,11 @@ void ToHost(menustream::Event const& e) {
     .ToHost = ToHost,
     .OwnSlot = net::OwnSlot,
     .CannotFollow = CannotFollow,
+    .Points = [](menustream::Event const& e) {
+        proto::MenuPointer m;
+        m.panel = e.panel, m.where = e.where;
+        net::SendMenu(m);
+    },
     .Local = [](void* movie) { return movie == StartMovie(); },
     .WindowActive = flash::WindowActive,
     .BeforeNext = ReleaseFade,
@@ -562,7 +569,9 @@ void OnScriptCall(UObject* self, FFrame* stack) {
     if (menustream::Now() != Role::Host || stack->Node != StartNewGameEx()) return;
     g_handler = static_cast<UBioSFHandler_NewCharacter*>(self);
     menustream::Flush();
-    net::SendMenu(proto::MenuStart{proto::MenuKind::CareerStart});
+    proto::MenuStart start{proto::MenuKind::CareerStart};
+    net::HostPageOptions(&start);
+    net::SendMenu(start);
     net::CareerStart();
     Log("mirror: our new career starts");
 }
@@ -607,6 +616,7 @@ void OnHostMenuCareer(proto::MenuCareer const& m) {
 
 void OnHostMenuStart(proto::MenuStart const& m) {
     if (m.kind == proto::MenuKind::CareerStart) {
+        net::ClientChosenOptions(m);
         net::HostCareerStartArrived();
         if (menustream::Now() != Role::Player && !g_gaveUp) {
             BeginCareer(Role::Player);
@@ -627,6 +637,7 @@ void OnHostMenuStart(proto::MenuStart const& m) {
         return GiveUpCreation("our main menu isn't open");
     }
     BeginCareer(Role::Player);
+    net::ClientPageOptions(m);
     UBioSFHandler_MainMenu_execHandleEvent_Parms parms{};
     parms.nCommand = 1;
     CallFunction(menu->m_DefaultHandler, L"HandleEvent", &parms, true);
@@ -635,7 +646,7 @@ void OnHostMenuStart(proto::MenuStart const& m) {
 
 void OnHostMenuInput(proto::MenuInput const& m) {
     menustream::Event e = FromWire(m);
-    e.from = m.from, e.frame = m.frame;
+    e.passes = static_cast<menustream::Passes>(std::min<uint8_t>(m.passes, 2)), e.from = m.from, e.frame = m.frame;
     menustream::FromHost(e);
 }
 
@@ -646,7 +657,7 @@ bool OnPartnerMenuInput(int slot, proto::MenuPartnerInput const& m) {
 }
 
 void OnOtherMenuPointer(proto::MenuPointer const& m) {
-    menustream::OtherPointer(m.slot, 0, m.panel.c_str(), m.stage);
+    menustream::OtherPointer(m.slot, 0, m.panel.c_str(), m.where);
 }
 
 void OnPlayerGone(int slot) {
@@ -669,7 +680,7 @@ bool Pointer(unsigned i, CreationPointer* out) {
     if (!menustream::PointerOf(i, &p)) return false;
     if (i == 0) out->rgb = wheellook::kShepardRgb, out->whose = "the host's";
     else out->rgb = wheellook::PlayerRgb(static_cast<int>(i)), out->whose = i == 1 ? "player 2's" : "player 3's";
-    out->panel = std::move(p.panel), out->stageX = p.stageX, out->stageY = p.stageY;
+    out->panel = std::move(p.panel), out->where = std::move(p.where);
     return true;
 }
 

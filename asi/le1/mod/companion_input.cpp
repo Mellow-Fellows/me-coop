@@ -38,6 +38,9 @@ struct Functions {
     UFunction* tryHolster = nullptr;
     UFunction* useFirstAid = nullptr;
     UFunction* useGrenade = nullptr;
+    UFunction* enterWeaponWheel = nullptr;
+    UFunction* trySwapWeapon = nullptr;
+    UFunction* tightAim = nullptr;
 };
 Functions g_fn;
 
@@ -60,8 +63,12 @@ bool Resolve() {
     g_fn.tryHolster = Function("SFXGame.SFXGameModeDefault.TryHolster");
     g_fn.useFirstAid = Function("SFXGame.SFXGameModeDefault.UseFirstAid");
     g_fn.useGrenade = Function("SFXGame.SFXGameModeDefault.UseGrenade");
+    g_fn.enterWeaponWheel = Function("SFXGame.SFXGameModeDefault.EnterWeaponWheel");
+    g_fn.trySwapWeapon = Function("SFXGame.SFXGameModeDefault.TrySwapWeapon");
+    g_fn.tightAim = Function("SFXGame.SFXGameModeDefault.TightAim");
     g_fn.resolved = g_fn.fireWeapon && g_fn.enterPowerWheel && g_fn.enterCommandMenu && g_fn.tryUseMappedPower &&
-                    g_fn.useAbility && g_fn.tryMelee && g_fn.tryHolster && g_fn.useFirstAid && g_fn.useGrenade;
+                    g_fn.useAbility && g_fn.tryMelee && g_fn.tryHolster && g_fn.useFirstAid && g_fn.useGrenade &&
+                    g_fn.enterWeaponWheel && g_fn.trySwapWeapon && g_fn.tightAim;
     if (g_fn.resolved) Log("companion_input: functions resolved");
     return g_fn.resolved;
 }
@@ -76,6 +83,12 @@ bool CallBool(UObject* object, wchar_t const* name) {
     return result != 0;
 }
 
+bool UsingPower(ABioPawn* pawn) {
+    ABioPawn_execIsUsingPower_Parms parms;
+    CallFunction(pawn, L"IsUsingPower", &parms, true);
+    return parms.ReturnValue != 0;
+}
+
 void EnableGameMode(APlayerController* pc, unsigned char mode) {
     auto* manager = static_cast<ABioPlayerController*>(pc)->GameModeManager;
     if (!manager) return;
@@ -83,6 +96,25 @@ void EnableGameMode(APlayerController* pc, unsigned char mode) {
     auto* p = reinterpret_cast<USFXGameModeManager_eventEnableMode_Parms*>(parms);
     p->Mode = mode;
     CallFunction(manager, L"EnableMode", parms);
+}
+
+constexpr int kSlots = 4;
+struct Held {
+    SFXName who{};
+    int current = -1, before = -1;
+};
+Held g_held;
+
+bool SlotFilled(UBioEquipment* equipment, int slot) {
+    return slot >= 0 && slot < kSlots && equipment->m_QuickSlotArray[slot];
+}
+
+int SwapSlot(ABioPawn* companion, UBioEquipment* equipment) {
+    int const current = equipment->m_eQuickSlotCurrent;
+    if (g_held.who == companion->Tag && g_held.before != current && SlotFilled(equipment, g_held.before)) return g_held.before;
+    for (int slot = kSlots - 1; slot >= 0; --slot)
+        if (slot != current && SlotFilled(equipment, slot)) return slot;
+    return -1;
 }
 
 }
@@ -120,7 +152,8 @@ void OnScriptCall(UObject* self, FFrame* stack) {
     UStruct* node = stack->Node;
     if (node != g_fn.fireWeapon && node != g_fn.enterPowerWheel && node != g_fn.enterCommandMenu &&
         node != g_fn.tryUseMappedPower && node != g_fn.useAbility && node != g_fn.tryMelee && node != g_fn.tryHolster &&
-        node != g_fn.useFirstAid && node != g_fn.useGrenade)
+        node != g_fn.useFirstAid && node != g_fn.useGrenade && node != g_fn.enterWeaponWheel && node != g_fn.trySwapWeapon &&
+        node != g_fn.tightAim)
         return;
 
     auto* pc = self->Outer && self->Outer->IsA(APlayerController::StaticClass())
@@ -132,19 +165,31 @@ void OnScriptCall(UObject* self, FFrame* stack) {
     if (!input || !CallBool(input, L"IsCombatEnabled")) return;
     bool inCombatState = CallBool(companion, L"IsInCombatActionState");
 
-    if (node == g_fn.fireWeapon) {
+    if (node == g_fn.fireWeapon || node == g_fn.tightAim) {
         if (!inCombatState) DrawWeapon(companion);
-    } else if (node == g_fn.enterPowerWheel || node == g_fn.enterCommandMenu) {
+    } else if (node == g_fn.enterPowerWheel || node == g_fn.enterWeaponWheel || node == g_fn.enterCommandMenu) {
         if (flash::FindPanel("MessageBox")) return;
         if (!inCombatState) return DrawWeapon(companion);
-        bool wheel = node == g_fn.enterPowerWheel;
-        Log("companion_input: %s for %s", wheel ? "power wheel" : "command menu", FullName(companion).c_str());
-        EnableGameMode(pc, wheel ? 2 : 4);
+        unsigned char const mode = node == g_fn.enterPowerWheel ? 2 : node == g_fn.enterWeaponWheel ? 3 : 4;
+        Log("companion_input: %s for %s", mode == 2 ? "power wheel" : mode == 3 ? "weapon wheel" : "command menu", FullName(companion).c_str());
+        EnableGameMode(pc, mode);
+    } else if (node == g_fn.trySwapWeapon) {
+        UBioPawnBehavior* behavior = companion->m_oBehavior;
+        if (!behavior || !behavior->m_oEquipment || !CallBool(behavior, L"IsAbleToInstigate")) return;
+        if (CallBool(companion, L"IsSwitchingWeapons") || UsingPower(companion) || CallBool(companion, L"IsThrowingGrenade")) return;
+        if (!inCombatState) return DrawWeapon(companion);
+        int const slot = SwapSlot(companion, behavior->m_oEquipment);
+        Log("companion_input: weapon swap for %s: slot %d to %d (held before: %d)", FullName(companion).c_str(),
+            behavior->m_oEquipment->m_eQuickSlotCurrent, slot, g_held.before);
+        if (slot < 0) return;
+        USFXGameModeDefault_execSwitchToWeapon_Parms to;
+        to.Slot = static_cast<unsigned char>(slot);
+        CallFunction(self, L"SwitchToWeapon", &to, true);
     } else if (node == g_fn.tryUseMappedPower) {
         return;
     } else if (node == g_fn.tryMelee) {
         auto* bpc = static_cast<ABioPlayerController*>(pc);
-        if (CallBool(companion, L"IsSwitchingWeapons") || CallBool(companion, L"IsUsingPower") ||
+        if (CallBool(companion, L"IsSwitchingWeapons") || UsingPower(companion) ||
             CallBool(companion, L"IsThrowingGrenade") || bpc->bStorming)
             return;
         if (!inCombatState) return DrawWeapon(companion);
@@ -269,6 +314,19 @@ bool ScriptOverride(UObject* self, FFrame* stack, void* result) {
     ++g_drawn;
     if (g_drawLines++ < 5) Log("companion_input: UseAbility out of combat on %s: the draw, not the cast", FullName(companion).c_str());
     return true;
+}
+
+void FrameStart() {
+    ABioPawn* companion = PossessedCompanion(LocalPlayerController());
+    UBioEquipment* equipment = companion && companion->m_oBehavior ? companion->m_oBehavior->m_oEquipment : nullptr;
+    if (!equipment || !SlotFilled(equipment, equipment->m_eQuickSlotCurrent)) return;
+    int const current = equipment->m_eQuickSlotCurrent;
+    if (!(g_held.who == companion->Tag)) {
+        g_held = {companion->Tag, current, -1};
+    } else if (current != g_held.current) {
+        g_held.before = g_held.current;
+        g_held.current = current;
+    }
 }
 
 void AnsweredCommand() {

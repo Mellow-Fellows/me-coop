@@ -7,12 +7,17 @@
 #include <cstdint>
 #include <string>
 
+#include "core/ui/place.hpp"
+
 class UBioSFPanel;
 
 namespace menustream {
 
 constexpr size_t kEventBytes = 32;
+constexpr double kPointerMs = 33;
 constexpr uint8_t kNobody = 0xff;
+
+enum class Passes : uint8_t { No, Nothing, Drag };
 
 struct Event {
     uint32_t opening = 0;
@@ -20,13 +25,15 @@ struct Event {
     uint8_t event[kEventBytes] = {};
     bool mouse = false;
     bool pad = false;
-    float stage[2] = {};
+    place::Place where;
+    Passes passes = Passes::No;
     uint8_t from = 0;
     uint32_t frame = 0;
     uint32_t seen = 0;
     uint8_t own = 0;
     std::string text;
     bool ended = false;
+    double came = 0;
 };
 
 enum class Role : uint8_t { None, Host, Player };
@@ -36,6 +43,7 @@ struct Game {
     void (*ToHost)(Event const& e) = nullptr;
     int (*OwnSlot)() = nullptr;
     void (*CannotFollow)(char const* why) = nullptr;
+    void (*Points)(Event const& e) = nullptr;
     bool (*Local)(void* movie) = nullptr;
     bool (*WindowActive)() = nullptr;
     bool (*BeforeNext)() = nullptr;
@@ -54,9 +62,6 @@ struct Game {
     bool (*Turns)(Event const& e) = nullptr;
     std::string (*Rests)(std::string const& panel) = nullptr;
     bool pressFromElsewhere = false;
-    bool skipStillMoves = false;
-    void (*ToShared)(std::string const& panel, void* movie, float stage[2]) = nullptr;
-    void (*FromShared)(std::string const& panel, void* movie, float stage[2]) = nullptr;
 };
 void SetGame(Game const& game);
 bool Ready();
@@ -78,12 +83,13 @@ void Flush();
 void FrameStart();
 void Opened();
 bool ButtonDown();
+place::Held const& Pressed();
 uint64_t Frame();
 
 void FromHost(Event const& e);
 bool FromPlayer(int slot, Event const& e);
 bool HidePointer(int slot, uint32_t opening);
-void OtherPointer(int slot, uint32_t opening, char const* panel, float const stage[2]);
+void OtherPointer(int slot, uint32_t opening, char const* panel, place::Place const& where);
 bool PlayerGone(int slot);
 
 uint64_t Received();
@@ -97,7 +103,7 @@ char const* NextPanel();
 
 struct Pointer {
     std::string panel;
-    float stageX = 0, stageY = 0;
+    place::Place where;
 };
 bool PointerOf(unsigned who, Pointer* out);
 

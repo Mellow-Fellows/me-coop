@@ -1391,13 +1391,11 @@ Refusal JoinRemembered() {
     g_punch.keys = {MakeKey(Key::Kind::Session, e.token.data(), e.token.size(), 1),
                     MakeKey(Key::Kind::Friend, e.key.data(), e.key.size(), kFirstFriendTag)};
     g_punch.joinHost = host, g_punch.ourPort = host->address.port;
-    g_punch.own.kind = joincode::Kind::Reply, g_punch.own.protocol = g_game.protocol(), g_punch.own.release = g_game.release();
-    g_punch.own.token = e.token;
-    g_punch.view.own = CodeView::Own::Making, g_punch.view.remembered = true, g_punch.view.link = CodeView::Link::Connecting;
+    g_punch.view.remembered = true, g_punch.view.link = CodeView::Link::Connecting;
     g_punch.view.friendName = partner::Shown(e);
     g_punch.peer = PeerAddresses(e.candidates, 0, false);
     for (Target t : PeerAddresses(e.candidates, 1, false)) g_punch.peer.push_back(t);
-    g_punch.pastedMs = g_punch.stunStartMs = NowMs();
+    g_punch.pastedMs = NowMs();
     Log("reach: joining our remembered host (%zu candidates, both keys): punching from our UDP port %u", e.candidates.size(), g_punch.ourPort);
     StartPuncher();
     g_wake.notify_all();

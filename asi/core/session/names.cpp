@@ -90,10 +90,12 @@ std::wstring Dot(int slot) {
 
 std::wstring Strip(std::wstring const& text) {
     std::wstring plain;
+    bool icon = false, pixels = false;
     for (wchar_t c : text)
-        if (c == 5) plain += L'[';
-        else if (c == 6) plain += L']';
-        else if (c > 4) plain += c;
+        if (c == 5) plain += L'[', icon = true;
+        else if (c == 6) plain += L']', icon = pixels = false;
+        else if (icon && c == L' ') pixels = true;
+        else if (c > 4 && !pixels) plain += c;
     return plain;
 }
 

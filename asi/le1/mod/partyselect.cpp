@@ -95,7 +95,7 @@ struct HostSide {
 } g_host;
 
 struct Look {
-    void* movie = nullptr;
+    flash::MovieMark movie{"_root.mecoopSquadMark"};
     struct Mark {
         int card = -1;
         bool tagMade = false, ringMade = false;
@@ -361,10 +361,11 @@ void RemoveLook(flash::Movie const& m) {
 
 void ShowLook(UBioSFPanel* panel, uint8_t const marks[2], bool hint, bool pad = false) {
     flash::Movie const m = flash::Movie::Of(panel);
-    if (!m) return void(g_look.movie = nullptr);
-    if (g_look.movie != m.Raw()) {
+    if (!m) return g_look.movie.Forget();
+    if (!g_look.movie.On(m)) {
         g_look = {};
-        g_look.movie = m.Raw(), g_look.marks[0].card = g_look.marks[1].card = -2;
+        if (!g_look.movie.Put(m)) return;
+        g_look.marks[0].card = g_look.marks[1].card = -2;
         g_look.hint = m.Defined(kHint) && m.Bool((std::string(kHint) + "._visible").c_str());
     }
     uint8_t const picked = InPartyOf(m, 6);
@@ -404,10 +405,10 @@ void ShowLook(UBioSFPanel* panel, uint8_t const marks[2], bool hint, bool pad = 
 }
 
 void ForgetLook() {
-    if (!g_look.movie) return;
+    if (!g_look.movie.Raw()) return;
     UBioSFPanel* screen = Screen();
-    if (flash::Movie const m = flash::Movie::Of(screen); m && m.Raw() == g_look.movie) {
-        RemoveLook(m);
+    if (flash::Movie const m = flash::Movie::Of(screen); g_look.movie.On(m)) {
+        RemoveLook(m), g_look.movie.Wipe(m);
         Log("partyselect: the players' tags, rings and hint out of the squad screen (no longer ours to show)");
     }
     g_look = {};
@@ -473,7 +474,7 @@ void UnwrapMovie(UBioSFPanel* screen) {
     if (std::string const press = ManagerPress(movie); !press.empty() && movie.Defined(press.c_str())) movie.Copy("_root.mecoop_SelectSquadMember", press.c_str());
     movie.Set("_root.mecoop_SelectSquadMember", flash::Value());
     RemoveLook(movie);
-    g_look.movie = nullptr;
+    g_look.movie.Wipe(movie), g_look.movie.Forget();
 }
 
 uint8_t ApplyPicks(flash::Movie const& movie, unsigned picks, unsigned members) {

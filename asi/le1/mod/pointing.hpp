@@ -41,7 +41,7 @@ void FrameStart();
 bool SharedScreenUp();
 bool SharedPanel(UBioSFPanel const* panel);
 bool DrawPlace(int channel, float clipX, float clipY, float* x, float* y, uint32_t* rgb);
-bool OwnPointerOver(UBioSFPanel* panel, float* stageX, float* stageY, int* pixelX, int* pixelY);
+bool OwnPointerOver(UBioSFPanel* panel, place::Place* where, int* pixelX, int* pixelY);
 bool HackDrawPlace(float clipX, float clipY, float* x, float* y, uint32_t* rgb);
 
 bool CreationDrawPlace(unsigned i, float clipX, float clipY, float* x, float* y, uint32_t* rgb);

@@ -15,6 +15,7 @@
 #include "core/lockstep/levelstate.hpp"
 #include "core/lockstep/kismet.hpp"
 #include "core/lockstep/lockstep_inner.hpp"
+#include "knockrecord.hpp"
 #include "mako.hpp"
 #include "recorder_items.hpp"
 
@@ -23,7 +24,7 @@ namespace R = mecoop::record;
 
 namespace lockstep {
 namespace {
-enum : size_t { kHitsTaken, kHitsUnnamed, kPlaceableSetsTaken, kSquads, kCollisions };
+enum : size_t { kHitsTaken, kHitsUnnamed, kPlaceableSetsTaken, kSquads, kCollisions, kKnockdownsTaken };
 
 bool Names(Stream const& s, R::ObjectName const& name, UObject* ours) {
     UObject* host = nullptr;
@@ -84,6 +85,10 @@ std::string ItemComing(Stream const& s, R::PlaceableSet const& c) {
     return Coming(s, c.placeable, "a placeable change's placeable");
 }
 
+std::string ItemComing(Stream const& s, R::Knockdown const& k) {
+    return Coming(s, k.pawn, "a knockdown's pawn");
+}
+
 std::string ItemComing(Stream const& s, R::Squad const& q) {
     if (std::string why = Coming(s, q.pawn, "a squad change's pawn"); !why.empty()) return why;
     if (q.form == R::SquadForm::Placed || q.form == R::SquadForm::Hacked) return Coming(s, q.squad, "a squad change's squad");
@@ -128,6 +133,16 @@ R::Hit const* TakeHit(rec::Replay& replay, UObject* op, rec::Slot slot, uint32_t
     return std::get_if<R::Hit>(item);
 }
 
+R::Knockdown const* TakeKnockdown(rec::Replay& replay, UObject* op, rec::Slot slot, uint32_t j, AActor* pawn) {
+    R::GameInput const* item = replay.TakeItem(op, slot, j, false, [](Stream const& s, R::GameInput const& g, UObject* ours) {
+        auto const* k = std::get_if<R::Knockdown>(&g);
+        return k && Names(s, k->pawn, ours);
+    }, pawn);
+    if (!item) return nullptr;
+    ++ItemCount(kKnockdownsTaken);
+    return std::get_if<R::Knockdown>(item);
+}
+
 R::PlaceableSet const* TakePlaceableSet(rec::Replay& replay, UObject* op, rec::Slot slot, uint32_t j, AActor* placeable, bool anyPlace) {
     R::GameInput const* item = replay.TakeItem(op, slot, j, anyPlace, [](Stream const& s, R::GameInput const& g, UObject* ours) {
         auto const* c = std::get_if<R::PlaceableSet>(&g);
@@ -166,13 +181,15 @@ R::Exact const* ExactOf(R::GameInput const& in) {
 
 char const* InputWords(R::GameInput const& in) {
     return std::holds_alternative<R::Squad>(in) ? "a squad change in " : std::holds_alternative<R::Collision>(in) ? "a collision change in "
-           : std::holds_alternative<R::Hit>(in) ? "a hit in " : "a placeable change in ";
+           : std::holds_alternative<R::Hit>(in) ? "a hit in "
+           : std::holds_alternative<R::Knockdown>(in) ? "a knockdown in " : "a placeable change in ";
 }
 
 std::string InputWhat(R::GameInput const& in) {
     if (auto const* q = std::get_if<R::Squad>(&in)) return "squad of synced id " + std::to_string(q->pawn.ref);
     if (auto const* c = std::get_if<R::Collision>(&in)) return "collision of synced id " + std::to_string(c->pawn.ref);
     if (auto const* h = std::get_if<R::Hit>(&in)) return "hit " + std::to_string(h->n) + " in its place";
+    if (auto const* k = std::get_if<R::Knockdown>(&in)) return "knockdown " + std::to_string(k->n) + " in its place";
     auto const& x = std::get<R::PlaceableSet>(in);
     return std::string("placeable change, ") + (x.taken ? "taken" : "refused") + (x.completed ? ", completed in its call" : "");
 }
@@ -225,7 +242,8 @@ void TakePictureDraw(UObject* place, R::Draw const& d) {
 }
 
 char const* UntakenHow(R::GameInput const& in) {
-    return std::holds_alternative<R::Hit>(in) ? "at the pass's end" : std::holds_alternative<R::PlaceableSet>(in) ? "not made here" : nullptr;
+    return std::holds_alternative<R::Hit>(in) || std::holds_alternative<R::Knockdown>(in) ? "at the pass's end"
+           : std::holds_alternative<R::PlaceableSet>(in) ? "not made here" : nullptr;
 }
 
 void TakeUntaken(Stream const& s, R::GameInput const& in, uint32_t pass, uint64_t op) {
@@ -242,6 +260,7 @@ void TakeUntaken(Stream const& s, R::GameInput const& in, uint32_t pass, uint64_
         }
         return;
     }
+    if (auto const* k = std::get_if<R::Knockdown>(&in)) return knockrecord::Untaken(k->pawn.kind == R::ObjectKind::Synced ? k->pawn.ref : 0, *k, pass);
     if (auto const* c = std::get_if<R::PlaceableSet>(&in)) {
         UObject* placeable = nullptr;
         bool const named = ResolveObject(s, c->placeable, &placeable) == Res::Ok && placeable;
@@ -257,7 +276,8 @@ void UnitDone() { net::AfterUnitHits(); }
 
 std::string ItemCountsText() {
     return "host hits taken " + std::to_string(ItemCount(kHitsTaken)) + " (not found " + std::to_string(ItemCount(kHitsUnnamed)) +
-           "), host placeable changes taken " + std::to_string(ItemCount(kPlaceableSetsTaken)) + ", ";
+           "), host placeable changes taken " + std::to_string(ItemCount(kPlaceableSetsTaken)) +
+           ", host knockdowns taken " + std::to_string(ItemCount(kKnockdownsTaken)) + ", ";
 }
 
 void BeforeHostEvent(UObject* event) {

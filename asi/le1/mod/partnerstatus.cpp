@@ -30,10 +30,8 @@ namespace {
 constexpr char const* kSlots[3] = {nullptr, "_root.TeamBG.squadMC2", "_root.TeamBG.squadMC3"};
 constexpr char kClip[] = "mecoopPartnerStatus";
 constexpr int kClipDepth = 1000;
-constexpr char kToken[] = "_root.mecoopPartnerStatusToken";
 constexpr char kFormat[] = "_root.mecoopPartnerStatusFormat";
 constexpr char kTemp[] = "_root.mecoopPartnerStatusTemp";
-double const g_token = static_cast<double>(GetTickCount64() % 1000000000ull) + 1;
 constexpr char kGameStatus[] = "_root.targetMC.healthFlash.healthMode.statusText";
 
 constexpr double kAnchorX = 84, kAnchorY = 69;
@@ -53,7 +51,7 @@ struct Line {
     int alpha = 100;
 };
 struct State {
-    void* movie = nullptr;
+    flash::MovieMark movie{"_root.mecoopPartnerStatusMark"};
     bool formatMissing = false;
     Line lines[3];
 } g_state;
@@ -186,7 +184,7 @@ void Wants(Want (&w)[3]) {
 
 void Say(Want const& want, std::string* base, std::string* text, int* alpha) {
     proto::PartnerActivity const a = want.activity;
-    std::string const word = !g_testWord.empty() ? g_testWord : a == proto::PartnerActivity::Hacking ? text::U(text::GameId::StatusHacking)
+    std::string const word = !g_testWord.empty() ? g_testWord : a == proto::PartnerActivity::Hacking ? text::U(text::Id::StatusHacking)
                              : a == proto::PartnerActivity::Looting                ? text::U(text::GameId::StatusLooting)
                                                                                    : std::string();
     if (!word.empty()) {
@@ -266,13 +264,12 @@ void FrameStart() {
         g_state.lines[1].failed = g_state.lines[2].failed = false;
         return;
     }
-    if (m.Raw() != g_state.movie || m.Number(kToken, -1) != g_token) {
+    if (!g_state.movie.On(m)) {
         if (!m.Defined("_root.UpdateSquadStatus")) return;
+        g_state = {};
+        if (!g_state.movie.Put(m)) return;
         Remove(m, 1), Remove(m, 2);
         m.Set(kFormat, flash::Value());
-        m.Set(kToken, flash::Value(g_token));
-        g_state = {};
-        g_state.movie = m.Raw();
         g_lines = 0;
     }
     for (int role = 1; role <= 2; ++role)
@@ -288,9 +285,9 @@ void OnMapLoadEntry() {
 void Uninstall() {
     for (UBioSFPanel* panel : flash::Panels("HUD")) {
         flash::Movie const m = flash::Movie::Of(panel);
-        if (!m || !m.Defined(kToken)) continue;
+        if (!m || !g_state.movie.Anyones(m)) continue;
         Remove(m, 1), Remove(m, 2);
-        m.Set(kFormat, flash::Value()), m.Set(kToken, flash::Value()), m.Set(kTemp, flash::Value());
+        m.Set(kFormat, flash::Value()), m.Set(kTemp, flash::Value()), g_state.movie.Wipe(m);
         Log("partner status: our line removed from the HUD movie");
     }
     g_state = {};
@@ -313,7 +310,7 @@ void Command(std::string const& arg) {
     if (!arg.empty() && arg != "status") return Log("partner status: usage: partnerstatus [status] | partnerstatus test word <text>|off | partnerstatus churn <s> [ms]");
     flash::Movie const m = menu_lock::HudMovie();
     UBioSFPanel* panel = flash::FindPanel("HUD");
-    bool const ours = m && m.Raw() == g_state.movie && m.Number(kToken, -1) == g_token;
+    bool const ours = g_state.movie.On(m);
     Want want[3];
     Wants(want);
     bool any = false;

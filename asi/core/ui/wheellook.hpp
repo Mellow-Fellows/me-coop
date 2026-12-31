@@ -28,6 +28,7 @@ struct Arrow {
 
 struct Look {
     bool wheel = false;
+    uint32_t ownRgb = 0;
     bool arrow = false;
     Arrow partner;
     uint32_t arrowRgb = 0;
@@ -47,5 +48,7 @@ std::string Status();
 void Remove();
 
 void TestTintFail(bool on);
+
+void TestNewMovie();
 
 }

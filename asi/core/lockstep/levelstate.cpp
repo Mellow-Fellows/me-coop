@@ -197,6 +197,8 @@ bool PendingLevelOrphaned() {
 }
 }
 
+bool ShowUnderWay() { return PendingLevel() && !PendingLevelOrphaned(); }
+
 std::string CollectionHeldBy() {
     char const* entries = At<char const*>(reinterpret_cast<void*>(Base() + kAsyncQueueRva), 0);
     int const count = At<int>(reinterpret_cast<void*>(Base() + kAsyncQueueRva), 8);
@@ -213,7 +215,7 @@ std::string CollectionHeldBy() {
         held += " " + ToUtf8(base);
     }
     if (count > 0) held = " our loads of" + (held.empty() ? std::string(" ?") : held) + " (our disk)";
-    if (engine::kSync.collectWaitsForAttach && PendingLevel() && !PendingLevelOrphaned()) held += std::string(held.empty() ? "" : " and") + " a level's AddToWorld (our frames)";
+    if (engine::kSync.collectWaitsForAttach && ShowUnderWay()) held += std::string(held.empty() ? "" : " and") + " a level's AddToWorld (our frames)";
     return held;
 }
 

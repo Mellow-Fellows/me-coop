@@ -102,7 +102,13 @@ StartErrorWords WordsOf(session::StartError why, bool hosting) {
         case E::LoaderOld:
             return {U(Id::ErrLoaderOld), U(Id::ErrLoaderOldHint)};
         case E::UnsupportedBuild:
-            return {U(Id::ErrUnsupportedVersion), U(Id::ErrUnsupportedVersionHint, {game_build::VersionText(game_build::Current().version)})};
+            switch (game_build::Build const& build = game_build::Current(); build.mismatch) {
+                case game_build::Mismatch::Version:
+                    return {U(Id::ErrUnsupportedVersion),
+                            U(Id::ErrUnsupportedVersionHint, {game_build::VersionText(build.version), game_build::SupportedVersions()})};
+                case game_build::Mismatch::Unread: return {U(Id::ErrGameFileUnread), U(Id::ErrGameFileUnreadHint)};
+                default: return {U(Id::ErrGameFileDiffers), U(Id::ErrGameFileDiffersHint)};
+            }
         case E::HooksMissing: return {U(Id::ErrHooksMissing), U(Id::AnotherModChangedIt)};
         case E::BadAddress: return {U(Id::ErrBadAddress), U(Id::ErrBadAddressHint)};
         case E::NoSocket:
@@ -159,7 +165,8 @@ std::string RefusedRow(session::LobbyInfo const& lobby) {
     return U(Id::CouldntJoin) + kDot + U(lobby.refused.kind == K::Release       ? Id::RowDifferentRelease
                                           : lobby.refused.kind == K::GameVersion ? Id::RowDifferentGameVersion
                                           : lobby.refused.kind == K::OtherGame   ? Id::RowDifferentGame
-                                                                                 : Id::RowUnsupportedBuild);
+                                          : lobby.refused.kind == K::GameFileUnread ? Id::RowGameFileUnread
+                                                                                    : Id::RowGameFileDiffers);
 }
 
 void PasteIntoField(Movie const& overlay) {

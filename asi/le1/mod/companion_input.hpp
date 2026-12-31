@@ -9,6 +9,8 @@ namespace companion_input {
 
 void OnScriptCall(UObject* self, FFrame* stack);
 
+void FrameStart();
+
 bool ScriptOverride(UObject* self, FFrame* stack, void* result);
 
 void AnsweredCommand();

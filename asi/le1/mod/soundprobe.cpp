@@ -16,6 +16,7 @@
 #include "core/base/log.hpp"
 #include "core/base/objref.hpp"
 #include "net.hpp"
+#include "core/lockstep/kismet.hpp"
 #include "core/lockstep/recorder.hpp"
 
 using namespace mecoop;
@@ -438,7 +439,7 @@ void FrameStart() {
     if (g_mode == Mode::Auto && rec::ClockUs64() - g_periodStartUs >= kPeriodUs) PeriodDump("5 minutes");
 }
 
-void LogPlaying() {
+void LogPlaying(std::string const& cue) {
     UAudioDevice* const d = Device();
     if (!d) return;
     auto const& list = d->AudioComponents;
@@ -446,10 +447,13 @@ void LogPlaying() {
     for (int i = 0; i < static_cast<int>(list.Count()); ++i) {
         UAudioComponent* const c = list.GetData()[i];
         if (!c || c->bFinished) continue;
-        if (++shown > 60) continue;
-        Log("soundprobe: playing %s | owner %s | %.3f s%s", ShortName(c->SoundCue).c_str(), ShortName(c->Owner).c_str(), c->PlaybackTime,
+        if (!cue.empty() && ShortName(c->SoundCue) != cue) continue;
+        if (++shown > 60 && cue.empty()) continue;
+        Log("soundprobe: playing %s | owner %s | %.3f s%s", ShortName(c->SoundCue).c_str(),
+            (cue.empty() || !c->Owner ? ShortName(c->Owner) : kismet::PathOf(c->Owner)).c_str(), c->PlaybackTime,
             c->bCurrentIsMusic ? " | music" : "");
     }
+    if (!cue.empty()) return Log("soundprobe: playing: %u components of %s of %d listed", shown, cue.c_str(), static_cast<int>(list.Count()));
     Log("soundprobe: playing: %u components unfinished of %d listed%s", shown, static_cast<int>(list.Count()), shown > 60 ? " (60 shown)" : "");
 }
 
@@ -458,7 +462,7 @@ UAudioDevice* AudioDevice() {
 }
 
 void Command(std::string const& arg) {
-    if (arg == "playing") return LogPlaying();
+    if (arg == "playing" || arg.rfind("playing ", 0) == 0) return LogPlaying(arg.size() > 8 ? arg.substr(8) : "");
     if (arg == "sounding") return LogHeard();
     if (arg == "on") {
         g_mode = Mode::On;

@@ -69,6 +69,7 @@ using FirstLook = bool (*)(ENetHost* host);
 void SetFirstLook(FirstLook look);
 bool SetCut(bool on);
 bool Cut();
+void SetLoseParting(bool on);
 
 enum class Delivery : uint8_t { Reliable, Sequenced, Unsequenced };
 constexpr size_t kMaxPacket = 32 * 1024 * 1024;
@@ -76,7 +77,9 @@ bool Send(Conn conn, uint8_t channel, Delivery delivery, uint8_t const* data, si
 void Flush(Host host);
 enum class When : uint8_t { Now, Queued, Later };
 void Disconnect(Conn conn, uint32_t data, When when);
-void SetTimeout(Conn conn, uint32_t limit, uint32_t minimumMs, uint32_t maximumMs);
+void AnswerOnceDropped(Conn conn, uint32_t data);
+void DropSilent(Conn conn, uint32_t data);
+void SetDeadline(Conn conn, uint32_t limitMs);
 void SetThrottleDeceleration(Conn conn, uint32_t deceleration);
 
 class Packet {
@@ -115,11 +118,6 @@ uint32_t ConnectId(Conn conn);
 Address AddressOf(Conn conn);
 Host HostOf(Conn conn);
 uint32_t RoundTripMs(Conn conn);
-struct RoundTrip {
-    uint32_t ms = 0, varianceMs = 0;
-};
-RoundTrip RoundTripOf(Conn conn);
-void SetRoundTrip(Conn conn, RoundTrip const& trip);
 uint32_t Throttle(Conn conn);
 constexpr uint32_t kThrottleScale = 32;
 size_t QueuedReliable(Conn conn);

@@ -3,9 +3,39 @@
 // See LICENSE.md.
 #pragma once
 
+#include <algorithm>
 #include <vector>
 
 namespace picturerule {
+
+inline float Advance(float position, float deltaTime, float rate, float length, bool reverse, bool looping, int* wraps, bool* ended) {
+    float d = deltaTime * rate;
+    float n;
+    *wraps = 0, *ended = false;
+    if (!(d > 0)) return std::clamp(reverse ? position - d : d + position, 0.0f, length);
+    if (!reverse) {
+        n = d + position;
+        if (n > length) {
+            if (looping) {
+                do n -= length, ++*wraps;
+                while (n > length);
+            } else {
+                n = length, *ended = true;
+            }
+        }
+    } else {
+        n = position - d;
+        if (!(n >= 0)) {
+            if (looping) {
+                do n += length, ++*wraps;
+                while (n < 0);
+            } else {
+                n = 0, *ended = true;
+            }
+        }
+    }
+    return n;
+}
 
 inline double FirstKey(double from, double to, std::vector<float> const& keys, double length) {
     double first = -1;

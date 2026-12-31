@@ -29,7 +29,6 @@ char const* Label() {
 }
 constexpr char kBlank[] = " ";
 constexpr char kInstalled[] = "mecoop_lockInstalled";
-double const g_token = static_cast<double>(GetTickCount64() % 1000000000ull) + 1;
 
 struct Wrapped {
     char const* name;
@@ -149,7 +148,7 @@ bool Locked(APawn* pawn) {
 void OnPage(UBioSFHandler_HUD* hud, APawn* pawn, int page) {
     if (!hud || page < 0 || page > 2 || hud != HudHandler()) return;
     Movie const movie = HudMovie();
-    if (!movie || movie.Number(kInstalled, -1) != g_token) return;
+    if (!movie || movie.Number(kInstalled, -1) != flash::LoadToken()) return;
     bool const lock = Locked(pawn);
     std::string const mark = Mark(page);
     if (movie.Bool(mark.c_str()) != lock) {
@@ -160,7 +159,7 @@ void OnPage(UBioSFHandler_HUD* hud, APawn* pawn, int page) {
 
 void FrameStart() {
     Movie const movie = HudMovie();
-    if (!movie || movie.Number(kInstalled, -1) == g_token) return;
+    if (!movie || movie.Number(kInstalled, -1) == flash::LoadToken()) return;
     for (Wrapped const& w : g_wrapped)
         if (!movie.Defined(w.name)) return;
     bool const stale = movie.Number(kInstalled, 0) != 0;
@@ -172,7 +171,7 @@ void FrameStart() {
         movie.CreateFunction(&fn, w.function);
         movie.Set(w.name, fn);
     }
-    movie.Set(kInstalled, Value(g_token));
+    movie.Set(kInstalled, Value(flash::LoadToken()));
     g_lines = 0;
     Log("menu lock: the HUD movie's three menu functions wrapped%s", stale ? " (over an earlier module's wraps)" : "");
 }

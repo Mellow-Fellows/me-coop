@@ -8,6 +8,7 @@
 namespace useprompt {
 
 bool Talks(ABioPlayerController* pc, AActor* selection);
+bool InUseRange(ABioPlayerController* pc, AActor* selection);
 
 bool ShepardOnly(ABioPlayerController* pc, AActor* selection);
 

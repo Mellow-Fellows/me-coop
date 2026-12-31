@@ -5,6 +5,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -167,8 +168,10 @@ uint32_t LatentUpdateHook(USequenceOp* op, float deltaTime) {
     rec::OpCall call(op, rec::Slot::Update);
     stepscreens::BeforeUpdate(op);
     storygame::BeforeStepUpdate(op);
-    if (auto pass = g_passVtables.find(*reinterpret_cast<void***>(op)); pass != g_passVtables.end()) return call.Done(pass->second.update(op, deltaTime));
-    return call.Done(LatentUpdateInner(op, deltaTime));
+    auto const pass = g_passVtables.find(*reinterpret_cast<void***>(op));
+    uint32_t const done = pass != g_passVtables.end() ? pass->second.update(op, deltaTime) : LatentUpdateInner(op, deltaTime);
+    storygame::AfterStepUpdate(op);
+    return call.Done(done);
 }
 
 uint32_t UpdateOf(USequenceOp* op, float deltaTime, LatentUpdateFn original) {
@@ -314,8 +317,10 @@ void LatentDeActivatedInner(USequenceOp* op) {
         return;
     }
     auto vt = g_latentVtables.find(*reinterpret_cast<void***>(op));
-    if (!HostRole() && lockstep::Driven() && rec::InReplayedUnit()) matinee::BeforeDeActivated(op);
+    bool const sets = HostRole() || !lockstep::Driven() || !rec::InReplayedUnit() || matinee::BeforeDeActivated(op);
+    record::OutputBits const before = OutputImpulses(op);
     if (vt != g_latentVtables.end()) vt->second.deActivated(op);
+    if (!sets) SetOutputImpulses(op, before);
     if (HostRole()) return;
     auto runIt = g_latentRuns.find(op);
     if (runIt == g_latentRuns.end()) return;
@@ -388,7 +393,7 @@ public:
         if (!action->bCallHandler || !action->Targets.Count()) return;
         APlayerController* pc = LocalPlayerController();
         APawn* shepard = net::StoryPlayer();
-        if (!pc || !shepard || shepard->Controller == pc) return;
+        if (!pc || !shepard || shepard->Controller == pc || net::StoryRides()) return;
         for (unsigned i = 0; i < action->Targets.Count(); ++i) {
             UObject*& target = action->Targets.GetData()[i];
             if (target != shepard || HasHandler(shepard, op->Class) || !HasHandler(pc, op->Class)) continue;
@@ -529,7 +534,7 @@ struct SetVarsVtable {
 };
 std::unordered_map<void**, SetVarsVtable> g_setVarsVtables;
 struct EventVarStats {
-    unsigned ownBlocked = 0;
+    unsigned ownBlocked = 0, direct = 0, directOff = 0;
 } g_eventVarStats;
 
 std::string FStringText(FString const* s) {
@@ -604,6 +609,39 @@ void SetVarsUnpatchAll() {
     g_setVarsVtables.clear();
 }
 
+constexpr size_t kCheckActivateSlot = engine::kSync.checkActivate.slot.Index();
+using CheckActivateFn = uint32_t (*)(USequenceEvent*, AActor*, AActor*, uint32_t, void*, uint32_t);
+std::unordered_map<void**, CheckActivateFn> g_directVtables;
+bool g_directHooked = false;
+
+void AfterDamage(USequenceEvent* event) {
+    if (!event->IsA(USeqEvent_TakeDamage::StaticClass())) return;
+    auto* const damage = static_cast<USeqEvent_TakeDamage*>(event);
+    damage->CurrentDamage = damage->DamageThreshold <= 0.f ? 0.f : damage->CurrentDamage - damage->DamageThreshold;
+}
+
+uint32_t CheckActivateHook(USequenceEvent* event, AActor* originator, AActor* instigator, uint32_t test, void* outputs, uint32_t pushTop) {
+    loaderguard::Frame frame;
+    auto const it = g_directVtables.find(*reinterpret_cast<void***>(event));
+    if (it == g_directVtables.end()) return 0;
+    uint32_t const yes = it->second(event, originator, instigator, test, outputs, pushTop);
+    if (!yes || test) return yes;
+    if (!net::FollowsHost()) {
+        if (event->bEnabled || !HostRole() || !kismet::IsLevelKismet(event)) return yes;
+        if (g_eventVarStats.directOff++ < 10) Log("net host: a value for %s kept out of the level: it is switched off", PathOf(event).c_str());
+        return 0;
+    }
+    if (!kismet::BlocksOwnEvent(event)) return yes;
+    if (g_eventVarStats.direct++ < 10) Log("net join: our own values for %s kept out (the host's come)", PathOf(event).c_str());
+    AfterDamage(event);
+    return 0;
+}
+
+void DirectWritersUnpatchAll() {
+    for (auto const& [vtable, original] : g_directVtables) PatchSlot(vtable, kCheckActivateSlot, reinterpret_cast<void*>(original));
+    g_directVtables.clear();
+}
+
 void KismetHooksTick() {
     uintptr_t levels = kismet::LevelsSignature();
     if (levels == g_latentScannedLevels) return;
@@ -624,6 +662,15 @@ bool GameCodeInSlots(USequenceObject* o, void** vtable, size_t first, size_t cou
         return false;
     }
     return true;
+}
+
+void HookDirectWriter(UClass* cls) {
+    auto* const event = cls ? static_cast<USequenceObject*>(cls->ClassDefaultObject) : nullptr;
+    if (!event) return Log("net: WARNING an event class written past the setters has no default object: its values aren't kept out of the level");
+    void** const vtable = *reinterpret_cast<void***>(event);
+    if (g_directVtables.count(vtable) || !GameCodeInSlots(event, vtable, kCheckActivateSlot, 1)) return;
+    g_directVtables[vtable] = reinterpret_cast<CheckActivateFn>(vtable[kCheckActivateSlot]);
+    if (!PatchSlot(vtable, kCheckActivateSlot, reinterpret_cast<void*>(&CheckActivateHook))) g_directVtables.erase(vtable);
 }
 
 void HookWay(USequenceObject* o) {
@@ -661,10 +708,14 @@ void HookClassOf(USequenceObject* o, HookCounts& n) {
         auto original = reinterpret_cast<SpawnedFn>(vtable[kSpawnedSlot]);
         uintptr_t rva = reinterpret_cast<uintptr_t>(original) - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
         if (std::find(std::begin(kSpawnedRvas), std::end(kSpawnedRvas), rva) == std::end(kSpawnedRvas)) {
-            static unsigned warned = 0;
-            if (!storygame::NamesSpawnsOf(static_cast<USequenceOp*>(o)) && warned++ < 5)
-                Log("net: WARNING %s's spawn slot holds rva 0x%llx, not a factory's we know: its spawns aren't keyed", kismet::ClassShortName(o).c_str(),
-                    static_cast<unsigned long long>(rva));
+            static unsigned warned = 0, empty = 0;
+            auto* const step = static_cast<USequenceOp*>(o);
+            if (storygame::MakesNothing(step)) {
+                if (empty++ < 5) Log("net: the factory step %s names no factory: it makes nothing in any game", kismet::PathOf(o).c_str());
+            } else if (!storygame::NamesSpawnsOf(step) && warned++ < 5) {
+                Log("net: WARNING %s's spawn slot holds rva 0x%llx, not a factory's we know: its spawns aren't keyed (%s)", kismet::ClassShortName(o).c_str(),
+                    static_cast<unsigned long long>(rva), kismet::PathOf(o).c_str());
+            }
         } else if (PatchSpawnedSlot(vtable, reinterpret_cast<void*>(&SpawnedHook))) {
             g_spawnedVtables[vtable] = original, ++n.spawns;
         }
@@ -707,6 +758,11 @@ void NewWorld() {
 }
 
 void Tick() {
+    if (!g_directHooked && EngineReady() && loaderguard::Available()) {
+        g_directHooked = true;
+        HookDirectWriter(USeqEvent_RigidBodyCollision::StaticClass());
+        HookDirectWriter(USeqEvent_TakeDamage::StaticClass());
+    }
     KismetHooksTick();
 }
 
@@ -715,6 +771,7 @@ void Uninstall() {
     LatentUnpatchAll();
     storygame::UnhookStepsOwn();
     SetVarsUnpatchAll();
+    DirectWritersUnpatchAll();
 }
 
 void Admit(UObject* sequence) {
@@ -757,7 +814,7 @@ unsigned Routed() { return g_routes.rewrites; }
 unsigned RoutedChanged() { return g_routes.changed; }
 
 void LogStats() {
-    Log("net events' variables: %zu classes hooked; our own blocked %u", g_setVarsVtables.size(), g_eventVarStats.ownBlocked);
+    Log("net events' variables: %zu classes hooked; our own blocked %u; of events written past the setters, %zu classes hooked, our own kept out %u, the host's of switched off ones %u", g_setVarsVtables.size(), g_eventVarStats.ownBlocked, g_directVtables.size(), g_eventVarStats.direct, g_eventVarStats.directOff);
     Log("net timed steps: %zu classes hooked; at the host's end: ours held then released %u, forced %u, native %u (held %u); "
         "outputs differed %u, inputs while held %u, released with their own outputs %u",
         g_latentVtables.size(), g_latentStats.released, g_latentStats.forced, g_latentStats.native, g_latentStats.held,

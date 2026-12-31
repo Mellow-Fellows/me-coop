@@ -1578,6 +1578,10 @@ void BeforeSave(char const* why) {
     if (g_installed) Signal(why, R::kLootCloseSave, Rest::Now, Removal::NowHud);
 }
 
+void HostTutorialBox() {
+    if (g_installed) Signal("a tutorial box of the host's", R::kLootCloseMenu, Rest::Now, Removal::NowNoHud);
+}
+
 void HostPassEnded(bool turnedPlayersOnly) {
     if (!g_installed) return;
     if (turnedPlayersOnly) hacks::Interrupt("a pass's paused unit", R::kLootCloseBox, hacks::When::Later);

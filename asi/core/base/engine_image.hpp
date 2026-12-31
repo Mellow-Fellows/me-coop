@@ -150,6 +150,7 @@ bool CheckSync(Image const& image, Sync const& table, Report const& report) {
     method("activated", table.activated);
     method("deActivated", table.deActivated);
     method("activateEvent", table.activateEvent);
+    method("checkActivate", table.checkActivate);
     method("queueSequenceOp", table.queueSequenceOp);
     method("queueDelayed", table.queueDelayed);
     held("receivedImpulse", table.receivedImpulse);
@@ -174,7 +175,7 @@ bool CheckSync(Image const& image, Sync const& table, Report const& report) {
     one("collectGarbage", table.collectGarbage);
     one("periodicCollectReturn", table.periodicCollectReturn);
     one("blockStepCollectReturn", table.blockStepCollectReturn);
-    static_assert(sizeof(Sync) == 77 * 8);
+    static_assert(sizeof(Sync) == 80 * 8);
     return ok;
 }
 

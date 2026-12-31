@@ -5,13 +5,16 @@
 
 #include <windows.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #include "LESDK/Headers.hpp"
 #include "core/base/log.hpp"
 #include "core/ui/biosf.hpp"
+#include "core/ui/menu_stream.hpp"
 #include "core/ui/pointerimage.hpp"
 
 namespace pointers {
@@ -54,7 +57,7 @@ MoviePlace PlaceOf(UBioSFPanel* panel) {
     return {movie.Transform(), movie.Viewport()};
 }
 
-bool OwnOver(UBioSFPanel* panel, float* stageX, float* stageY, int* pixelX, int* pixelY) {
+bool OwnOver(UBioSFPanel* panel, place::Place* where, int* pixelX, int* pixelY) {
     if (!panel || !panel->IsVisible || !panel->bMouseVisible) return false;
     MoviePlace const m = PlaceOf(panel);
     int mx = 0, my = 0;
@@ -62,7 +65,8 @@ bool OwnOver(UBioSFPanel* panel, float* stageX, float* stageY, int* pixelX, int*
     int const px = mx - m.v.left, py = my - m.v.top;
     if (px < 0 || py < 0 || px >= m.v.width || py >= m.v.height) return false;
     *pixelX = mx, *pixelY = my;
-    *stageX = m.t.StageX(static_cast<float>(px)), *stageY = m.t.StageY(static_cast<float>(py));
+    float const stage[2] = {m.t.StageX(static_cast<float>(px)), m.t.StageY(static_cast<float>(py))};
+    *where = place::Of(flash::Movie::Of(panel).Raw(), stage);
     return true;
 }
 
@@ -88,7 +92,10 @@ bool Over(Drawn* d, char const* whose, UBioSFPanel* panel, Pointer const& p, cha
         return EndDrawn(d, whose, "no stage transform or viewport"), false;
     }
     if (d->showing && d->panel != p.panel) EndDrawn(d, whose, "another panel");
-    d->draw = true, d->x = m.PixelX(p.stageX), d->y = m.PixelY(p.stageY), d->place = m, d->panel = p.panel;
+    place::Here(flash::Movie::Of(panel).Raw(), p.where, menustream::Pressed(), d->stage);
+    double const now = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    d->glide.Step(!d->showing, std::exchange(d->where, p.where) != p.where, m.PixelX(d->stage[0]), m.PixelY(d->stage[1]), now);
+    d->draw = true, d->x = d->glide.x, d->y = d->glide.y, d->place = m, d->panel = p.panel;
     return true;
 }
 
@@ -97,9 +104,9 @@ bool Place(Drawn* d, char const* whose, Pointer const& p, float clipX, float cli
     d->clipX = clipX, d->clipY = clipY;
     if (!d->showing) {
         MoviePlace const& m = d->place;
-        mecoop::Log("pointing: %s pointer shows over our %s at stage %.1f %.1f: our pixel %.1f %.1f (canvas %.0f x %.0f, the movie's transform %.5f %.5f "
+        mecoop::Log("pointing: %s pointer shows over our %s at stage %.1f %.1f%s%s: our pixel %.1f %.1f (canvas %.0f x %.0f, the movie's transform %.5f %.5f "
             "%.2f %.2f, its viewport %d %d %d x %d)",
-            whose, d->panel.c_str(), p.stageX, p.stageY, d->x, d->y, clipX, clipY, m.t.sx, m.t.sy, m.t.ox, m.t.oy, m.v.left, m.v.top, m.v.width,
+            whose, d->panel.c_str(), d->stage[0], d->stage[1], p.where.clip.empty() ? "" : " on ", p.where.clip.c_str(), d->x, d->y, clipX, clipY, m.t.sx, m.t.sy, m.t.ox, m.t.oy, m.v.left, m.v.top, m.v.width,
             m.v.height);
         d->showing = true, d->frames = 0;
     }

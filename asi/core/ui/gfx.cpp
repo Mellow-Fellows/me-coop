@@ -9,6 +9,7 @@
 #include <cstring>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "LESDK/Headers.hpp"
 #include "core/base/loader_guard.hpp"
@@ -167,6 +168,30 @@ MovieViewport Movie::Viewport() const {
     Slot<GetViewportFn>(raw_, kGetViewport)(raw_, vp);
     return {vp[2], vp[3], vp[4], vp[5]};
 }
+
+double LoadToken() {
+    static double const s_token = static_cast<double>(GetTickCount64() % 1000000000ull) + 1;
+    return s_token;
+}
+
+bool MovieMark::On(Movie const& movie) const {
+    if (!movie || movie.Raw() != raw_) return false;
+    if (movie.Number(variable_, -1) == LoadToken()) return true;
+    static unsigned s_lines = 0;
+    if (!std::exchange(told_, true) && s_lines++ < 50) mecoop::Log("gfx: a new movie at the old one's address (%s isn't in it): what we made there is made again", variable_);
+    return false;
+}
+
+bool MovieMark::Put(Movie const& movie) {
+    movie.Set(variable_, Value(LoadToken()));
+    bool const stuck = movie && movie.Number(variable_, -1) == LoadToken();
+    raw_ = stuck ? movie.Raw() : nullptr, told_ = false;
+    static bool s_said = false;
+    if (!stuck && !std::exchange(s_said, true)) mecoop::Log("gfx: WARNING a movie doesn't keep our mark %s: nothing of ours is made in it", variable_);
+    return stuck;
+}
+
+void MovieMark::Wipe(Movie const& movie) const { movie.Set(variable_, Value()); }
 
 bool ViewMouse(int* x, int* y) {
     if (!GEngine || !*GEngine || !(*GEngine)->IsA(UGameEngine::StaticClass())) return false;

@@ -542,6 +542,12 @@ void PutLine(char const* side, APawn* pawn, UBioGameProperty* gp, uintptr_t call
 
 }
 
+namespace {
+std::vector<UBioGameProperty*> g_adding;
+}
+bool Adding() { return !g_adding.empty(); }
+void FrameStart() { g_adding.clear(); }
+
 bool OnPropertyAdd(UObject* manager, UObject* property, UObject* target, uintptr_t callerRva, bool before) {
     UBioGameProperty* const gp = AsProperty(property);
     if (!gp || !Timed(gp)) return true;
@@ -550,6 +556,7 @@ bool OnPropertyAdd(UObject* manager, UObject* property, UObject* target, uintptr
     if (!pawn) return true;
     bool const client = net::ClientInSession();
     if (before) {
+        if (!client) g_adding.push_back(gp);
         if (!client || g_off) return true;
         if (gp == g_applying) return true;
         counters::Add("statuses: our own status put on a pawn not made (the host's record brings it)", NameText(gp->m_nmGamePropertyName), "rva 0x%llx",
@@ -558,6 +565,7 @@ bool OnPropertyAdd(UObject* manager, UObject* property, UObject* target, uintptr
         g_refused[gp] = gp;
         return false;
     }
+    if (auto const it = std::find(g_adding.begin(), g_adding.end(), gp); it != g_adding.end()) g_adding.erase(it, g_adding.end());
     float left = 0;
     bool const took = TimeoutOf(manager, gp, &left);
     if (client) {

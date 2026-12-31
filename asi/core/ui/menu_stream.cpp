@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <deque>
@@ -60,46 +61,93 @@ char const* g_waitWhy = nullptr;
 uint64_t g_frames = 0;
 uint64_t g_injectFrame = 0;
 int g_logged = 0;
-Event g_pendingMove{};
-bool g_haveMove = false;
+double NowMs() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+struct {
+    void* movie = nullptr;
+    std::string panel;
+    place::Place now, before;
+    std::string taker;
+    bool drags = false;
+    bool moved = false;
+    uint8_t from = 0;
+    uint32_t frame = 0;
+} g_mouse;
+struct {
+    void* movie = nullptr;
+    place::Place where;
+    std::string taker;
+    bool step = true;
+} g_said;
+struct {
+    void* movie = nullptr;
+    std::string panel;
+    place::Place where;
+    float at[2] = {};
+    bool fresh = false;
+} g_anchor;
+struct {
+    void* movie = nullptr;
+    float at[2] = {};
+    void* advanced = nullptr;
+    float advancedAt[2] = {};
+} g_mouseHere;
+unsigned g_elsewhereLogged = 0;
+place::Held g_pressed;
+void* g_letGo = nullptr;
 struct MenuPointer {
     bool have = false;
     bool hidden = false;
     std::string panel;
-    float stage[2] = {};
+    place::Place where;
 
     bool At(Event const& m) {
-        if (hidden && have && TypeOf(m.event) == kMouseMove && stage[0] == m.stage[0] && stage[1] == m.stage[1]) return false;
-        have = true, hidden = false, panel = m.panel, stage[0] = m.stage[0], stage[1] = m.stage[1];
+        if (hidden && have && TypeOf(m.event) == kMouseMove && where.stage[0] == m.where.stage[0] && where.stage[1] == m.where.stage[1]) return false;
+        have = true, hidden = false, panel = m.panel, where = m.where;
         return true;
     }
     bool Hide() { return !std::exchange(hidden, true) && have; }
 };
-MenuPointer g_hostPointer;
+struct {
+    MenuPointer p;
+    void* movie = nullptr;
+    std::string saidPanel;
+    place::Place said;
+    double saidMs = 0;
+} g_mine;
 struct OpeningQueue {
     uint32_t number = 0;
     std::deque<Event> queue;
     void (*skips)(Event const& e) = nullptr;
     bool closed = false;
-    MenuPointer others[session::kSlots];
+    MenuPointer others[session::kSlots + 1];
 };
 std::deque<OpeningQueue> g_openings;
 constexpr size_t kMostOpenings = 8;
 uint32_t g_opening = 0;
 uint32_t g_lastNumber = 0;
 unsigned g_strayLogged = 0;
-Event g_ownMove{};
-bool g_haveOwnMove = false;
+Event g_ownDrag{};
+bool g_haveOwnDrag = false;
 struct OwnButton {
     bool down = false;
     void* movie = nullptr;
     std::string panel;
     float stage[2] = {};
+    place::Held pressed;
     bool active = false;
 } g_own;
 unsigned g_ownSent = 0, g_ownLogged = 0;
 bool g_batchOpen = false;
 uint32_t g_batchFrame = 0, g_streamTaken = 0;
+bool g_stepSinceMove = true;
+struct {
+    double fromMs = 0;
+    unsigned frames = 0;
+    double fps = 0;
+    bool said = false;
+    unsigned passed = 0;
+} g_pace;
+constexpr double kBehindMs = 500;
 uint32_t g_hostFrame = 0;
 struct StreamStep {
     uint8_t from = 0;
@@ -130,6 +178,8 @@ std::string g_partnerDropTag;
 unsigned g_partnerTaken = 0, g_partnerDropped = 0, g_partnerLogged = 0;
 unsigned g_hostMovesHeld = 0;
 unsigned g_refusedLogged = 0;
+unsigned g_missingLogged = 0;
+std::string g_takingOn;
 uint8_t g_lastMouseFrom = 0;
 bool g_buttonDown = false;
 uint8_t g_downBy = 0;
@@ -145,10 +195,6 @@ bool g_ownRelease = false;
 std::set<std::string> g_mouseKnown;
 Event g_refusedMove{};
 bool g_haveRefusedMove = false;
-struct StillMove {
-    void* movie = nullptr;
-    float stage[2] = {};
-} g_still;
 std::vector<Event> g_outbox;
 uint64_t g_inputsReceived = 0, g_inputsTaken = 0;
 
@@ -163,23 +209,75 @@ bool IsLeft(void const* event) {
     return button == 0;
 }
 
-void Put(Event const& e, bool step) {
-    if (g_haveMove) g_outbox.push_back(g_pendingMove), g_haveMove = false;
+void* MovieOf(std::string const& panel) {
+    return flash::Movie::Of(g_game.PanelOf ? g_game.PanelOf(panel) : flash::FindPanel(panel.c_str())).Raw();
+}
+
+Passes PassesAt(bool drags, std::string const& taker) {
+    return drags ? Passes::Drag : taker.empty() ? Passes::Nothing : Passes::No;
+}
+
+bool Drags(void* movie) {
+    return movie && ((g_buttonDown && movie == g_downMovie) || movie == g_letGo);
+}
+
+void Released() {
+    if (std::exchange(g_letGo, nullptr)) g_pressed = {};
+}
+
+void Look(void* movie, std::string const& panel, float const (&stage)[2], uint8_t from) {
+    bool const drags = Drags(movie), same = g_mouse.movie == movie && g_mouse.now.stage[0] == stage[0] && g_mouse.now.stage[1] == stage[1];
+    g_mouse.from = from;
+    if (same && g_mouse.frame == g_hostFrame && g_mouse.drags == drags) return;
+    float const at[2] = {stage[0], stage[1]};
+    if (!same) g_mouse.movie = movie, g_mouse.panel = panel;
+    g_mouse.before = std::move(g_mouse.now);
+    g_mouse.now = place::Of(movie, at, drags ? &g_pressed : nullptr, &g_mouse.taker);
+    g_mouse.drags = drags, g_mouse.frame = g_hostFrame;
+}
+
+bool Counts(bool step) {
+    if (!g_mouse.movie) return false;
+    if (MovieOf(g_mouse.panel) != g_mouse.movie) return g_mouse = {}, false;
+    if (g_said.movie != g_mouse.movie || (g_said.step && g_mouse.moved)) return true;
+    place::Place const &now = g_mouse.now, &said = g_said.where;
+    if (now == said) return false;
+    if (step || g_mouse.drags || (said.held && !now.held) || g_mouse.taker != g_said.taker) return true;
+    return now.stage[0] == said.stage[0] && now.stage[1] == said.stage[1] && now == g_mouse.before;
+}
+
+void Say(bool step) {
+    bool const counts = Counts(step);
+    g_mouse.moved = false;
+    if (!counts) return;
+    Event e{};
+    SetType(&e, kMouseMove);
+    e.panel = g_mouse.panel, e.mouse = true, e.where = g_mouse.now, e.from = g_mouse.from, e.frame = g_mouse.frame;
+    e.passes = PassesAt(g_mouse.drags, g_mouse.taker);
     g_outbox.push_back(e);
-    if (step) g_still = {};
+    g_said = {g_mouse.movie, g_mouse.now, g_mouse.taker, false};
+}
+
+void Put(Event const& e, bool step) {
+    if (step && !e.ended && g_mouse.panel == e.panel) Say(true);
+    g_outbox.push_back(e);
+    if (step) g_said.step = true;
     if (step) g_streamSteps.push_back({e.from, !e.own && !e.ended && g_game.Turns && g_game.Turns(e)});
 }
 
-void Bytes(void* movie, Event const& m, uint8_t (&event)[kEventBytes], bool ofStage = false) {
+bool Bytes(void* movie, Event const& m, uint8_t (&event)[kEventBytes], float (&at)[2]) {
     memcpy(event, m.event, sizeof event);
+    bool named = true;
     if (m.mouse) {
         flash::StageTransform const t = flash::Movie(movie).Transform();
-        float at[2] = {m.stage[0], m.stage[1]};
-        if (g_game.FromShared && !ofStage) g_game.FromShared(m.panel, movie, at);
+        named = place::Here(movie, m.where, g_pressed, at);
+        if (int const type = TypeOf(event); !named && (type == kMouseDown || type == kMouseUp) && g_missingLogged++ < 12)
+            Log("mirror: WARNING %s event %d is on %s, which isn't here: taken at the sender's stage place %.1f,%.1f", m.panel.c_str(), type, m.where.clip.c_str(), at[0], at[1]);
         float x = t.sx != 0 ? t.PixelX(at[0]) : 0, y = t.sy != 0 ? t.PixelY(at[1]) : 0;
         memcpy(event + 4, &x, sizeof x);
         memcpy(event + 8, &y, sizeof y);
     }
+    return named;
 }
 
 struct LastClick {
@@ -213,40 +311,104 @@ bool Refused(Event const& m, char const* whose) {
 }
 
 Event Checked(Event m) {
-    if (m.own || m.ended) memset(m.event, 0, sizeof m.event), m.stage[0] = 0, m.stage[1] = 0;
+    if (m.own || m.ended) memset(m.event, 0, sizeof m.event), m.where = {};
     m.mouse = !m.own && !m.ended && IsMouse(TypeOf(m.event));
     return m;
+}
+
+void PressElsewhere(void* movie, std::string const& panel, float const (&at)[2]) {
+    if (g_mouseHere.advanced != movie || g_elsewhereLogged >= 12) return;
+    std::string found, there;
+    place::Of(movie, g_mouseHere.advancedAt, nullptr, &found), place::Of(movie, at, nullptr, &there);
+    if (found == there) return;
+    ++g_elsewhereLogged;
+    Log("mirror: WARNING a press on %s's %s: our movie's mouse was on %s before it", panel.c_str(), there.empty() ? "nothing" : there.c_str(), found.empty() ? "nothing" : found.c_str());
 }
 
 bool Inject(Event const& m) {
     if (m.own) {
         if (!RunOwn(m)) return false;
-        ++g_streamTaken;
+        ++g_streamTaken, g_stepSinceMove = true;
         return true;
     }
-    UBioSFPanel* const panel = g_game.PanelOf ? g_game.PanelOf(m.panel) : flash::FindPanel(m.panel.c_str());
-    void* movie = flash::Movie::Of(panel).Raw();
+    void* const movie = MovieOf(m.panel);
     if (!movie) return false;
     if (!g_game.CopyTakes || g_game.CopyTakes(m)) {
         alignas(8) uint8_t event[kEventBytes];
-        Bytes(movie, m, event);
+        float at[2] = {};
+        Bytes(movie, m, event, at);
+        bool const left = m.mouse && IsLeft(event);
+        if (left && TypeOf(event) == kMouseDown) PressElsewhere(movie, m.panel, at), g_pressed = place::Press(movie, at, m.where.clip), g_letGo = nullptr;
+        if (m.mouse) {
+            g_mouseHere.movie = movie, g_mouseHere.at[0] = at[0], g_mouseHere.at[1] = at[1];
+            g_anchor = {};
+            if (!m.where.clip.empty() && !m.where.held) g_anchor = {movie, m.panel, m.where, {at[0], at[1]}, true};
+        } else {
+            g_anchor = {};
+        }
         g_injecting = true;
         Handle(movie, event, m);
         g_injecting = false;
+        if (left && TypeOf(event) == kMouseUp) g_letGo = movie;
     }
-    if (IsStep(TypeOf(m.event))) ++g_streamTaken;
-    if (m.mouse && m.from == 0) g_hostPointer.At(m);
-    if (m.pad && m.from == 0) g_hostPointer.Hide();
+    if (IsStep(TypeOf(m.event))) ++g_streamTaken, g_stepSinceMove = true;
+    else g_stepSinceMove = false;
     return true;
 }
 
-void FlushOwnMove() {
-    if (g_haveOwnMove) g_game.ToHost(g_ownMove), g_haveOwnMove = false, ++g_ownSent;
+void Follow() {
+    if (std::exchange(g_anchor.fresh, false) || g_stopped || g_role != Role::Player || !g_anchor.movie || g_pressed.movie) return;
+    if (MovieOf(g_anchor.panel) != g_anchor.movie) return void(g_anchor = {});
+    float at[2];
+    Event e{};
+    SetType(&e, kMouseMove);
+    e.mouse = true, e.where = g_anchor.where;
+    alignas(8) uint8_t event[kEventBytes];
+    if (!Bytes(g_anchor.movie, e, event, at)) return;
+    if (at[0] == g_anchor.at[0] && at[1] == g_anchor.at[1]) return;
+    memcpy(g_anchor.at, at, sizeof at);
+    g_mouseHere.movie = g_anchor.movie, g_mouseHere.at[0] = g_anchor.at[0], g_mouseHere.at[1] = g_anchor.at[1];
+    g_injecting = true;
+    reinterpret_cast<HandleEventFn>((*reinterpret_cast<void***>(g_anchor.movie))[kHandleEvent / 8])(g_anchor.movie, event);
+    g_injecting = false;
+}
+
+void FlushOwnDrag() {
+    if (!std::exchange(g_haveOwnDrag, false)) return;
+    UBioSFPanel* const focus = flash::FocusPanel();
+    if (!focus || flash::Movie::Of(focus).Raw() != g_own.movie) return;
+    g_mine.said = g_ownDrag.where, g_mine.saidPanel = g_ownDrag.panel, g_mine.saidMs = NowMs();
+    g_game.ToHost(g_ownDrag), ++g_ownSent;
+}
+
+void PointerDue() {
+    if (!g_mine.p.have || g_mine.p.hidden || NowMs() - g_mine.saidMs < kPointerMs) return;
+    UBioSFPanel* const focus = flash::FocusPanel();
+    if (!focus || flash::Movie::Of(focus).Raw() != g_mine.movie) return;
+    Event e{};
+    e.panel = g_mine.p.panel, e.mouse = true, e.where = place::Of(g_mine.movie, g_mine.p.where.stage, g_own.down ? &g_own.pressed : nullptr);
+    if (e.panel == g_mine.saidPanel && e.where == g_mine.said) return;
+    SetType(&e, kMouseMove);
+    g_mine.said = e.where, g_mine.saidPanel = e.panel, g_mine.saidMs = NowMs();
+    e.opening = Opening();
+    if (g_role == Role::Host) return g_game.Points ? g_game.Points(e) : void();
+    e.seen = g_streamTaken;
+    g_game.ToHost(e), ++g_ownSent;
+}
+
+void TellHidden() {
+    Event e{};
+    e.opening = g_opening;
+    if (g_game.Points) g_game.Points(e);
+}
+
+void Points(void* movie, Event const& m) {
+    if (g_mine.p.At(m)) g_mine.movie = movie;
 }
 
 void Enter() {
-    g_hostPointer = {}, g_haveOwnMove = false, g_own = {}, g_lastClick = {};
-    g_batchOpen = false, g_batchFrame = 0, g_streamTaken = 0;
+    g_mine = {}, g_haveOwnDrag = false, g_own = {}, g_lastClick = {}, g_anchor = {}, g_mouseHere = {}, g_pressed = {}, g_letGo = nullptr;
+    g_batchOpen = false, g_batchFrame = 0, g_streamTaken = 0, g_stepSinceMove = true;
     g_waitLogged = false, g_waitWhy = nullptr;
     g_injectFrame = g_frames;
 }
@@ -282,12 +444,12 @@ void DropsClosed() {
 
 void ReleaseOwn();
 
-void SendRelease(float x, float y) {
+void SendRelease(place::Place const& where) {
     Event up{};
-    up.panel = g_own.panel, up.mouse = true, up.stage[0] = x, up.stage[1] = y;
+    up.panel = g_own.panel, up.mouse = true, up.where = where;
     SetType(&up, kMouseUp);
     up.opening = Opening(), up.seen = g_streamTaken, g_own.down = false;
-    FlushOwnMove(), g_game.ToHost(up), ++g_ownSent;
+    FlushOwnDrag(), g_game.ToHost(up), ++g_ownSent;
 }
 
 void ForwardOwn(void* movie, void const* event) {
@@ -316,32 +478,36 @@ void ForwardOwn(void* movie, void const* event) {
         memcpy(&x, static_cast<uint8_t const*>(event) + 4, sizeof x);
         memcpy(&y, static_cast<uint8_t const*>(event) + 8, sizeof y);
         m.mouse = true;
-        m.stage[0] = t.StageX(x), m.stage[1] = t.StageY(y);
-        if (g_game.ToShared) g_game.ToShared(m.panel, movie, m.stage);
+        m.where.stage[0] = t.StageX(x), m.where.stage[1] = t.StageY(y);
     }
     if (g_game.Refuses) {
         m.from = static_cast<uint8_t>(g_game.OwnSlot());
         if (g_game.Refuses(m)) return;
     }
     if (IsMouse(type)) {
+        Points(movie, m);
+        if (g_own.movie == movie) g_own.stage[0] = m.where.stage[0], g_own.stage[1] = m.where.stage[1];
         if (type == kMouseMove) {
-            if (g_own.movie == movie) g_own.stage[0] = m.stage[0], g_own.stage[1] = m.stage[1];
-            g_ownMove = m, g_haveOwnMove = true;
+            if (g_own.down) m.where = place::Of(movie, m.where.stage, &g_own.pressed), g_ownDrag = m, g_haveOwnDrag = true;
             return;
         }
+        FlushOwnDrag();
+        place::Held const pressed = g_own.down ? g_own.pressed : place::Held{};
+        if (type == kMouseDown && IsLeft(event))
+            g_own = {true, movie, m.panel, {m.where.stage[0], m.where.stage[1]}, place::Press(movie, m.where.stage), g_game.WindowActive && g_game.WindowActive()};
+        m.where = place::Of(movie, m.where.stage, &pressed);
     }
-    if (type == kMouseDown && IsLeft(event)) g_own = {true, movie, m.panel, {m.stage[0], m.stage[1]}, g_game.WindowActive && g_game.WindowActive()};
     if (releases) g_own.down = false;
-    FlushOwnMove();
     g_game.ToHost(m);
     ++g_ownSent;
-    Log("mirror: our own %s event %d goes to the host (stage %.1f,%.1f, the host's steps seen %u)", m.panel.c_str(), type, m.stage[0], m.stage[1], m.seen);
+    Log("mirror: our own %s event %d goes to the host (stage %.1f,%.1f, the host's steps seen %u)%s%s", m.panel.c_str(), type, m.where.stage[0], m.where.stage[1], m.seen,
+        m.where.clip.empty() ? "" : " on ", m.where.clip.c_str());
 }
 
 void TakeEvent(void* movie, void const* event, Event const& m, uint8_t from) {
     Event e = m;
     e.from = from, e.frame = g_hostFrame, e.seen = 0;
-    g_partnerFrom = from, g_takingItem = true, g_takingPad = m.pad;
+    g_partnerFrom = from, g_takingItem = true, g_takingPad = m.pad, g_takingOn = m.where.clip;
     Handle(movie, event, e);
     g_partnerFrom = 0, g_takingItem = false, g_takingPad = false;
 }
@@ -355,6 +521,8 @@ int Holder() {
 void HoldEnds(void* into) {
     if (into != g_downMovie) std::erase_if(g_owed, [](OwedRelease const& o) { return o.movie == g_downMovie; }), g_owed.push_back({g_downMovie, g_downPanel});
     g_buttonDown = false;
+    if (into && into == g_downMovie) g_letGo = into;
+    else g_pressed = {};
 }
 
 std::vector<OwedRelease>::iterator OwedOnTop() {
@@ -368,12 +536,13 @@ bool GiveOwed() {
     if (o == g_owed.end()) return false;
     void* const movie = o->movie;
     Event off{};
-    off.panel = o->panel, off.mouse = true, off.stage[0] = kOff, off.stage[1] = kOff;
+    off.panel = o->panel, off.mouse = true, off.where.stage[0] = kOff, off.where.stage[1] = kOff;
     SetType(&off, o->left ? kMouseUp : kMouseMove);
     if (!std::exchange(o->left, true)) Log("mirror: %s gets the release that went to another menu", off.panel.c_str());
     else g_owed.erase(o);
     alignas(8) uint8_t event[kEventBytes];
-    Bytes(movie, off, event, true);
+    float at[2];
+    Bytes(movie, off, event, at);
     TakeEvent(movie, event, off, kNobody);
     return true;
 }
@@ -455,6 +624,7 @@ void TakePartnerItem(PartnerItem const& it) {
     char const* const tag = focus ? focus->nmTag.GetName() : nullptr;
     if (!movie || !tag) return Undelivered(it);
     alignas(8) uint8_t event[kEventBytes] = {};
+    float at[2] = {};
     int const type = TypeOf(it.m.event);
     int const player = it.slot + 1;
     if (_stricmp(tag, it.m.panel.c_str()) != 0) {
@@ -501,10 +671,10 @@ void TakePartnerItem(PartnerItem const& it) {
         Event e = it.m;
         e.from = static_cast<uint8_t>(it.slot), e.frame = g_hostFrame, e.seen = 0;
         Put(e, true);
-        size_t const at = g_outbox.size() - 1, step = g_streamSteps.size() - 1;
+        size_t const last = g_outbox.size() - 1, step = g_streamSteps.size() - 1;
         if (RunOwn(e)) return ++g_partnerTaken, Log("mirror: player %d's %s step %u taken by our movie", player, e.panel.c_str(), e.own);
-        if (at >= g_outbox.size() || step >= g_streamSteps.size()) return;
-        g_outbox.erase(g_outbox.begin() + static_cast<std::ptrdiff_t>(at)), g_streamSteps.erase(g_streamSteps.begin() + static_cast<std::ptrdiff_t>(step));
+        if (last >= g_outbox.size() || step >= g_streamSteps.size()) return;
+        g_outbox.erase(g_outbox.begin() + static_cast<std::ptrdiff_t>(last)), g_streamSteps.erase(g_streamSteps.begin() + static_cast<std::ptrdiff_t>(step));
         ++g_partnerDropped;
         TellDropped(it.slot, it.m, type);
         Log("mirror: player %d's %s step %u refused by our menu", player, e.panel.c_str(), e.own);
@@ -515,23 +685,23 @@ void TakePartnerItem(PartnerItem const& it) {
         again.left = true;
         g_partnerQueue.push_front(std::move(again));
         Event off = it.m;
-        off.stage[0] = kOff, off.stage[1] = kOff;
-        Bytes(movie, off, event, true);
+        off.where = {{kOff, kOff}, {}, {}};
+        Bytes(movie, off, event, at);
         return TakeEvent(movie, event, off, kNobody);
     }
     if (it.leads && !g_partnerQueue.empty() && g_partnerQueue.front().slot == it.slot && TypeOf(g_partnerQueue.front().m.event) == it.leads)
         g_partnerQueue.front().force = true;
-    Bytes(movie, it.m, event);
+    Bytes(movie, it.m, event, at);
     if (it.slot) {
         ++g_partnerTaken;
         if (type == kMouseDown && IsLeft(event)) g_partners[it.slot - 1].down = true;
         if (type == kMouseUp && IsLeft(event)) g_partners[it.slot - 1].down = false;
         if (type != kMouseMove)
-            Log("mirror: player %d's %s event %d taken by our movie (stage %.1f,%.1f)", player, it.m.panel.c_str(), type, it.m.stage[0], it.m.stage[1]);
+            Log("mirror: player %d's %s event %d taken by our movie (stage %.1f,%.1f)", player, it.m.panel.c_str(), type, it.m.where.stage[0], it.m.where.stage[1]);
         else if (g_partnerLogged < 12)
-            ++g_partnerLogged, Log("mirror: player %d's %s move taken by our movie (stage %.1f,%.1f)", player, it.m.panel.c_str(), it.m.stage[0], it.m.stage[1]);
+            ++g_partnerLogged, Log("mirror: player %d's %s move taken by our movie (stage %.1f,%.1f)", player, it.m.panel.c_str(), it.m.where.stage[0], it.m.where.stage[1]);
     } else if (it.m.mouse && type != kMouseMove) {
-        Log("mirror: our own %s event %d taken after a player's click (stage %.1f,%.1f)", it.m.panel.c_str(), type, it.m.stage[0], it.m.stage[1]);
+        Log("mirror: our own %s event %d taken after a player's click (stage %.1f,%.1f)", it.m.panel.c_str(), type, it.m.where.stage[0], it.m.where.stage[1]);
     }
     TakeEvent(movie, event, it.m, static_cast<uint8_t>(it.slot));
     if (type == kMouseUp && IsLeft(event) && g_buttonDown && g_downBy == it.slot) HoldEnds(movie);
@@ -558,9 +728,28 @@ bool HostWentOn() {
     return false;
 }
 
+bool PassesOver(std::deque<Event> const& queue) {
+    if (queue.size() < 2 || queue[0].own || queue[0].passes == Passes::No || !queue[1].mouse || TypeOf(queue[1].event) != kMouseMove || queue[1].panel != queue[0].panel) return false;
+    return queue[0].passes == Passes::Drag ? queue[1].passes == Passes::Drag : !g_stepSinceMove;
+}
+
+void TellPace() {
+    double const now = NowMs();
+    if (++g_pace.frames, now - g_pace.fromMs >= 1000) g_pace.fps = g_pace.fromMs ? g_pace.frames * 1000 / (now - g_pace.fromMs) : 0, g_pace.fromMs = now, g_pace.frames = 0;
+    std::deque<Event> const* const queue = g_openings.empty() ? nullptr : &g_openings.front().queue;
+    if (!queue || queue->empty()) {
+        if (std::exchange(g_pace.said, false)) Log("mirror: our copy is up to the host's menu again (%.0f frames a second here, %u moves passed over so far)", g_pace.fps, g_pace.passed);
+        return;
+    }
+    if (g_pace.said || now - queue->front().came < kBehindMs) return;
+    g_pace.said = true;
+    Log("mirror: our copy of %s is %.0f ms behind the host's: %zu inputs wait, %.0f frames a second here", queue->front().panel.c_str(), now - queue->front().came, queue->size(), g_pace.fps);
+}
+
 void Pump() {
     if (g_stopped) return;
     auto const waits = [] { return !g_openings.empty() && !g_openings.front().queue.empty(); };
+    TellPace();
     DropsClosed();
     if (waits() && g_openings.front().closed) return ++g_inputsTaken, Ended();
     while (waits()) {
@@ -570,6 +759,10 @@ void Pump() {
         uint32_t const opening = g_openings.front().number;
         if (g_batchOpen && front.frame != g_batchFrame) return;
         if (front.ended) return ++g_inputsTaken, Ended();
+        if (PassesOver(g_openings.front().queue)) {
+            g_openings.front().queue.pop_front(), ++g_inputsTaken, ++g_pace.passed;
+            continue;
+        }
         if (Inject(front)) {
             if (g_stopped || g_role != Role::Player || Opening() != opening) return;
             g_batchOpen = true, g_batchFrame = front.frame;
@@ -582,8 +775,8 @@ void Pump() {
         size_t const waiting = g_openings.front().queue.size();
         if (!g_waitLogged || (flight && flight != g_waitWhy)) {
             g_waitLogged = true, g_waitWhy = flight;
-            Log("mirror: the host's menu %s isn't open here yet: %zu inputs wait for it (in flight here: %s)", front.panel.c_str(), waiting,
-                flight ? flight : "nothing yet");
+            Log("mirror: the host's menu %s isn't open here yet: %zu inputs wait for it (in flight here: %s; %.0f frames a second here)", front.panel.c_str(), waiting,
+                flight ? flight : "nothing yet", g_pace.fps);
         }
         if (!flight && HostWentOn()) {
             Log("mirror: WARNING the host's menu %s isn't open here and nothing here brings it, the host gone on past it; %zu inputs dropped",
@@ -598,11 +791,8 @@ void Pump() {
 void ReleaseOwn() {
     if (g_role == Role::None || g_stopped || !g_own.down) return;
     if (g_role == Role::Player) {
-        float off[2] = {kOff, kOff};
-        UBioSFPanel* const panel = g_game.PanelOf ? g_game.PanelOf(g_own.panel) : flash::FindPanel(g_own.panel.c_str());
-        if (void* const movie = flash::Movie::Of(panel).Raw(); movie && g_game.ToShared) g_game.ToShared(g_own.panel, movie, off);
         Log("mirror: our button came up outside %s: the host gets its release", g_own.panel.c_str());
-        return SendRelease(off[0], off[1]);
+        return SendRelease({{kOff, kOff}, {}, {}});
     }
     g_own.down = false;
     if (g_buttonDown && g_downBy == 0) return HoldEnds(nullptr);
@@ -640,6 +830,11 @@ uint32_t NewNumber() {
     return ++g_lastNumber;
 }
 
+static void Send() {
+    for (Event& m : g_outbox) m.opening = g_opening, g_game.ToPlayers(m);
+    g_outbox.clear();
+}
+
 void Begin(Role role, uint32_t opening) {
     if (role == Role::Player && g_role == Role::Player) {
         if (g_stopped || OpeningOf(opening)) return;
@@ -655,7 +850,7 @@ void Begin(Role role, uint32_t opening) {
     else if (g_role != Role::None) End();
     g_role = role, g_stopped = false;
     g_logged = 0;
-    g_haveMove = false;
+    g_mouse = {}, g_said = {}, g_pace = {}, g_missingLogged = 0, g_elsewhereLogged = 0;
     g_frames = 0;
     g_ownSent = 0, g_ownLogged = 0;
     Enter();
@@ -666,7 +861,7 @@ void Begin(Role role, uint32_t opening) {
     for (Partner& p : g_partners) p = {};
     g_partnerQueue.clear(), g_partnerFrom = 0, g_partnerDropTag.clear(), g_partnerTaken = 0, g_partnerDropped = 0, g_partnerLogged = 0, g_hostMovesHeld = 0, g_lastMouseFrom = 0;
     g_outbox.clear(), g_inputsTaken = g_inputsReceived;
-    g_takingPad = false, g_buttonDown = false, g_ownRelease = false, g_owed.clear(), g_mouseKnown.clear(), g_still = {}, g_refusedLogged = 0, g_haveRefusedMove = false, g_strayLogged = 0;
+    g_takingPad = false, g_buttonDown = false, g_ownRelease = false, g_owed.clear(), g_mouseKnown.clear(), g_refusedLogged = 0, g_haveRefusedMove = false, g_strayLogged = 0;
 }
 
 void Close() {
@@ -674,8 +869,9 @@ void Close() {
     Event e{};
     e.ended = true;
     e.frame = g_hostFrame + 1;
+    g_mouse = {};
     Put(e, true);
-    Flush();
+    Send();
     End();
 }
 
@@ -687,8 +883,8 @@ void End() {
     else Log("mirror: our own input sent to the host: %u", g_ownSent);
     g_role = Role::None;
     g_openings.clear(), g_opening = 0;
-    g_haveMove = false;
-    g_haveOwnMove = false, g_own = {}, g_hostPointer = {};
+    g_mouse = {}, g_pressed = {}, g_letGo = nullptr, g_anchor = {};
+    g_haveOwnDrag = false, g_own = {}, g_mine = {};
     for (Partner& p : g_partners) p = {};
     g_partnerQueue.clear(), g_streamSteps.clear(), g_settled = 0, g_rested.clear(), g_outbox.clear();
     g_waitLogged = false;
@@ -699,13 +895,11 @@ void Stop() {
     ReleaseOwn();
     g_stopped = true;
     for (OpeningQueue& o : g_openings) o.queue.clear();
-    g_haveMove = false;
 }
 
 void Flush() {
-    if (g_haveMove) g_outbox.push_back(g_pendingMove), g_haveMove = false;
-    for (Event& m : g_outbox) m.opening = g_opening, g_game.ToPlayers(m);
-    g_outbox.clear();
+    Say(false);
+    Send();
 }
 
 uint32_t Own(uint8_t own, char const* panel, std::string text) {
@@ -719,7 +913,7 @@ uint32_t Own(uint8_t own, char const* panel, std::string text) {
         return Steps();
     }
     e.opening = Opening(), e.seen = g_streamTaken;
-    FlushOwnMove();
+    FlushOwnDrag();
     g_game.ToHost(e);
     ++g_ownSent;
     Log("mirror: our own %s step %u goes to the host (the host's steps seen %u)", panel, own, e.seen);
@@ -728,7 +922,7 @@ uint32_t Own(uint8_t own, char const* panel, std::string text) {
 
 void PageTurned(char const* panel) {
     if (g_role != Role::Host) return;
-    g_mouseKnown.erase(panel), g_still = {};
+    g_mouseKnown.erase(panel), g_said.step = true;
     size_t dropped = 0;
     std::deque<PartnerItem> stay;
     for (PartnerItem& it : g_partnerQueue) {
@@ -770,8 +964,7 @@ bool OnMovieEvent(void* movie, void const* event) {
         memcpy(&x, static_cast<uint8_t const*>(event) + 4, sizeof x);
         memcpy(&y, static_cast<uint8_t const*>(event) + 8, sizeof y);
         m.mouse = true;
-        m.stage[0] = t.StageX(x), m.stage[1] = t.StageY(y);
-        if (g_game.ToShared) g_game.ToShared(m.panel, movie, m.stage);
+        m.where.stage[0] = t.StageX(x), m.where.stage[1] = t.StageY(y);
     }
     if (!g_takingItem && IsInput(type)) {
         if (g_game.Refuses && g_game.Refuses(m)) {
@@ -783,9 +976,10 @@ bool OnMovieEvent(void* movie, void const* event) {
     }
     if (IsMouse(type)) {
         if (!g_takingItem) {
-            if (type == kMouseDown && IsLeft(event)) g_own = {true, movie, m.panel, {}, g_game.WindowActive && g_game.WindowActive()};
+            Points(movie, m);
+            if (type == kMouseDown && IsLeft(event)) g_own = {true, movie, m.panel, {}, place::Press(movie, m.where.stage), g_game.WindowActive && g_game.WindowActive()};
             if (type == kMouseUp && IsLeft(event)) g_own.down = false;
-            if (g_own.movie == movie) g_own.stage[0] = m.stage[0], g_own.stage[1] = m.stage[1];
+            if (g_own.movie == movie) g_own.stage[0] = m.where.stage[0], g_own.stage[1] = m.where.stage[1];
         }
         bool const inFlight = !g_takingItem && PartnerInFlight();
         if (inFlight && type == kMouseMove) return ++g_hostMovesHeld, false;
@@ -793,7 +987,7 @@ bool OnMovieEvent(void* movie, void const* event) {
                               !g_mouseKnown.contains(m.panel);
         if (inFlight || (!g_takingItem && type != kMouseMove && g_lastMouseFrom != 0) || unplaced) {
             Event held{};
-            held.panel = m.panel, memcpy(held.event, m.event, sizeof held.event), held.mouse = true, held.stage[0] = m.stage[0], held.stage[1] = m.stage[1];
+            held.panel = m.panel, memcpy(held.event, m.event, sizeof held.event), held.mouse = true, held.where = m.where;
             Event move = held;
             SetType(&move, kMouseMove);
             g_partnerQueue.push_back({0, move, false});
@@ -803,20 +997,23 @@ bool OnMovieEvent(void* movie, void const* event) {
             else Log("mirror: our own %s mouse event %d waits: the first on that menu (a move off the buttons and one to our place first)", m.panel.c_str(), type);
             return false;
         }
-        if (type == kMouseMove && g_game.skipStillMoves) {
-            if (!m.from && g_lastMouseFrom == 0 && g_still.movie == movie && g_still.stage[0] == m.stage[0] && g_still.stage[1] == m.stage[1]) return true;
-            g_still = {movie, {m.stage[0], m.stage[1]}};
-        }
         g_lastMouseFrom = m.from;
         if (g_game.pressFromElsewhere && type == kMouseMove) g_mouseKnown.insert(m.panel);
         if (g_logged < 6)
             ++g_logged, Log("mirror: %s mouse %d at %.1f,%.1f px -> stage %.1f,%.1f (transform %.4f %.4f %.1f %.1f)", m.panel.c_str(), type, x, y,
-                            m.stage[0], m.stage[1], t.sx, t.sy, t.ox, t.oy);
-        if (type == kMouseMove && !m.from) {
-            g_pendingMove = m, g_haveMove = true;
+                            m.where.stage[0], m.where.stage[1], t.sx, t.sy, t.ox, t.oy);
+        if (type == kMouseMove && !g_takingItem) {
+            Look(movie, m.panel, m.where.stage, 0), g_mouse.moved = true;
             return true;
         }
+        if (type != kMouseMove && g_mouse.movie == movie) Say(true);
+        if (m.from != kNobody) {
+            Look(movie, m.panel, m.where.stage, m.from);
+            m.where = g_mouse.now;
+            if (type == kMouseMove) m.passes = PassesAt(g_mouse.drags, g_mouse.taker);
+        }
     } else {
+        if (m.pad && !g_takingItem && HidePointer(0, g_opening)) TellHidden();
         if (m.pad && !g_takingItem && g_game.Before) return g_partnerQueue.push_back({0, m, false}), false;
         if (g_logged < 12) {
             ++g_logged;
@@ -827,7 +1024,7 @@ bool OnMovieEvent(void* movie, void const* event) {
     if (!IsInput(type)) return true;
     if (type == kMouseDown && IsLeft(event)) {
         if (g_buttonDown && g_downMovie != movie) HoldEnds(movie);
-        g_buttonDown = true, g_downBy = m.from, g_downMovie = movie, g_downPanel = m.panel;
+        g_buttonDown = true, g_downBy = m.from, g_downMovie = movie, g_downPanel = m.panel, g_pressed = place::Press(movie, m.where.stage, g_takingItem ? g_takingOn : std::string()), g_letGo = nullptr;
     }
     if (type == kMouseUp && IsLeft(event)) {
         if (g_buttonDown && (g_downMovie == movie || g_downBy == m.from)) HoldEnds(movie);
@@ -835,6 +1032,13 @@ bool OnMovieEvent(void* movie, void const* event) {
     }
     if (!g_takingItem) Before(movie, event, m);
     Put(m, IsStep(type));
+    if (m.mouse) {
+        g_said = {movie, m.where, m.from == kNobody ? std::string() : g_mouse.taker, IsStep(type)};
+        if (m.from == kNobody) g_mouse = {};
+        else if (type != kMouseMove) Look(movie, m.panel, m.where.stage, m.from);
+        g_mouse.moved = false;
+        if (type == kMouseDown && g_mouse.movie) g_said.where = g_mouse.now;
+    }
     return true;
 }
 
@@ -849,7 +1053,7 @@ void FromHost(Event const& m) {
         if (g_strayLogged++ < 12) Log("mirror: WARNING a step of the host's opening %u, which never began here, dropped", m.opening);
         return;
     }
-    o->queue.push_back(Checked(m)), ++g_inputsReceived;
+    o->queue.push_back(Checked(m)), o->queue.back().came = NowMs(), ++g_inputsReceived;
 }
 
 bool FromPlayer(int slot, Event const& e) {
@@ -887,23 +1091,26 @@ bool FromPlayer(int slot, Event const& e) {
 }
 
 bool HidePointer(int slot, uint32_t opening) {
-    if (g_role != Role::Host || opening != g_opening || slot < 1 || slot > session::kSlots) return false;
-    return g_partners[slot - 1].pointer.Hide();
+    if (g_role != Role::Host || opening != g_opening || slot < 0 || slot > session::kSlots) return false;
+    if (slot) return g_partners[slot - 1].pointer.Hide();
+    if (!g_mine.p.Hide() || g_mine.saidPanel.empty()) return false;
+    g_mine.saidPanel.clear();
+    return true;
 }
 
-void OtherPointer(int slot, uint32_t opening, char const* panel, float const stage[2]) {
-    if (g_role != Role::Player || slot < 1 || slot > session::kSlots || slot == g_game.OwnSlot()) return;
+void OtherPointer(int slot, uint32_t opening, char const* panel, place::Place const& where) {
+    if (g_role != Role::Player || slot < 0 || slot > session::kSlots || slot == g_game.OwnSlot()) return;
     if (!*panel) {
         bool had = false;
-        for (OpeningQueue& o : g_openings) had = std::exchange(o.others[slot - 1], {}).have || had;
+        for (OpeningQueue& o : g_openings) had = std::exchange(o.others[slot], {}).have || had;
         if (had) Log("mirror: player %d's pointer over our creation is gone (it left%s)", slot + 1, g_game.OnPad ? ", or plays on a pad" : "");
         return;
     }
     OpeningQueue* const o = OpeningOf(opening);
     if (!o) return;
-    MenuPointer& p = o->others[slot - 1];
-    if (!p.have) Log("mirror: player %d's pointer shows over our creation (the host's relay)", slot + 1);
-    p.have = true, p.panel = panel, p.stage[0] = stage[0], p.stage[1] = stage[1];
+    MenuPointer& p = o->others[slot];
+    if (!p.have) Log("mirror: player %d's pointer shows over our creation (the host's word)", slot + 1);
+    p.have = true, p.panel = panel, p.where = where;
 }
 
 bool PlayerGone(int slot) {
@@ -913,7 +1120,7 @@ bool PlayerGone(int slot) {
     bool const down = p.down && p.pointer.have;
     if (down) {
         Event up{};
-        up.panel = p.pointer.panel, up.mouse = true, up.stage[0] = p.pointer.stage[0], up.stage[1] = p.pointer.stage[1];
+        up.panel = p.pointer.panel, up.mouse = true, up.where = p.pointer.where;
         SetType(&up, kMouseUp);
         g_partnerQueue.push_back({slot, up, true});
     }
@@ -930,10 +1137,12 @@ void LetGo() {
 void ReleaseWhenAway() {
     if (!g_own.down || g_stopped || !g_own.active || g_game.WindowActive()) return;
     Log("mirror: another window came to the front with our button down in %s: released", g_own.panel.c_str());
-    if (g_role == Role::Player) return SendRelease(g_own.stage[0], g_own.stage[1]);
+    if (g_role == Role::Player) {
+        return SendRelease(MovieOf(g_own.panel) == g_own.movie ? place::Of(g_own.movie, g_own.stage, &g_own.pressed) : place::Place{{g_own.stage[0], g_own.stage[1]}, {}, {}});
+    }
     g_own.down = false;
     Event up{};
-    up.panel = g_own.panel, up.mouse = true, up.stage[0] = g_own.stage[0], up.stage[1] = g_own.stage[1];
+    up.panel = g_own.panel, up.mouse = true, up.where.stage[0] = g_own.stage[0], up.where.stage[1] = g_own.stage[1];
     SetType(&up, kMouseMove), g_partnerQueue.push_back({0, up, true});
     SetType(&up, kMouseUp), g_partnerQueue.push_back({0, up, true});
 }
@@ -941,10 +1150,14 @@ void ReleaseWhenAway() {
 void FrameStart() {
     if (g_role != Role::None) ReleaseWhenAway();
     if (g_role == Role::Host) {
-        Flush();
+        Say(false);
+        Send();
+        PointerDue();
         if (g_game.AtRest) g_game.AtRest();
         Settle();
         ++g_hostFrame;
+        Released();
+        if (UBioSFPanel* const focus = flash::FocusPanel(); g_mouse.movie && focus && flash::Movie::Of(focus).Raw() == g_mouse.movie) Look(g_mouse.movie, g_mouse.panel, g_mouse.now.stage, g_mouse.from);
         if (g_haveRefusedMove && !g_game.Refuses(g_refusedMove)) g_partnerQueue.push_back({0, g_refusedMove}), g_haveRefusedMove = false;
         if (!GiveOwed() && NextItem()) {
             PartnerItem const it = g_partnerQueue.front();
@@ -952,11 +1165,15 @@ void FrameStart() {
             TakePartnerItem(it);
         }
     }
-    if (g_role == Role::Player) ++g_frames, g_batchOpen = false, FlushOwnMove(), Pump();
+    if (g_role == Role::Player) ++g_frames, g_batchOpen = false, Released(), g_mouseHere.advanced = g_mouseHere.movie, memcpy(g_mouseHere.advancedAt, g_mouseHere.at, sizeof g_mouseHere.at), FlushOwnDrag(), PointerDue(), Pump(), Follow();
 }
 
 void Opened() {
     g_injectFrame = g_frames;
+}
+
+place::Held const& Pressed() {
+    return g_pressed;
 }
 
 bool ButtonDown() {
@@ -1013,12 +1230,11 @@ char const* NextPanel() {
 
 bool PointerOf(unsigned who, Pointer* out) {
     MenuPointer const* p = nullptr;
-    if (who == 0 && g_role == Role::Player && !g_stopped) p = &g_hostPointer;
-    else if (who >= 1 && who <= session::kSlots && g_role == Role::Host) p = &g_partners[who - 1].pointer;
-    else if (who >= 1 && who <= session::kSlots && g_role == Role::Player && !g_stopped && !g_openings.empty() && static_cast<int>(who) != g_game.OwnSlot())
-        p = &g_openings.front().others[who - 1];
+    if (who >= 1 && who <= session::kSlots && g_role == Role::Host) p = &g_partners[who - 1].pointer;
+    else if (who <= session::kSlots && g_role == Role::Player && !g_stopped && !g_openings.empty() && static_cast<int>(who) != g_game.OwnSlot())
+        p = &g_openings.front().others[who];
     if (!p || !p->have || p->hidden) return false;
-    out->panel = p->panel, out->stageX = p->stage[0], out->stageY = p->stage[1];
+    out->panel = p->panel, out->where = p->where;
     return true;
 }
 

@@ -356,12 +356,12 @@ constexpr char const* kPartnerClips[kPartnerChannels] = {"_root.map.mapLoader.pl
                                                          "_root.map.mapLoader.playerPositionContainer.mecoopPartner2"};
 constexpr char const* kPartnerNames[kPartnerChannels] = {"mecoopPartner", "mecoopPartner2"};
 struct PartnerClip {
-    void* movie = nullptr;
     bool made = false, failed = false, shown = false;
     uint32_t rgb = 0;
     double x = -1e9, y = -1e9, sx = -1e9, sy = -1e9;
     bool logged = false;
 } g_partner[kPartnerChannels];
+flash::MovieMark g_partnerMarks[kPartnerChannels] = {flash::MovieMark("_root.mecoopPartnerMark"), flash::MovieMark("_root.mecoopPartnerMark2")};
 
 bool Tint(flash::Movie const& m, char const* clip, uint32_t rgb) {
     flash::Value target, object;
@@ -705,10 +705,13 @@ void ShowPartner(int channel, bool have, bool shown, float x, float y, uint32_t 
     flash::Movie const m = panel ? flash::Movie::Of(panel) : flash::Movie();
     if (!m) {
         if (c.shown && c.logged) Log("areamap: %s reticle no longer shows (our map is gone)", whose);
-        c = {};
+        c = {}, g_partnerMarks[channel].Forget();
         return;
     }
-    if (c.movie != m.Raw()) c = {}, c.movie = m.Raw();
+    if (!g_partnerMarks[channel].On(m)) {
+        c = {};
+        if (!g_partnerMarks[channel].Put(m)) return;
+    }
     bool const want = have && shown && !c.failed;
     if (!want) {
         if (c.shown) m.Set((clip + "._visible").c_str(), flash::Value(false)), c.shown = false;

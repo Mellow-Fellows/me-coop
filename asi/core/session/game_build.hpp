@@ -7,6 +7,8 @@
 #include <span>
 #include <string>
 
+#include "core/session/build_rule.hpp"
+
 namespace game_build {
 
 struct Build {
@@ -14,16 +16,16 @@ struct Build {
     uint8_t sha256[32] = {};
     bool hashed = false;
     char const* supported = nullptr;
+    Mismatch mismatch = Mismatch::None;
 };
 Build const& Current();
 
-struct Known {
-    char const* sha256;
-    char const* name;
-};
 void SetSupported(std::span<Known const> builds);
+std::string SupportedVersions();
 
 char const* Supported(uint8_t const sha256[32]);
+Mismatch OfJoiner(uint64_t version, uint8_t const sha256[32]);
+Mismatch OfRefusal(uint64_t hostVersion);
 
 std::string Hex(uint8_t const sha256[32]);
 std::string VersionText(uint64_t version);

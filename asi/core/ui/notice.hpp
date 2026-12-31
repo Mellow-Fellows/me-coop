@@ -76,6 +76,7 @@ char const* ShownKind();
 std::string ShownLine();
 
 void JoinRefused(mecoop::handshake::RefusedJoin const& r, bool host, std::wstring const& playingWith = {});
+void GameBuildRefused();
 void BuildsDisagree();
 
 void PartnerLeft(mecoop::proto::LeaveReason why, std::wstring const& who);

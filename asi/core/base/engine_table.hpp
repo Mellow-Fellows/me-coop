@@ -99,6 +99,7 @@ struct Sync {
     Vtable sequence, prefabSequence, prefabSequenceContainer, sequenceReference;
     Method updateOp, activated, deActivated;
     Method activateEvent;
+    Method checkActivate;
     Method queueSequenceOp, queueDelayed;
     LeafMethod receivedImpulse;
     Return delayedImpulseReturn;

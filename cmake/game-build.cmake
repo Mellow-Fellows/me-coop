@@ -32,13 +32,14 @@ function(mecoop_add_game game)
   set(MECOOP_GAME_BUILD_DIR "${CMAKE_BINARY_DIR}/${MECOOP_GAME_FOLDER}")
   set(MECOOP_GAME_OUTPUT_DIR "${CMAKE_BINARY_DIR}/asi/${MECOOP_GAME_FOLDER}")
   set(MECOOP_CORE_DIR "${CMAKE_SOURCE_DIR}/asi/core")
-  set(MECOOP_CORE_LOADER_SOURCES "${MECOOP_CORE_DIR}/loader/modules.cpp" "${MECOOP_CORE_DIR}/loader/log_writer.cpp" "${MECOOP_CORE_DIR}/loader/story_hooks.cpp" "${MECOOP_CORE_DIR}/loader/import_slot.cpp" "${MECOOP_CORE_DIR}/loader/main_thread.cpp")
+  set(MECOOP_CORE_LOADER_SOURCES "${MECOOP_CORE_DIR}/loader/modules.cpp" "${MECOOP_CORE_DIR}/loader/log_writer.cpp" "${MECOOP_CORE_DIR}/loader/story_hooks.cpp" "${MECOOP_CORE_DIR}/loader/import_slot.cpp" "${MECOOP_CORE_DIR}/loader/cursor.cpp" "${MECOOP_CORE_DIR}/loader/main_thread.cpp"
+      "${MECOOP_CORE_DIR}/loader/stacks.cpp" "${MECOOP_CORE_DIR}/loader/watchdog.cpp")
   set(MECOOP_CORE_NET_SOURCES "${MECOOP_CORE_DIR}/net/joincode.cpp" "${MECOOP_CORE_DIR}/net/link.cpp" "${MECOOP_CORE_DIR}/net/netsim.cpp" "${MECOOP_CORE_DIR}/net/seal.cpp"
-      "${MECOOP_CORE_DIR}/net/reach.cpp" "${MECOOP_CORE_DIR}/net/partner.cpp" "${MECOOP_CORE_DIR}/net/address.cpp"
+      "${MECOOP_CORE_DIR}/net/reach.cpp" "${MECOOP_CORE_DIR}/net/partner.cpp" "${MECOOP_CORE_DIR}/net/address.cpp" "${MECOOP_CORE_DIR}/net/signs.cpp"
       "${MECOOP_CORE_DIR}/session/players.cpp" "${MECOOP_CORE_DIR}/session/loss.cpp" "${MECOOP_CORE_DIR}/session/copies.cpp"
-      "${MECOOP_CORE_DIR}/session/heartbeat.cpp" "${MECOOP_CORE_DIR}/session/inbox.cpp"
+      "${MECOOP_CORE_DIR}/session/heartbeat.cpp" "${MECOOP_CORE_DIR}/session/loading.cpp" "${MECOOP_CORE_DIR}/session/inbox.cpp"
       "${MECOOP_CORE_DIR}/session/outbox.cpp" "${MECOOP_CORE_DIR}/session/handshake.cpp" "${MECOOP_CORE_DIR}/session/silence.cpp"
-        "${MECOOP_CORE_DIR}/session/host_saves.cpp" "${MECOOP_CORE_DIR}/session/roster.cpp" "${MECOOP_CORE_DIR}/session/names.cpp" "${MECOOP_CORE_DIR}/session/last_session.cpp" "${MECOOP_CORE_DIR}/ui/text.cpp"
+        "${MECOOP_CORE_DIR}/session/host_saves.cpp" "${MECOOP_CORE_DIR}/session/roster.cpp" "${MECOOP_CORE_DIR}/session/names.cpp" "${MECOOP_CORE_DIR}/session/last_session.cpp" "${MECOOP_CORE_DIR}/session/modoptions.cpp" "${MECOOP_CORE_DIR}/ui/text.cpp"
       "${MECOOP_CORE_DIR}/session/version.cpp" "${MECOOP_CORE_DIR}/session/game_build.cpp")
   set(MECOOP_CORE_LOCKSTEP_SOURCES "${MECOOP_CORE_DIR}/lockstep/engine_check.cpp" "${MECOOP_CORE_DIR}/base/counters.cpp")
   set(MECOOP_CORE_SYNC_SOURCES "${MECOOP_CORE_DIR}/lockstep/kismet.cpp" "${MECOOP_CORE_DIR}/lockstep/recorder.cpp" "${MECOOP_CORE_DIR}/lockstep/lockstep.cpp"
@@ -51,7 +52,7 @@ function(mecoop_add_game game)
   set(MECOOP_CORE_OVERLAY_SOURCES "${MECOOP_CORE_DIR}/ui/overlay/movies.cpp" "${MECOOP_GAME_BUILD_DIR}/ui/overlay.inc")
   set(MECOOP_CORE_UI_SOURCES "${MECOOP_CORE_DIR}/ui/gfx.cpp" "${MECOOP_CORE_DIR}/ui/biosf.cpp"
       "${MECOOP_CORE_DIR}/ui/cards.cpp" "${MECOOP_CORE_DIR}/ui/lobby.cpp" "${MECOOP_CORE_DIR}/ui/clipboard.cpp" "${MECOOP_CORE_DIR}/ui/padicon.cpp" "${MECOOP_CORE_DIR}/ui/notice.cpp" "${MECOOP_CORE_DIR}/ui/link_notice.cpp"
-      "${MECOOP_CORE_DIR}/ui/menu_stream.cpp" "${MECOOP_CORE_DIR}/ui/shared_screens.cpp" "${MECOOP_CORE_DIR}/ui/pointers.cpp" "${MECOOP_CORE_DIR}/ui/pointerimage.cpp" "${MECOOP_CORE_DIR}/ui/hoverglow.cpp")
+      "${MECOOP_CORE_DIR}/ui/menu_stream.cpp" "${MECOOP_CORE_DIR}/ui/shared_screens.cpp" "${MECOOP_CORE_DIR}/ui/place.cpp" "${MECOOP_CORE_DIR}/ui/pointers.cpp" "${MECOOP_CORE_DIR}/ui/pointerimage.cpp" "${MECOOP_CORE_DIR}/ui/owncolour.cpp" "${MECOOP_CORE_DIR}/ui/hoverglow.cpp")
   message(STATUS "Game ${game}: ${MECOOP_GAME_DIR}/game.cmake → ${MECOOP_GAME_OUTPUT_DIR}")
   include("${MECOOP_GAME_DIR}/game.cmake")
   if(EXISTS "${CMAKE_SOURCE_DIR}/asi/dev/${MECOOP_GAME_FOLDER}/CMakeLists.txt")

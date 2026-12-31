@@ -3,6 +3,7 @@
 // See LICENSE.md.
 #include "optionspage.hpp"
 
+#include <span>
 #include <string>
 
 #include "LESDK/Headers.hpp"
@@ -38,6 +39,10 @@ constexpr Row kRows[] = {
     {4, &FGameOptions::m_nTutorialFlag, "Option07", "CheckTutTutorials", 10, true},
     {15, &FGameOptions::m_nTargetingAssistMode, nullptr, nullptr, 7, false},
 };
+constexpr Row kOwnRows[] = {
+    {5, &FGameOptions::m_nSubTitles, "Option05", "CheckCaptions", 1, true},
+    {25, &FGameOptions::m_nAutoSave, "Option06", "CheckAutoSave", 9, true},
+};
 constexpr int kStoryRows[] = {0, 1, 2, 3, 6, 7};
 
 UBioSFHandler_PCOptions* Handler(UBioSFPanel* panel) {
@@ -50,9 +55,9 @@ std::string HelpText() {
     return text::U(text::GameId::OptionSetByHost, {names::Plain(names::Host())});
 }
 
-void PageToProfile(flash::Movie const& movie, UBioSFHandler_PCOptions* h, char const* whose) {
+void RowsToProfile(flash::Movie const& movie, UBioSFHandler_PCOptions* h, std::span<Row const> rows, char const* whose) {
     bool const shown = movie.Number("_root.nCurrentPanelID", -1) == 6;
-    for (Row const& r : kRows) {
+    for (Row const& r : rows) {
         int value = 0;
         if (!net::ProfileOption(r.option, &value)) return;
         int& field = h->m_oNewOptions.*r.field;
@@ -131,18 +136,20 @@ bool Install() {
 void FrameStart(bool session, bool ownBack) {
     UBioSFPanel* panel = flash::FindPanel("Options");
     UBioSFHandler_PCOptions* h = Handler(panel);
-    if (!h || !h->bHasCalledInit || h->m_nGuiMode == kGuiCharacterCreation) return;
+    if (!h || !h->bHasCalledInit) return;
+    bool const creation = h->m_nGuiMode == kGuiCharacterCreation;
     flash::Movie const movie = flash::Movie::Of(panel);
     if (!movie || !movie.Defined("_root.mode")) return;
     if (session) {
-        PageToProfile(movie, h, "the host's");
+        if (!creation) RowsToProfile(movie, h, kRows, "the host's");
         if (!movie.Bool("_root.mecoop_heldHost")) movie.Set("_root.mecoop_heldHost", flash::Value(true));
     } else if (ownBack && movie.Bool("_root.mecoop_heldHost")) {
-        PageToProfile(movie, h, "our own");
+        RowsToProfile(movie, h, kRows, "our own");
+        RowsToProfile(movie, h, kOwnRows, "our own");
         movie.Set("_root.mecoop_heldHost", flash::Value(false));
         Log("screens: our options page left up past the session: its gameplay values our own again");
     }
-    Grey(movie, session);
+    if (!creation) Grey(movie, session);
 }
 
 }

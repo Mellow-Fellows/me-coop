@@ -13,8 +13,11 @@
 #include "LESDK/Headers.hpp"
 #include "agree.hpp"
 #include "areamap.hpp"
+#include "tutorialbox.hpp"
 #include "focus.hpp"
+#include "core/net/signs.hpp"
 #include "core/session/inbox.hpp"
+#include "core/ui/owncolour.hpp"
 #include "core/ui/wheellook.hpp"
 #include "core/ui/boxlook.hpp"
 #include "core/base/makename.hpp"
@@ -71,6 +74,8 @@
 #include "savescan.hpp"
 #include "menusound.hpp"
 #include "soundprobe.hpp"
+#include "knockrecord.hpp"
+#include "knockwatch.hpp"
 #include "probes.hpp"
 #include "animbranch.hpp"
 #include "crouchcam.hpp"
@@ -355,6 +360,7 @@ void CmdNet(std::string const& arg) {
     else if (verb == "test" && arg.find("useoff") != std::string::npos) net::SetTestUseOff(true);
     else if (verb == "test" && arg.find("possessfail") != std::string::npos) net::SetTestPossessFail(true);
     else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s", tag) == 1 && std::string(tag) == "cut") net::SetTestCut(true);
+    else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s", tag) == 1 && std::string(tag) == "loseparting") net::SetTestLoseParting(true);
     else if (verb == "test" && arg.find("noequipreplay") != std::string::npos) net::SetTestNoEquipReplay(true);
     else if (verb == "test" && arg.find("bleedout") != std::string::npos) net::SetTestBleedOutStays(true);
     else if (verb == "test" && arg.find("savechar") != std::string::npos) net::SetTestSaveCharacterUnblocked(true);
@@ -363,6 +369,12 @@ void CmdNet(std::string const& arg) {
     else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s", tag) == 1 && std::string(tag) == "nopawn") net::SetTestNoPawn(true);
     else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "startdelay" && a > 0)
         net::SetTestStartDelay(static_cast<unsigned>(a));
+    else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "startwait" && a >= 0)
+        net::SetTestStartWait(static_cast<unsigned>(a));
+    else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "waitstep" && a >= 0)
+        net::SetTestWaitStep(static_cast<unsigned>(a));
+    else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "signslimit" && a >= 0)
+        net::SetTestSignsLimit(static_cast<unsigned>(a));
     else if (verb == "test" && arg.find("nocareer") != std::string::npos) mirror::SetTestNoCareer(true);
     else if (verb == "test" && sscanf(arg.c_str(), "%*s %63s %63s", tag, address) == 2 && std::string(tag) == "modversion")
         net::SetTestModVersion(address);
@@ -380,6 +392,16 @@ void CmdNet(std::string const& arg) {
         net::SetTestPauseSkip(static_cast<unsigned>(a));
     else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "noclear" && a >= 0)
         net::SetTestNoClear(static_cast<unsigned>(a));
+    else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "knockmiss" && a >= 0)
+        knockrecord::SetTestMiss(static_cast<unsigned>(a));
+    else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "knockbusy" && a >= 0)
+        knockrecord::SetTestBusy(static_cast<unsigned>(a));
+    else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "knocknoobject" && a >= 0)
+        knockrecord::SetTestNoObject(static_cast<unsigned>(a));
+    else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "knockuncounted" && a >= 0)
+        knockrecord::SetTestUncounted(static_cast<unsigned>(a));
+    else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "knocknoend") net::SetTestKnockNoEnd(a != 0);
+    else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "knocknostay") net::SetTestKnockNoStay(a != 0);
     else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "startrefuse" && a >= 0)
         rec::SetTestStartRefuse(static_cast<unsigned>(a));
     else if (verb == "test" && arg.find("loadcollection") != std::string::npos) rec::SetTestLoadCollection(true);
@@ -406,9 +428,11 @@ void CmdNet(std::string const& arg) {
         Log("net: test: a divergence planted"), net::Diverged("a planted divergence (net test diverge)");
     else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "hostwait" && a >= 0 && a <= 600)
         net::SetTestHostWait(static_cast<unsigned>(a));
+    else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s", tag) == 1 && std::string(tag) == "signs" && (arg.ends_with(" on") || arg.ends_with(" off")))
+        signs::SetTestOff(arg.ends_with(" off")), Log("net: test: signs of life %s", arg.ends_with(" off") ? "off" : "on");
     else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s", tag) == 1 && std::string(tag) == "vanish") net::TestVanish();
     else if (verb == "test" && sscanf(arg.c_str(), "%*s %31s", tag) == 1 && std::string(tag) == "format") net::TestFormat();
-    else if (verb == "test" && arg.find("off") != std::string::npos) net::SetTestHostWait(0), net::SetTestUseOff(false), net::SetTestPossessFail(false), net::SetTestNoEquipReplay(false), net::SetTestCut(false), net::SetTestBleedOutStays(false), net::SetTestSaveCharacterUnblocked(false), net::SetTestKeepAis(false), net::SetTestRed(0), net::SetTestNoBase(0), net::SetTestNoClear(0), net::SetTestPauseSkip(0), rec::SetTestStartRefuse(0), net::SetTestLoadFail(false), net::SetTestNoTravel(false), net::SetTestNoPawn(false), net::SetTestStartDelay(0), net::SetTestModVersion("off"), net::SetTestGame(0), net::SetTestGameProtocol(0), mirror::SetTestNoCareer(false), rec::SetTestLoadCollection(false);
+    else if (verb == "test" && arg.find("off") != std::string::npos) net::SetTestHostWait(0), net::SetTestStartWait(0), net::SetTestWaitStep(0), net::SetTestSignsLimit(0), signs::SetTestOff(false), net::SetTestUseOff(false), net::SetTestPossessFail(false), net::SetTestNoEquipReplay(false), net::SetTestCut(false), net::SetTestLoseParting(false), net::SetTestBleedOutStays(false), net::SetTestSaveCharacterUnblocked(false), net::SetTestKeepAis(false), net::SetTestRed(0), net::SetTestNoBase(0), net::SetTestKnockNoEnd(false), net::SetTestKnockNoStay(false), net::SetTestNoClear(0), knockrecord::SetTestMiss(0), knockrecord::SetTestBusy(0), knockrecord::SetTestNoObject(0), knockrecord::SetTestUncounted(0), net::SetTestPauseSkip(0), rec::SetTestStartRefuse(0), net::SetTestLoadFail(false), net::SetTestNoTravel(false), net::SetTestNoPawn(false), net::SetTestStartDelay(0), net::SetTestModVersion("off"), net::SetTestGame(0), net::SetTestGameProtocol(0), mirror::SetTestNoCareer(false), rec::SetTestLoadCollection(false);
     else if (verb == "hold" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) >= 1 && std::string(tag) == "off")
         net::SetSceneHold(0), net::SetOrderedHold(0);
     else if (verb == "hold" && sscanf(arg.c_str(), "%*s %31s %d", tag, &a) == 2 && std::string(tag) == "scene" && a > 0)
@@ -426,7 +450,7 @@ void CmdNet(std::string const& arg) {
     else if (verb == "anim") net::LogAnim(arg);
     else if (verb == "latent") net::LogLatent(sscanf(arg.c_str(), "%*s running %31s", tag) == 1 ? std::string(tag) : std::string());
     else if (verb == "stop") net::Stop();
-    else Log("usage: net host [any] [port <n>] | net join <address>[:<port>] [squad index] | net lag <ms> <loss %%> | net delay <ms> [jitter <ms>] [loss <percent>] [seed <n>] | net hold scene <frames> | net hold off | net test keepais [release] | net test useoff | net test red <checks> | net test nobase <id> | net test noclear <n> | net test pauseskip <n> | net test startrefuse <n> | net test loadcollection | net test collect [full] | net test notravel | net test nopawn | net test startdelay <ms> | net test diverge [other] | net test note <seconds> | net test hostwait <s> | net test vanish | net test format | net test off | net stats | net actors | net anim [power <id>|ours [watch]] | net latent | net stop");
+    else Log("usage: net host [any] [port <n>] | net join <address>[:<port>] [squad index] | net lag <ms> <loss %%> | net delay <ms> [jitter <ms>] [loss <percent>] [seed <n>] | net hold scene <frames> | net hold off | net test keepais [release] | net test useoff | net test red <checks> | net test nobase <id> | net test noclear <n> | net test knockmiss <n> | net test knockbusy <n> | net test knocknoobject <n> | net test pauseskip <n> | net test startrefuse <n> | net test loadcollection | net test collect [full] | net test notravel | net test nopawn | net test startdelay <ms> | net test diverge [other] | net test note <seconds> | net test hostwait <s> | net test vanish | net test format | net test off | net stats | net actors | net anim [power <id>|ours [watch]] | net latent | net stop");
 }
 
 bool HasBioAi(APawn* pawn) {
@@ -675,6 +699,7 @@ bool RunCommand(std::string const& line) {
     else if (verb == "lockstep") lockstep::Command(arg);
     else if (verb == "matinee") matinee::Command(arg);
     else if (verb == "counters") counters::Command(arg);
+    else if (verb == "knockwatch") arg == "may" ? knockrecord::LogMay() : knockwatch::LogStats();
     else if (verb == "counted") counters::Events(arg);
     else if (verb == "pointing") pointing::Command(arg);
     else if (verb == "minigame") minigame::Command(arg);
@@ -736,6 +761,7 @@ std::string InstallHooks() {
     need(journal::Install(), "the journal's commands");
     need(codex::Install(), "the codex's commands");
     need(areamap::Install(), "the area map's commands");
+    need(tutorialbox::Install(), "the tutorial box's answer");
     need(mako::Install(), "the Mako's seat changes and gunner");
     need(crouchcam::Install(), "player 2's camera over its companion's crouch (the camera mode's actor hook)");
     need(animbranch::InstallStormChoice(), "a sprint's pose (the posture switches' Storm choice)");
@@ -746,6 +772,7 @@ std::string InstallHooks() {
     need(casts::Install(), "the powers' slots (an active power's end, cancel and release, a power's impact picture)");
     need(medigel::Install(), "player 2's medi-gel (the orders' apply)");
     probes::Install();
+    need(knockwatch::Install(), "who is knocked down (BioPawn's InitRagdoll, BioPawnBehavior.GetCanBePhysicsImpacted)");
     need(shots::Install(), "the other side's shots from the shooter's start (BioWeaponRanged's per-shot trace, vtable +0x918)");
     soundprobe::Install();
     need(aicosmetics::Install(), "the host AI's barks and look-at targets on player 2's puppets (BioPawn's chatter, BioPawn.SetLookAtTarget)");
@@ -799,6 +826,7 @@ MECOOP_MODULE_EXPORT void MECoopModuleProcessEvent(UObject* self, UFunction* fun
     galaxy::OnProcessEvent(self, function, parms);
     partyselect::OnProcessEvent(self, function, parms);
     screens::OnProcessEvent(self, function, parms);
+    tutorialbox::OnProcessEvent(self, function, parms);
     areamap::OnProcessEvent(self, function, parms);
     focus::OnProcessEvent(self, function);
     net::OnProcessEvent(self, function);
@@ -824,6 +852,7 @@ MECOOP_MODULE_EXPORT void MECoopModuleClientTick(float, bool after) {
     hacks::FrameStart();
     kismetbox::FrameStart();
     screens::FrameStart();
+    tutorialbox::FrameStart();
     areamap::BoxFrameStart();
     crash::NoteGameThread();
     blockbox::FrameStart();
@@ -842,13 +871,17 @@ MECOOP_MODULE_EXPORT void MECoopModuleClientTick(float, bool after) {
     physobj::FrameStart();
     aicosmetics::FrameStart();
     menusound::FrameStart();
+    statuses::FrameStart();
+    knockwatch::FrameStart();
     probes::FrameStart();
     soundprobe::FrameStart();
     medigel::FrameStart();
+    owncolour::FrameStart();
     agree::FrameStart();
     progression::FrameStart();
     gear::FrameStart();
     hotbar::FrameStart();
+    companion_input::FrameStart();
     menu_lock::FrameStart();
     useprompt::FrameStart();
     travel::FrameStart();
@@ -1002,6 +1035,7 @@ MECOOP_MODULE_EXPORT void MECoopModuleProcessInternal(UObject* self, FFrame* sta
     loot::OnScriptCall(self, stack);
     hacks::OnScriptCall(self, stack);
     focus::OnScriptCall(self, stack);
+    knockwatch::OnScriptCall(self, stack);
     probes::OnScriptCall(self, stack);
     soundprobe::OnScriptCall(self, stack);
     aicosmetics::OnScriptCall(self, stack);
@@ -1021,6 +1055,7 @@ MECOOP_MODULE_EXPORT void MECoopModuleProcessInternalEnd(UObject* self, FFrame* 
     screens::OnScriptReturn(self, stack);
     loot::OnScriptReturn(self, stack);
     hacks::OnScriptReturn(self, stack);
+    knockwatch::OnScriptReturn(self, stack);
     net::OnScriptReturn(self, stack);
 }
 
@@ -1150,6 +1185,7 @@ MECOOP_MODULE_EXPORT void MECoopModuleUnload() {
     menukey::Uninstall();
     casts::Uninstall();
     net::Stop();
+    knockwatch::Uninstall();
     loot::Uninstall();
     hacks::Uninstall();
     gameoverlay::Uninstall();
@@ -1158,6 +1194,7 @@ MECOOP_MODULE_EXPORT void MECoopModuleUnload() {
     screens::Uninstall();
     inventory::Uninstall();
     partnerhover::Uninstall();
+    owncolour::Unload();
     shop::Uninstall();
     soundprobe::Uninstall();
     aicosmetics::Uninstall();

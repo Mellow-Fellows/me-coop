@@ -8,7 +8,15 @@
 namespace rec {
 
 bool RecordSquad(AActor* pawn, mecoop::record::SquadForm form, UObject* named, bool member);
-bool RecordHit(AActor* target, mecoop::record::Hit hit);
+struct HitInput {
+    bool sub = false;
+    int index = -1;
+};
+bool RecordHit(AActor* target, mecoop::record::Hit hit, HitInput* at);
+enum class HitSays { KnockedDown, Cleared };
+bool SayOfHit(AActor* target, HitInput const& at, HitSays what);
+bool RecordKnockdown(AActor* pawn, float const (&momentum)[3], float const (&place)[3], bool fell, bool cleared);
+bool TakeHostKnockdown(AActor* pawn, mecoop::record::Knockdown* out);
 bool TakeHostHit(AActor* target, mecoop::record::Hit* out);
 bool RecordCollision(AActor* pawn, uint8_t bits);
 struct CallPlace {

@@ -124,7 +124,7 @@ proto::HackState ReadState(flash::Movie const& movie) {
 }
 
 bool SameHover(proto::HackHover const& a, proto::HackHover const& b) {
-    return a.highlighted == b.highlighted && a.shown == b.shown && a.stageX == b.stageX && a.stageY == b.stageY && a.pad == b.pad;
+    return a.highlighted == b.highlighted && a.shown == b.shown && a.where == b.where && a.pad == b.pad;
 }
 
 void SendHover(flash::Movie const& movie, UBioSFPanel* panel, double now) {
@@ -134,8 +134,8 @@ void SendHover(flash::Movie const& movie, UBioSFPanel* panel, double now) {
     m.highlighted = lit >= 0 && lit < kButtons ? static_cast<int8_t>(lit) : -1;
     m.pad = padicon::Pad(panel);
     int px = 0, py = 0;
-    m.shown = !m.pad && pointing::OwnPointerOver(panel, &m.stageX, &m.stageY, &px, &py);
-    if (!m.shown) m.stageX = 0, m.stageY = 0;
+    m.shown = !m.pad && pointing::OwnPointerOver(panel, &m.where, &px, &py);
+    if (!m.shown) m.where = {};
     if (g_send.hovered && (SameHover(m, g_send.hover) || now - g_send.hoverMs < kStateMs)) return;
     if (!net::SendHack(m)) return;
     bool const relit = !g_send.hovered || m.highlighted != g_send.hover.highlighted || m.pad != g_send.hover.pad;
@@ -144,7 +144,7 @@ void SendHover(flash::Movie const& movie, UBioSFPanel* panel, double now) {
     counters::Add("hackwatch: sent", "HackHover");
     if (relit)
         Log("hackwatch: our hack %u's intro: button %d lit, our pointer %s at stage %.1f %.1f (our view's pixel %d %d), the %s layout: HackHover sent",
-            m.id, m.highlighted, m.shown ? "shown" : "hidden", m.stageX, m.stageY, px, py, m.pad ? "gamepad" : "mouse");
+            m.id, m.highlighted, m.shown ? "shown" : "hidden", m.where.stage[0], m.where.stage[1], px, py, m.pad ? "gamepad" : "mouse");
 }
 
 using Event = std::variant<proto::HackOpen, proto::HackStart, proto::HackState, proto::HackEnd, proto::HackClose, proto::HackHover>;
@@ -617,7 +617,7 @@ bool PartnerPointer(UBioSFPanel** view, proto::PanelPointer* p, int* hacker) {
     if (!panel) return false;
     *view = panel;
     *hacker = g_view.opening.slot;
-    p->panel = kViewTag, p->shown = g_view.hover.shown, p->stageX = g_view.hover.stageX, p->stageY = g_view.hover.stageY;
+    p->panel = kViewTag, p->shown = g_view.hover.shown, p->where = g_view.hover.where;
     return true;
 }
 
@@ -663,8 +663,8 @@ void Command(std::string const& arg) {
     proto::HackHover const& h = g_view.hover;
     Log("hackwatch: hover: sent %u, the last lit %d pointer %s at stage %.1f %.1f (our view's pixel %d %d); view taken %u, lit %d (its movie's %d, %u "
         "lights), the hacker's pointer %s at stage %.1f %.1f; dropped %u",
-        g_sent[5], o.highlighted, o.shown ? "shown" : "hidden", o.stageX, o.stageY, g_send.pixelX, g_send.pixelY, g_view.hovers, g_view.lit,
-        view ? static_cast<int>(view.Number(kLit, -2)) : -2, g_view.lights, h.shown ? "shown" : "hidden", h.stageX, h.stageY, g_droppedHovers);
+        g_sent[5], o.highlighted, o.shown ? "shown" : "hidden", o.where.stage[0], o.where.stage[1], g_send.pixelX, g_send.pixelY, g_view.hovers, g_view.lit,
+        view ? static_cast<int>(view.Number(kLit, -2)) : -2, g_view.lights, h.shown ? "shown" : "hidden", h.where.stage[0], h.where.stage[1], g_droppedHovers);
     Log("hackwatch: layout: sent %s; the hacker's %s, our view's %d", g_send.hovered ? (o.pad ? "gamepad" : "mouse") : "none",
         g_view.hoverTaken ? (h.pad ? "gamepad" : "mouse") : "none", g_view.layout);
     std::wstring heading, words;

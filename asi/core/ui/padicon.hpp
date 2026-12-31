@@ -13,7 +13,12 @@ namespace padicon {
 
 enum class Button { A, B, X, Y, LB, RB, LT, RT, LS, RS, DPad, DPadUp, DPadDown, DPadLeft, DPadRight, Start, Back, Count };
 
-using Textures = std::array<char const*, static_cast<size_t>(Button::Count)>;
+struct Icon {
+    char const* texture;
+    int px;
+};
+
+using Textures = std::array<Icon, static_cast<size_t>(Button::Count)>;
 void SetTextures(Textures const& textures);
 bool Ready();
 

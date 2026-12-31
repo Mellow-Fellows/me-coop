@@ -4,12 +4,14 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "core/base/story_api.hpp"
 #include "game/sync_game.hpp"
+#include "core/lockstep/place_rule.hpp"
 #include "core/lockstep/record.hpp"
 
 class UObject;
@@ -102,6 +104,7 @@ bool OnRand(uintptr_t callSiteRva, int* value);
 void OnScriptCall(UObject* self, FFrame* stack);
 void OnScriptReturn(UObject* self, FFrame* stack);
 size_t ScriptDepth();
+std::string ScriptCalls(size_t most);
 void OnRandomVariable(UObject* variable, void* value);
 bool OnFindByTag(UObject* variable, int index, UObject*** answer);
 struct FoundCounts {
@@ -164,6 +167,7 @@ struct Here {
     uint32_t j = 0;
     bool after = false;
     uint32_t q = 0, t = 0;
+    std::optional<placerule::Write> next{};
 };
 
 class Replay {

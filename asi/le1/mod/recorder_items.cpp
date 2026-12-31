@@ -36,7 +36,7 @@ struct {
     UObject* obj = nullptr;
     R::Slot slot = R::Slot::Update;
     uint32_t j = 0, n = 0;
-} g_hitPlace;
+} g_hitPlace, g_knockPlace;
 struct {
     unsigned recorded = 0, outside = 0, answered = 0, own = 0;
     unsigned picture = 0, atReturn = 0, notReplaying = 0;
@@ -130,9 +130,9 @@ bool RecordSquad(AActor* pawn, R::SquadForm form, UObject* named, bool member) {
 
 namespace {
 
-uint32_t NextHitN(Frame const& f) {
-    if (g_hitPlace.obj != f.obj || g_hitPlace.slot != f.slot || g_hitPlace.j != f.j) g_hitPlace = {f.obj, f.slot, f.j, 0};
-    return g_hitPlace.n++;
+uint32_t NextAt(decltype(g_hitPlace)& at, Frame const& f) {
+    if (at.obj != f.obj || at.slot != f.slot || at.j != f.j) at = {f.obj, f.slot, f.j, 0};
+    return at.n++;
 }
 
 void FinalizeHits(bool sub) {
@@ -154,15 +154,48 @@ void FinalizeHits(bool sub) {
 
 }
 
-bool RecordHit(AActor* target, R::Hit hit) {
+bool RecordHit(AActor* target, R::Hit hit, HitInput* at) {
     if (!Recording() || !target) return false;
     Frame const* f = CallPlaceFrame();
     if (!f || f->muted) return false;
-    hit.target = NameOf(target), hit.n = NextHitN(*f), hit.killed = false;
+    hit.target = NameOf(target), hit.n = NextAt(g_hitPlace, *f), hit.killed = false;
     float const health = hit.health;
     int const index = AddInput(PlaceOf(*f), std::move(hit), f->obj);
     if (index < 0) return false;
-    g_hits.push_back({index, target, health, g_ctx == Ctx::SubPass, target->bDeleteMe != 0});
+    *at = {g_ctx == Ctx::SubPass, index};
+    g_hits.push_back({index, target, health, at->sub, target->bDeleteMe != 0});
+    return true;
+}
+
+bool SayOfHit(AActor* target, HitInput const& at, HitSays what) {
+    for (PendingHit const& p : g_hits) {
+        if (p.sub != at.sub || p.index != at.index || !p.target.Is(target)) continue;
+        auto& inputs = at.sub ? g_sub.inputs : g_cur.inputs;
+        if (at.index < 0 || static_cast<size_t>(at.index) >= inputs.size()) return false;
+        auto* const hit = R::GetIf<R::Hit>(&inputs[static_cast<size_t>(at.index)].input);
+        if (hit) (what == HitSays::KnockedDown ? hit->knockedDown : hit->cleared) = true;
+        return hit != nullptr;
+    }
+    return false;
+}
+
+bool RecordKnockdown(AActor* pawn, float const (&momentum)[3], float const (&place)[3], bool fell, bool cleared) {
+    if (!Recording() || !pawn) return false;
+    Frame const* f = CallPlaceFrame();
+    if (!f || f->muted) return false;
+    R::Knockdown k{};
+    k.pawn = NameOf(pawn), k.n = NextAt(g_knockPlace, *f), k.fell = fell, k.cleared = cleared;
+    for (int i = 0; i < 3; ++i) k.momentum[i] = momentum[i], k.place[i] = place[i];
+    return AddInput(PlaceOf(*f), std::move(k), f->obj) >= 0;
+}
+
+bool TakeHostKnockdown(AActor* pawn, R::Knockdown* out) {
+    if (!Replaying() || g_ctx == Ctx::None || !pawn) return false;
+    Frame const* f = CallPlaceFrame();
+    if (!f || f->muted) return false;
+    R::Knockdown const* k = lockstep::TakeKnockdown(*g_replay, f->obj, f->slot, f->j, pawn);
+    if (!k) return false;
+    *out = *k;
     return true;
 }
 
@@ -271,7 +304,7 @@ bool OnConversationTest(UObject* conversation, int32_t isEntry, int32_t index, u
         if (!decision || !g_recording) return false;
         if (g_ctx != Ctx::None) {
             if (!g_ctxRecord || g_ctxFull) return false;
-            Frame const* f = PlaceFrame();
+            Frame const* f = TestFrame();
             if (!f || f->muted) return false;
             ObjInfo& info = *f->info;
             uint32_t n = 0;
@@ -297,7 +330,7 @@ bool OnConversationTest(UObject* conversation, int32_t isEntry, int32_t index, u
     uint32_t host = 0;
     bool have = false;
     if (Replaying()) {
-        Frame const* f = PlaceFrame();
+        Frame const* f = TestFrame();
         if (f && !f->muted) {
             ObjInfo& info = *f->info;
             uint32_t n = 0;
@@ -939,7 +972,7 @@ char const* DrawName(R::DrawSource source) {
 }
 
 char const* InputName(size_t index) {
-    static char const* const kNames[] = {"squad", "collision", "hit", "placeable change"};
+    static char const* const kNames[] = {"squad", "collision", "hit", "placeable change", "knockdown"};
     static_assert(std::size(kNames) == std::variant_size_v<R::GameInput>, "an item without a name");
     return index < std::size(kNames) ? kNames[index] : "item";
 }
@@ -951,7 +984,8 @@ uint32_t InputBytes(R::GameInput const& in) {
                                    return 40 + ObjectBytes(h.target) + static_cast<uint32_t>(h.damageType.size() + h.bone.size() + h.causer.path.size() +
                                                                                             h.damageObject.path.size() + h.physMaterial.path.size());
                                },
-                               [](R::PlaceableSet const& c) -> uint32_t { return 3 + ObjectBytes(c.placeable); }},
+                               [](R::PlaceableSet const& c) -> uint32_t { return 3 + ObjectBytes(c.placeable); },
+                               [](R::Knockdown const& k) -> uint32_t { return 28 + ObjectBytes(k.pawn); }},
                       in);
 }
 
@@ -996,12 +1030,17 @@ std::string InputText(uint32_t world, R::GameInput const& in) {
     return std::visit(Overload{[&](R::Squad const& q) { return SquadItemText(world, q) + ExactText(q.exact); },
                                [&](R::Collision const& c) { return CollisionItemText(world, c) + ExactText(c.exact); },
                                [&](R::Hit const& h) {
-                                   return Fmt("Hit %s n %u: %.1f (health %.0f shield %.0f force %.0f before%s)", ObjText(world, h.target).c_str(), h.n,
-                                              h.amount, h.health, h.shield, h.force, h.killed ? h.deathAnim ? ", killed, death animation" : ", killed" : "");
+                                   return Fmt("Hit %s n %u: %.1f (health %.0f shield %.0f before%s%s%s)", ObjText(world, h.target).c_str(), h.n,
+                                              h.amount, h.health, h.shield, h.killed ? h.deathAnim ? ", killed, death animation" : ", killed" : "", h.knockedDown ? ", knocked down" : "",
+                                              h.cleared ? ", the player's input reset" : "");
                                },
                                [&](R::PlaceableSet const& c) {
                                    return Fmt("PlaceableSet %s %s%s", ObjText(world, c.placeable).c_str(), c.taken ? "taken" : "refused",
                                               c.completed ? ", completed in its call" : "");
+                               },
+                               [&](R::Knockdown const& k) {
+                                   return Fmt("Knockdown %s n %u: %smomentum %.0f %.0f %.0f%s", ObjText(world, k.pawn).c_str(), k.n, k.fell ? "" : "refused, ", k.momentum[0],
+                                              k.momentum[1], k.momentum[2], k.cleared ? ", the player's input reset" : "");
                                }},
                       in);
 }
@@ -1046,8 +1085,8 @@ void LogItems() {
             "ours without one %u", g_startCheck.recorded, g_startCheck.refused, g_startCheck.outside, g_startCheck.answered, g_startCheck.own);
 }
 
-void ItemsForget() { g_hits.clear(), g_hitPlace = {}; }
-void ItemsUnitStarts() { g_hitPlace = {}; }
+void ItemsForget() { g_hits.clear(), g_hitPlace = {}, g_knockPlace = {}; }
+void ItemsUnitStarts() { g_hitPlace = {}, g_knockPlace = {}; }
 void ItemsUnitEnds(bool sub) { FinalizeHits(sub); }
 void ItemsHostCallStarts() { g_convCallN = 0; }
 void GapDiffs(bool) {}

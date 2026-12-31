@@ -1270,13 +1270,17 @@ public:
             if (p.done || p.op != h.identity || p.placed->place.slot != h.slot || p.placed->place.call != h.j || p.exact->after != h.after ||
                 p.placed->place.queueCalls != h.q)
                 continue;
-            placerule::Fire const fire = placerule::Judge(p.exact->items, h.t, ends);
+            placerule::Input host{p.exact->items, {}};
+            auto const* const plot = std::get_if<R::Plot>(&p.placed->input);
+            if (plot && plot->traced) host.own = placerule::Write{static_cast<int>(plot->kind), plot->index};
+            placerule::Fire const fire = placerule::Judge(host, {h.t, ends, h.next});
             if (fire == placerule::Fire::NotYet) return false;
             p.done = true;
             if (fire == placerule::Fire::Ended) {
                 p.how = "at its place's end", ++g_o.injectedAtPlaceEnd;
-                Divergence("the host's input came after more of its place than ours had", InputOf(p) + ": its item count " + std::to_string(p.exact->items) +
-                                                                                             ", ours " + std::to_string(h.t) + ": injected at its place's end");
+                Divergence("the host's input never came due at its place", InputOf(p) + ": its item count " + std::to_string(p.exact->items) + ", ours " + std::to_string(h.t) +
+                                                                                (host.own ? ", and it waited for our own write of the same value" : "") +
+                                                                                ": injected at its place's end");
             } else {
                 p.how = "at its place";
             }
@@ -2605,7 +2609,7 @@ void RunPass(USequence* root, Stream const& s, HostRecord const& r, std::vector<
     std::vector<USequence*> const nested = nestedrule::ForPass(hosts, before, kismet::IsLevelKismet);
     WriteNested(list, nested);
     g_removedInUnit.clear();
-    matinee::BeginUnit(g_o.lastDelta > 0 ? g_o.lastDelta : delta);
+    matinee::BeginUnit(g_o.lastDelta > 0 ? g_o.lastDelta : delta, root, hosts);
     g_o.lastDelta = delta;
     net::BeginDrivenUnit();
     SetClock(true, time);
@@ -3286,7 +3290,8 @@ void FrameStart(bool loading) {
     if (!g_o.driven) return;
     if (now >= g_o.nextSecondMs) {
         g_o.nextSecondMs = now + 1000;
-        if (!g_o.heldPawn.Kept()) g_o.heldSinceMs = 0;
+        Stream const* const host = Paired();
+        if (!g_o.heldPawn.Kept() || !host || !holdrule::Counts(host->lastPass)) g_o.heldSinceMs = 0;
         else if (!g_o.heldSinceMs) g_o.heldSinceMs = now;
         else if (now - g_o.heldSinceMs > 10000 && !std::exchange(g_o.heldLongSaid, true))
             Log("lockstep: WARNING our player is still held after %.0f s, at pass %u: the host's gaps have named a trigger %d, the host's levels are shown here %d", (now - g_o.heldSinceMs) / 1000,
@@ -3655,6 +3660,16 @@ bool HostBound() {
 bool HostWorldOver() {
     Stream* s = Paired();
     return g_o.driven && s && s->ended && g_o.nextPass > s->endPass;
+}
+
+bool HostRanOnPastOurPause() {
+    Stream* s = Paired();
+    return g_o.driven && s && !s->records.empty() && s->records.front().pass.header.pass == g_o.nextPass && PlayersOnly();
+}
+
+bool HeldInHostsEndedWorld() {
+    Stream* s = Paired();
+    return g_o.driven && s && s->ended && g_o.nextPass <= s->endPass && PlayersOnly();
 }
 
 R::TimedEnd const* TakeHostEnd(UObject* op, R::Slot slot, uint32_t j) {

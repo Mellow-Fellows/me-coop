@@ -48,6 +48,7 @@ void OnCollection();
 unsigned Collections();
 void Line(ULevelStreaming* level, char const* why);
 bool LoadInFlight(ULevelStreaming* level);
+bool ShowUnderWay();
 std::string CollectionHeldBy();
 
 bool NothingBrings(ULevelStreaming* level);

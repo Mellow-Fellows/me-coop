@@ -21,8 +21,6 @@ struct Screen {
     bool (*sameSince)(int slot, menustream::Event const& e) = nullptr;
     void (*atRest)() = nullptr;
     bool (*beforeNext)() = nullptr;
-    void (*toShared)(void* movie, float stage[2]) = nullptr;
-    void (*fromShared)(void* movie, float stage[2]) = nullptr;
     bool (*shared)(UBioSFPanel* open) = nullptr;
     bool hostAlone = false;
     bool (*ownPress)(menustream::Event const& e) = nullptr;
@@ -45,8 +43,11 @@ struct PointerWord {
     uint32_t opening = 0;
     int slot = 0;
     std::string panel;
-    float stage[2] = {};
+    place::Place where;
 };
+
+bool Shared(UBioSFPanel* panel);
+bool TakesMouse(UBioSFPanel* panel);
 
 struct Side {
     bool (*hosting)() = nullptr;
@@ -64,7 +65,7 @@ bool Ready();
 
 void Begin(menustream::Role role, uint32_t opening, void (*cannotFollow)(char const* why));
 
-UBioSFPanel* PointedAt(menustream::Pointer* p);
+UBioSFPanel* PointedAt(menustream::Pointer const& p);
 void OwnPointerGone();
 
 bool OnMovieEvent(void* movie, void const* event);

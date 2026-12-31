@@ -12,6 +12,8 @@ class UObject;
 
 namespace statuses {
 
+bool Adding();
+void FrameStart();
 bool OnPropertyAdd(UObject* manager, UObject* property, UObject* target, uintptr_t callerRva, bool before);
 bool OnPropertyRemove(UObject* manager, UObject* property, UObject* target, uintptr_t callerRva, bool before);
 void Apply(mecoop::proto::StatusPut const& m);

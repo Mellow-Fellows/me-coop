@@ -4,6 +4,7 @@
 #pragma once
 
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -144,6 +145,7 @@ public:
     void I32(int32_t const&, char const*) { n_ += 4; }
     void F32(float const&, char const*) { n_ += 4; }
     void SpeedBits(uint32_t const&, char const*) { n_ += 4; }
+    void Finite(float const&, char const*) { n_ += 4; }
     void Bool(bool const&, char const*) { n_ += 1; }
     template <class E>
     void Enum(E const&, char const*) {
@@ -249,6 +251,7 @@ public:
     void I32(int32_t const& v, char const* f) { PutLE(v, f); }
     void F32(float const& v, char const* f) { PutLE(std::bit_cast<uint32_t>(v), f); }
     void SpeedBits(uint32_t const& v, char const* f) { PutLE(v, f); }
+    void Finite(float const& v, char const* f) { F32(v, f); }
     void Bool(bool const& v, char const* f) { PutLE(static_cast<uint8_t>(v ? 1 : 0), f); }
     template <class E>
     void Enum(E const& v, char const* f) {
@@ -401,6 +404,11 @@ public:
         uint32_t bits = 0;
         GetLE(bits, f);
         v = std::bit_cast<float>(bits);
+    }
+    void Finite(float& v, char const* f) {
+        size_t const at = pos_;
+        F32(v, f);
+        if (ok() && !std::isfinite(v)) Fault(Fail::BadValue, f, at), v = 0;
     }
     void SpeedBits(uint32_t& v, char const* f) {
         size_t const at = pos_;

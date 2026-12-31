@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "core/base/log.hpp"
+#include "core/net/signs.hpp"
 #include "common/module_api.hpp"
 
 using namespace mecoop;
@@ -103,6 +104,7 @@ void TellPartner() {
 }
 
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
+    signs::Hush();
     LogCrash();
     if (info->ExceptionRecord->ExceptionCode == MECOOP_GAME_STOPPED_EXCEPTION) {
         char const* why = info->ExceptionRecord->NumberParameters > 0 ? reinterpret_cast<char const*>(info->ExceptionRecord->ExceptionInformation[0]) : nullptr;

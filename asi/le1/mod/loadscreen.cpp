@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -16,6 +17,7 @@
 #include "common/module_api.hpp"
 #include "core/ui/gfx.hpp"
 #include "core/ui/moviedraw.hpp"
+#include "movie.hpp"
 #include "net.hpp"
 #include "ui/mark.hpp"
 #include "text.hpp"
@@ -60,11 +62,42 @@ USFXLoadMovieManager* LoadMovieManager() {
 constexpr char const* kClip = "mecoopCredit";
 constexpr char const* kVisible = "mecoopCredit._visible";
 constexpr char const* kShift = "mecoopCredit._x";
-constexpr double kSessionShift = 64;
+constexpr double kSessionShift = 132;
 ULONGLONG g_nextLook = 0;
 bool g_warned = false, g_hookChecked = false, g_managerWarned = false;
 bool g_mayShow = true;
 bool g_mapScreen = false;
+
+constexpr uintptr_t kStopCountRva = 0x1780d1c;
+constexpr int kHeldCount = 60;
+struct Hold {
+    bool on = false;
+    int left = 0;
+    double sinceMs = 0;
+} g_hold;
+
+constexpr uintptr_t kWorldDrawnRva = 0x16516b0;
+
+int* StopCount() { return reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + kStopCountRva); }
+
+double NowMs() { return static_cast<double>(GetTickCount64()); }
+
+void HoldStep() {
+    if (!g_hold.on && !g_mapScreen) return;
+    USFXLoadMovieManager* const manager = LoadMovieManager();
+    bool const playing = manager && manager->PlaybackState == 1;
+    int* const count = StopCount();
+    if (g_hold.on && !playing) return LetGo("the game took it down itself");
+    if (!playing || *count <= 0) return;
+    if (char const* why = net::StartScreenEnds()) return LetGo(why);
+    if (!g_hold.on) {
+        g_hold = {true, *count, NowMs()};
+        Log("loadscreen: our loading screen stays up until our replay is where the host's went down (the game's own count: %d draws)", *count);
+    } else {
+        g_hold.left -= std::max(0, kHeldCount - *count);
+    }
+    *count = kHeldCount;
+}
 
 struct Decision {
     bool applied = false;
@@ -194,6 +227,8 @@ using RingCommitFn = void (*)(RingTake*);
 using SetTipTextFn = void (*)(void*, void*, int);
 using SetTipShownFn = void (*)(void*, int);
 
+constexpr size_t kOurWord = 256;
+
 struct Word {
     bool pending = false;
     wchar_t* data = nullptr;
@@ -276,7 +311,20 @@ bool LoaderHasHook() {
 
 }
 
+void LetGo(char const* why) {
+    if (!std::exchange(g_hold.on, false)) return;
+    if (int* const count = StopCount(); *count > 0) {
+        USFXLoadMovieManager* const manager = LoadMovieManager();
+        bool const playing = manager && manager->PlaybackState == 1;
+        int const left = g_hold.left - std::max(0, kHeldCount - *count);
+        *count = std::max(playing ? 1 : 0, left);
+        if (*count == 0) *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + kWorldDrawnRva) = 1;
+    }
+    Log("loadscreen: our loading screen no longer held after %.0f ms: %s", NowMs() - g_hold.sinceMs, why);
+}
+
 void FrameStart() {
+    HoldStep();
     bool shown = false;
     BYTE* widget = nullptr;
     void* raw = TipMovie(&shown, &widget);
@@ -319,6 +367,7 @@ void OnLoadingMovie(UObject* object, uintptr_t callerRva, bool after, bool start
     auto* manager = static_cast<USFXLoadMovieManager*>(object);
     auto caller = static_cast<unsigned long long>(callerRva);
     if (!after) {
+        if (!movie::Playing()) LetGo("another loading screen begins");
         g_decision = {};
         g_decision.mapLoad = (manager && manager->bIsInLoad) || callerRva == kMapLoadCallerRva;
         if (callerRva == kMapLoadCallerRva && !(manager && manager->bIsInLoad))
@@ -342,6 +391,7 @@ void OnLoadingMovie(UObject* object, uintptr_t callerRva, bool after, bool start
             Movie movie(TipMovie(&shown));
             if (movie && !shown) movie.Set(kVisible, Value(false)), g_mayShow = false;
         }
+        if (g_decision.mapLoad && manager && manager->PlaybackState == 1) g_mapScreen = true;
         Log("loadscreen: a loading movie asked for (caller rva 0x%llx%s) while a movie plays: none started", caller,
             g_decision.mapLoad ? ", a map load" : "");
         return;
@@ -360,15 +410,19 @@ void OnLoadingMovie(UObject* object, uintptr_t callerRva, bool after, bool start
 
 bool MapLoadScreenUp() { return g_mapScreen; }
 
-bool WaitLine(std::wstring const& text) {
+bool WaitLine(std::wstring const& text, bool quiet) {
     bool shown = false;
     BYTE* widget = nullptr;
     if (!TipMovie(&shown, &widget) || !shown) return false;
     USFXLoadMovieManager* const manager = LoadMovieManager();
     if (!manager || manager->PlaybackState != 1) return false;
+    std::array<wchar_t, kOurWord> word{};
+    text.copy(word.data(), kOurWord - 1);
     if (g_word.pending) {
+        bool const same = !memcmp(g_word.ours, word.data(), sizeof word);
+        if (!same) memcpy(g_word.ours, word.data(), sizeof word);
         SendSetLoadTip(std::wstring(), 0);
-        Log("loadscreen: the loading screen's line says \"%s\" again (the start point's wait)", ToUtf8(text).c_str());
+        if (!quiet) Log("loadscreen: the loading screen's line says \"%s\"%s (the start point's wait)", ToUtf8(text).c_str(), same ? " again" : "");
         return true;
     }
     if (!CommandAsRead(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)))) {
@@ -378,12 +432,11 @@ bool WaitLine(std::wstring const& text) {
     g_word.data = *reinterpret_cast<wchar_t**>(widget + kWidgetTextOffset);
     g_word.count = *reinterpret_cast<int*>(widget + kWidgetTextOffset + 8);
     g_word.max = *reinterpret_cast<int*>(widget + kWidgetTextOffset + 12);
-    int const count = static_cast<int>(text.size()) + 1;
-    auto* ours = static_cast<wchar_t*>((*GMalloc)->Malloc(static_cast<DWORD>(count * sizeof(wchar_t)), 16));
-    memcpy(ours, text.c_str(), count * sizeof(wchar_t));
+    auto* ours = static_cast<wchar_t*>((*GMalloc)->Malloc(static_cast<DWORD>(sizeof word), 16));
+    memcpy(ours, word.data(), sizeof word);
     *reinterpret_cast<wchar_t**>(widget + kWidgetTextOffset) = ours;
-    *reinterpret_cast<int*>(widget + kWidgetTextOffset + 8) = count;
-    *reinterpret_cast<int*>(widget + kWidgetTextOffset + 12) = count;
+    *reinterpret_cast<int*>(widget + kWidgetTextOffset + 8) = static_cast<int>(kOurWord);
+    *reinterpret_cast<int*>(widget + kWidgetTextOffset + 12) = static_cast<int>(kOurWord);
     g_word.pending = true, g_word.ours = ours;
     SendSetLoadTip(std::wstring(), 0);
     Log("loadscreen: the loading screen's line says \"%s\" (the start point's wait)", ToUtf8(text).c_str());
@@ -395,6 +448,7 @@ void EndWaitLine() {
 }
 
 void Uninstall() {
+    LetGo("our module unloads");
     if (g_word.pending) {
         bool up = false;
         BYTE* widget = nullptr;

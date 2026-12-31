@@ -220,7 +220,7 @@ The `LICENSE.md` file is binding; this is only a summary. Builds contain the com
 
 We're the <a href="https://www.mellow-fellows.eu">Mellow Fellows</a>: Konstantin and Dominik, two friends who simply wanted to play Mass Effect together. If ME-Coop gave you and your friends a great evening, an endorsement on <a href="https://www.nexusmods.com/masseffectlegendaryedition/mods/3695">Nexus Mods</a> helps a lot. And if you'd like to say thanks, our <a href="https://www.patreon.com/cw/MellowFellows">Patreon</a> is a completely optional tip jar. Follow along on <a href="https://www.youtube.com/@MellowFellowsOfficial">YouTube</a>, or hang out with us on <a href="https://discord.gg/sKvhjmZVBW">Discord</a>.
 
-We're both software engineers by trade and have been building software for over 15 years. ME-Coop is our own project, so here every call is ours: what it should be, how it's built and when it's good enough to ship. AI is one of the tools we use for it, just like in our regular jobs: we write very little code by hand these days, and our work has shifted from writing code to architecting it. For two people working in their free time, a project of this size wouldn't be feasible without it.
+We're both software engineers by trade and have been building software for over 15 years. ME-Coop is our own project, so here every call is ours: what it should be, how it's built and when it's good enough to ship. AI is one of the tools we use for it, just like in our regular jobs: we write very little code by hand these days, and our work has shifted from writing code to architecting it.
 
 <br clear="left">
 

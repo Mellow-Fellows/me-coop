@@ -2,13 +2,11 @@
 // SPDX-License-Identifier: LicenseRef-MellowFellows-Noncommercial-1.0
 // See LICENSE.md.
 #include <windows.h>
-#include <tlhelp32.h>
 #include <intrin.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <string>
@@ -21,15 +19,19 @@
 #include "core/base/log.hpp"
 #include "common/module_api.hpp"
 #include "core/loader/log_writer.hpp"
+#include "core/loader/cursor.hpp"
 #include "core/loader/main_thread.hpp"
 #include "core/loader/modules.hpp"
+#include "core/loader/stacks.hpp"
 #include "core/loader/story_hooks.hpp"
+#include "core/loader/watchdog.hpp"
 
 SPI_PLUGINSIDE_SUPPORT(L"MECoopLoader", L"me-coop", L"0.1.0", SPI_GAME_LE1, SPI_VERSION_ANY);
 SPI_PLUGINSIDE_POSTLOAD;
 SPI_PLUGINSIDE_ASYNCATTACH;
 
 using namespace mecoop;
+using namespace mecoop::stacks;
 
 namespace {
 
@@ -199,25 +201,18 @@ LARGE_INTEGER g_nestedSince{};
 int g_engineTickNesting = 0;
 bool g_frameClientTickDone = false;
 
-std::atomic<uint64_t> g_ticks{0};
-std::atomic<uint64_t> g_frameTicks{0};
-constexpr ULONGLONG kFrameStartStallMs = 30000;
-DWORD g_gameThreadId = 0;
-DWORD g_watchdogThreadId = 0;
+constexpr ULONGLONG kStopMs = 10000;
 
-void DescribeCode(uint64_t address, char* out, size_t size) {
-    HMODULE module = nullptr;
-    char name[MAX_PATH] = "?";
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(address),
-                           &module) &&
-        module) {
-        GetModuleFileNameA(module, name, sizeof name);
-        char const* base = strrchr(name, '\\');
-        snprintf(out, size, "%s+0x%llx", base ? base + 1 : name, static_cast<unsigned long long>(address - reinterpret_cast<uint64_t>(module)));
-    } else {
-        snprintf(out, size, "0x%llx", static_cast<unsigned long long>(address));
-    }
-}
+constexpr uintptr_t kRequestingExitRva = 0x16b66f0;
+constexpr watchdog::RenderThreadTable kRenderThread{
+    .healthy = {0x164dfe4, 0x259a01},
+    .error = {0x1777818, 0x2599f5},
+    .threaded = {0x1777740, 0x25b729},
+    .thread = {0x1777658, 0x25b7a6},
+    .exiting = {kRequestingExitRva, 0x24c8fe},
+    .reportGate = {0x1777744, 0x24c908},
+    .threadIdLeaRva = 0x1856dd,
+};
 
 bool InImage(void const* module, uint64_t address) {
     if (!module) return false;
@@ -233,308 +228,10 @@ bool OurCode(uint64_t address) {
     return false;
 }
 
-constexpr size_t kStackCopyBytes = 128 * 1024;
-constexpr int kMaxThreads = 128, kMaxStackFrames = 24, kFramesPerLine = 4;
-constexpr size_t kStackSlack = 4096;
-alignas(16) uint8_t g_stackCopy[kStackCopyBytes + kStackSlack];
-
-struct StackCopy {
-    uint8_t* buffer = nullptr;
-    uint64_t from = 0;
-    size_t bytes = 0;
-    uint64_t Begin() const { return reinterpret_cast<uint64_t>(buffer); }
-    bool Original(uint64_t v) const { return v >= from && v < from + bytes; }
-    bool Copied(uint64_t v) const { return v >= Begin() && v < Begin() + bytes; }
-    void Rebase(DWORD64& r) const {
-        if (Original(r)) r = r - from + Begin();
-    }
-    void RebaseAll(CONTEXT& c) const {
-        for (DWORD64* r : {&c.Rsp, &c.Rbp, &c.Rbx, &c.Rsi, &c.Rdi, &c.R12, &c.R13, &c.R14, &c.R15}) Rebase(*r);
-    }
-    void Take(uint64_t rsp, size_t limit) {
-        from = 0, bytes = 0;
-        MEMORY_BASIC_INFORMATION mbi;
-        auto* sp = reinterpret_cast<BYTE const*>(rsp);
-        if (VirtualQuery(sp, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT) {
-            size_t left = static_cast<size_t>(static_cast<BYTE const*>(mbi.BaseAddress) + mbi.RegionSize - sp);
-            from = rsp, bytes = std::min(limit, left) & ~size_t{7};
-            memcpy(buffer, sp, bytes);
-        }
-        memset(buffer + bytes, 0, limit + kStackSlack - bytes);
-    }
-};
-
-bool IsCode(uint64_t v) {
-    MEMORY_BASIC_INFORMATION mbi;
-    return v >= 0x10000 && VirtualQuery(reinterpret_cast<void*>(v), &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
-           (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
-}
-
-int UnwindOnCopy(CONTEXT* c, bool topFrame) {
-    __try {
-        DWORD64 base = 0;
-        PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(topFrame ? c->Rip : c->Rip - 1, &base, nullptr);
-        if (!function) {
-            if (!topFrame) return 1;
-            c->Rip = *reinterpret_cast<DWORD64 const*>(c->Rsp);
-            c->Rsp += 8;
-            return 0;
-        }
-        void* handlerData = nullptr;
-        DWORD64 establisher = 0;
-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c->Rip, function, c, &handlerData, &establisher, nullptr);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 2;
-    }
-    return 0;
-}
-
-struct Walk {
-    uint64_t frames[kMaxStackFrames];
-    int count = 0, walked = 0, scanned = 0;
-    char const* end = "the frame limit";
-    bool Ours() const {
-        for (int j = 0; j <= walked && j < count; ++j)
-            if (OurCode(frames[j])) return true;
-        return false;
-    }
-};
-
-Walk WalkCopy(CONTEXT c, StackCopy const& stack) {
-    Walk w;
-    w.frames[w.count++] = c.Rip;
-    stack.RebaseAll(c);
-    for (;;) {
-        if (w.count == kMaxStackFrames) break;
-        if (!stack.Copied(c.Rsp)) {
-            w.end = c.Rsp == stack.Begin() + stack.bytes ? "the stack's bottom" : "the stack copy's end";
-            break;
-        }
-        DWORD64 const below = c.Rsp;
-        int const step = UnwindOnCopy(&c, w.count == 1);
-        if (step == 1) {
-            w.end = nullptr;
-            break;
-        }
-        if (step == 2) {
-            w.end = "the unwind faulted";
-            break;
-        }
-        stack.RebaseAll(c);
-        if (c.Rsp > stack.Begin() + stack.bytes) {
-            w.end = "the stack copy's end";
-            break;
-        }
-        if (!c.Rip) {
-            w.end = "the stack's bottom";
-            break;
-        }
-        if (c.Rsp <= below) {
-            w.end = "the stack doesn't move";
-            break;
-        }
-        w.frames[w.count++] = c.Rip;
-        ++w.walked;
-    }
-    if (!w.end) {
-        w.end = "no unwind data, then a scan";
-        if (stack.Copied(c.Rsp)) {
-            auto const* word = reinterpret_cast<uint64_t const*>(c.Rsp);
-            auto const* last = reinterpret_cast<uint64_t const*>(stack.buffer + stack.bytes);
-            for (; word < last && w.count < kMaxStackFrames; ++word)
-                if (IsCode(*word)) w.frames[w.count++] = *word, ++w.scanned;
-        }
-    }
-    return w;
-}
-
-void LogFrames(DWORD id, Walk const& w, bool probe) {
-    char where[300], line[480];
-    size_t used = 0;
-    int inLine = 0;
-    auto flush = [&] {
-        if (probe) Log("first chance:   %lu: %s", id, line);
-        else Log("watchdog:   %lu: %s", id, line);
-        used = 0, inLine = 0;
-    };
-    for (int j = 0; j < w.count; ++j) {
-        DescribeCode(w.frames[j], where, sizeof where);
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            if (inLine == kFramesPerLine || attempt == 1) flush();
-            int n = snprintf(line + used, sizeof line - used, "%s#%d %s %s", inLine ? "  " : "", j, j == 0 ? "rip" : j <= w.walked ? "walked" : "scanned",
-                             where);
-            if (n >= 0 && static_cast<size_t>(n) < sizeof line - used) {
-                used += static_cast<size_t>(n), ++inLine;
-                break;
-            }
-            line[used] = 0;
-            if (!inLine) {
-                used = sizeof line - 1, ++inLine;
-                break;
-            }
-        }
-    }
-    if (inLine) flush();
-}
-
-using NtQueryInformationThreadFn = LONG(WINAPI*)(HANDLE, int, void*, ULONG, ULONG*);
-
-NtQueryInformationThreadFn g_queryThread = nullptr;
-
-uint64_t ThreadStart(HANDLE thread) {
-    uint64_t start = 0;
-    if (g_queryThread) g_queryThread(thread, 9, &start, sizeof start, nullptr);
-    return start;
-}
-
-constexpr uintptr_t kRenderHealthyRva = 0x164dfe4;
-constexpr uintptr_t kThreadedRenderingRva = 0x1777740;
-constexpr uintptr_t kRenderReportGateRva = 0x1777744;
-constexpr uintptr_t kRequestingExitRva = 0x16b66f0;
-constexpr uintptr_t kRenderErrorRva = 0x1777818;
-constexpr uintptr_t kRenderingThreadRva = 0x1777658;
-constexpr uintptr_t kRunnableThreadIdOffset = 0x2c;
-bool g_renderProbe = false;
-
-bool NamesGlobal(BYTE const* base, uintptr_t rva, std::initializer_list<BYTE> op, size_t immediate, uintptr_t target) {
-    BYTE const* at = base + rva;
-    if (memcmp(at, op.begin(), op.size())) return false;
-    int32_t disp = 0;
-    memcpy(&disp, at + op.size(), sizeof disp);
-    return at + op.size() + 4 + immediate + disp == base + target;
-}
-
-void RenderProbeCheck() {
-    g_queryThread = reinterpret_cast<NtQueryInformationThreadFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
-    auto const* base = reinterpret_cast<BYTE const*>(GetModuleHandleW(nullptr));
-    static constexpr BYTE kLeaRbxRdi2c[] = {0x48, 0x8d, 0x5f, 0x2c};
-    g_renderProbe = NamesGlobal(base, 0x259a01, {0xc7, 0x05}, 4, kRenderHealthyRva) &&
-                    NamesGlobal(base, 0x2599f5, {0x48, 0x8d, 0x0d}, 0, kRenderErrorRva) &&
-                    NamesGlobal(base, 0x25b729, {0xc7, 0x05}, 4, kThreadedRenderingRva) &&
-                    NamesGlobal(base, 0x25b7a6, {0x48, 0x89, 0x05}, 0, kRenderingThreadRva) &&
-                    NamesGlobal(base, 0x24c8fe, {0x8b, 0x05}, 0, kRequestingExitRva) &&
-                    NamesGlobal(base, 0x24c908, {0x39, 0x05}, 0, kRenderReportGateRva) &&
-                    !memcmp(base + 0x1856dd, kLeaRbxRdi2c, sizeof kLeaRbxRdi2c);
-    if (g_renderProbe) Log("watchdog: the render thread's probe is on (the engine's flags checked at their instructions)");
-    else Log("watchdog: WARNING the engine's render thread flags aren't where expected (another build?): its probe is off");
-}
-
-int ReadInt(uintptr_t rva) {
-    return *reinterpret_cast<int volatile const*>(reinterpret_cast<BYTE const*>(GetModuleHandleW(nullptr)) + rva);
-}
-
-DWORD RenderThreadId() {
-    if (!g_renderProbe) return 0;
-    auto const* base = reinterpret_cast<BYTE const*>(GetModuleHandleW(nullptr));
-    uint64_t const object = *reinterpret_cast<uint64_t volatile const*>(base + kRenderingThreadRva);
-    MEMORY_BASIC_INFORMATION mbi;
-    if (!object || !VirtualQuery(reinterpret_cast<void const*>(object), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
-        object + kRunnableThreadIdOffset + 4 > reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize)
-        return 0;
-    return *reinterpret_cast<DWORD volatile const*>(object + kRunnableThreadIdOffset);
-}
-
-struct RenderState {
-    int healthy = 1, threaded = 0, reportGate = 0, exiting = 0;
-    DWORD thread = 0;
-    char const* presence = "none";
-    char error[400] = "";
-};
-
-void ReadRenderError(char* out, size_t size) {
-    out[0] = 0;
-    __try {
-        auto const* base = reinterpret_cast<BYTE const*>(GetModuleHandleW(nullptr));
-        wchar_t const* text = *reinterpret_cast<wchar_t const* const*>(base + kRenderErrorRva);
-        int const count = *reinterpret_cast<int const*>(base + kRenderErrorRva + 8);
-        if (!text || count <= 0) return;
-        int const n = WideCharToMultiByte(CP_UTF8, 0, text, std::min(count, 130), out, static_cast<int>(size) - 1, nullptr, nullptr);
-        out[n > 0 ? n : 0] = 0;
-        for (char* c = out; *c; ++c)
-            if (*c == '\r' || *c == '\n') *c = ' ';
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        snprintf(out, size, "(unreadable)");
-    }
-}
-
-RenderState ReadRenderState() {
-    RenderState s;
-    if (!g_renderProbe) return s;
-    s.healthy = ReadInt(kRenderHealthyRva), s.threaded = ReadInt(kThreadedRenderingRva), s.reportGate = ReadInt(kRenderReportGateRva),
-    s.exiting = ReadInt(kRequestingExitRva);
-    s.thread = RenderThreadId();
-    if (s.thread) {
-        s.presence = "gone";
-        if (HANDLE t = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, s.thread)) {
-            DWORD code = 0;
-            if (GetProcessIdOfThread(t) == GetCurrentProcessId() && GetExitCodeThread(t, &code) && code == STILL_ACTIVE) s.presence = "present";
-            CloseHandle(t);
-        }
-    }
-    ReadRenderError(s.error, sizeof s.error);
-    return s;
-}
-
-void LogRenderState(RenderState const& s) {
-    if (!g_renderProbe) return Log("watchdog: the render thread's state unknown (its probe is off)");
-    Log("watchdog: the render thread: healthy %d, threaded rendering %d, report gate %d, exit requested %d; its thread %lu %s; the engine's error text \"%s\"",
-        s.healthy, s.threaded, s.reportGate, s.exiting, s.thread, s.presence, s.error);
-}
-
-void LogThreadStack(DWORD id, bool game) {
-    HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, id);
-    if (!thread) return Log("watchdog: thread %lu can't be opened", id);
-    if (GetProcessIdOfThread(thread) != GetCurrentProcessId()) {
-        CloseHandle(thread);
-        return Log("watchdog: thread %lu ended", id);
-    }
-    uint64_t const start = ThreadStart(thread);
-    CONTEXT c{};
-    c.ContextFlags = CONTEXT_FULL;
-    StackCopy stack{g_stackCopy};
-    if (SuspendThread(thread) == static_cast<DWORD>(-1)) {
-        CloseHandle(thread);
-        return Log("watchdog: thread %lu can't be suspended", id);
-    }
-    bool got = GetThreadContext(thread, &c) != 0;
-    if (got) stack.Take(c.Rsp, kStackCopyBytes);
-    ResumeThread(thread);
-    CloseHandle(thread);
-    if (!got) return Log("watchdog: thread %lu's registers can't be read", id);
-    if (game)
-        Log("watchdog: the game thread (%lu): rip 0x%llx, rsp 0x%llx", id, static_cast<unsigned long long>(c.Rip), static_cast<unsigned long long>(c.Rsp));
-    Walk const w = WalkCopy(c, stack);
-    char startName[300];
-    DescribeCode(start, startName, sizeof startName);
-    Log("watchdog: thread %lu%s, start %s: rip + %d frames walked by unwind data + %d scanned (code addresses on its stack), ended by %s",
-        id, game ? " (the game thread)" : id == RenderThreadId() ? " (the render thread)" : "", startName, w.walked, w.scanned, w.end);
-    LogFrames(id, w, false);
-}
-
-void LogAllThreads(double seconds, bool frameStartOnly) {
-    std::vector<DWORD> ids{g_gameThreadId};
-    DWORD const pid = GetCurrentProcessId(), self = GetCurrentThreadId();
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snapshot != INVALID_HANDLE_VALUE) {
-        THREADENTRY32 entry{};
-        entry.dwSize = sizeof entry;
-        for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry))
-            if (entry.th32OwnerProcessID == pid && entry.th32ThreadID != self && entry.th32ThreadID != g_gameThreadId) ids.push_back(entry.th32ThreadID);
-        CloseHandle(snapshot);
-    } else {
-        Log("watchdog: no thread snapshot: the game thread's stack alone");
-    }
-    size_t const total = ids.size();
-    if (ids.size() > static_cast<size_t>(kMaxThreads)) ids.resize(kMaxThreads);
-    if (frameStartOnly)
-        Log("watchdog: the modules' frame start hasn't come for %.1f s while the client's tick still runs nested (the game thread loops in a wait inside its own processing, a load's or a movie's): the stacks of %zu of the game's %zu threads follow (the watchdog's own aside)",
-            seconds, ids.size(), total);
-    else
-        Log("watchdog: the game thread hasn't ticked for %.1f s: the stacks of %zu of the game's %zu threads follow (the watchdog's own aside)", seconds,
-            ids.size(), total);
-    LogRenderState(ReadRenderState());
-    for (size_t i = 0; i < ids.size(); ++i) LogThreadStack(ids[i], i == 0);
-    Log("watchdog: the stacks end");
+bool Ours(Walk const& w) {
+    for (int j = 0; j <= w.walked && j < w.count; ++j)
+        if (OurCode(w.frames[j])) return true;
+    return false;
 }
 
 constexpr size_t kFaultStackBytes = 64 * 1024;
@@ -566,9 +263,9 @@ bool Informational(DWORD code) {
 LONG CALLBACK FirstChance(EXCEPTION_POINTERS* info) {
     DWORD const code = info->ExceptionRecord->ExceptionCode;
     DWORD const self = GetCurrentThreadId();
-    if (self == g_gameThreadId || self == g_watchdogThreadId) return EXCEPTION_CONTINUE_SEARCH;
+    if (self == watchdog::GameThread() || self == watchdog::OwnThread()) return EXCEPTION_CONTINUE_SEARCH;
     if (Informational(code)) return EXCEPTION_CONTINUE_SEARCH;
-    bool const render = self == RenderThreadId();
+    bool const render = self == watchdog::RenderThreadId();
     if (!render && !ThreadEnding(code)) return EXCEPTION_CONTINUE_SEARCH;
     if ((render ? g_renderFaultsTaken.load() >= kMaxRenderFaults : g_faultsTaken.load() >= kMaxProbeFaults)) return EXCEPTION_CONTINUE_SEARCH;
     Fault& f = g_faults[render ? 0 : 1];
@@ -663,11 +360,11 @@ void RaiseThroughCrashReport() {
 void GameStopped(double seconds) {
     if (HANDLE t = CreateThread(nullptr, 0, &StopReaper, nullptr, 0, nullptr)) CloseHandle(t);
     Log("watchdog: the render thread died and the game thread has waited on it for %.1f s: the game ends through the crash report", seconds);
-    LogAllThreads(seconds, false);
-    HANDLE game = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, g_gameThreadId);
+    watchdog::LogAllThreads(seconds, false);
+    HANDLE game = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, watchdog::GameThread());
     CONTEXT c{};
     c.ContextFlags = CONTEXT_FULL;
-    StackCopy stack{g_stackCopy};
+    StackCopy stack = watchdog::DumpCopy();
     bool const suspended = game && SuspendThread(game) != static_cast<DWORD>(-1);
     bool const got = suspended && GetThreadContext(game, &c);
     if (got) stack.Take(c.Rsp, kStackCopyBytes);
@@ -675,7 +372,7 @@ void GameStopped(double seconds) {
         Log("watchdog: WARNING the game thread can't be suspended and read: the partner isn't told (it sees the link's timeout)");
     } else {
         Walk const w = WalkCopy(c, stack);
-        if (w.Ours()) {
+        if (Ours(w)) {
             Log("watchdog: WARNING the game thread stands in our code: the partner isn't told (it sees the link's timeout)");
         } else {
             Log("watchdog: the game thread held: rip + %d frames walked, ended by %s, none of ours", w.walked, w.end);
@@ -691,77 +388,30 @@ void GameStopped(double seconds) {
     TerminateProcess(GetCurrentProcess(), MECOOP_GAME_STOPPED_EXCEPTION);
 }
 
-DWORD WINAPI Watchdog(void*) {
-    g_watchdogThreadId = GetCurrentThreadId();
-    uint64_t last = g_ticks.load();
-    ULONGLONG since = GetTickCount64(), nextPoll = since + 1000;
-    bool reported = false, focused = true, deathSeen = false;
-    uint64_t lastFrame = g_frameTicks.load();
-    ULONGLONG frameSince = since;
-    bool frameReported = false;
-    uint64_t deathTicks = 0;
-    RECT clip{};
-    GetClipCursor(&clip);
-    for (;;) {
-        ULONGLONG const before = GetTickCount64();
-        if (before < nextPoll) {
-            if (g_faultEvent) WaitForSingleObject(g_faultEvent, static_cast<DWORD>(nextPoll - before));
-            else Sleep(static_cast<DWORD>(nextPoll - before));
+void RenderDeathPoll(uint64_t ticks, double stopped) {
+    static bool deathSeen = false;
+    static uint64_t deathTicks = 0;
+    watchdog::RenderState const render = watchdog::ReadRenderState();
+    if (render.known && render.threaded && !render.healthy && !render.exiting) {
+        if (!deathSeen) {
+            deathSeen = true, deathTicks = ticks;
+            Log("watchdog: WARNING the engine's render thread reports its death (the healthy flag cleared)");
+            watchdog::LogRenderState(render);
+        } else if (ticks == deathTicks) {
+            GameStopped(stopped);
+        } else {
+            deathTicks = ticks;
         }
-        LogFaults();
-        if (GetTickCount64() < nextPoll) continue;
-        nextPoll = std::max(nextPoll + 1000, GetTickCount64() + 1000);
-        uint64_t now = g_ticks.load();
-        ULONGLONG ms = GetTickCount64();
-        if (now != last) {
-            if (reported) {
-                Log("watchdog: the game thread ticks again after %.1f s", (ms - since) / 1000.0);
-                frameSince = ms;
-            }
-            last = now, since = ms, reported = false;
-        } else if (!reported && ms - since >= 10000) {
-            LogAllThreads((ms - since) / 1000.0, false);
-            reported = true;
-        }
-        if (uint64_t const frame = g_frameTicks.load(); frame != lastFrame) {
-            if (frameReported) Log("watchdog: the modules' frame start came again after %.1f s", (ms - frameSince) / 1000.0);
-            lastFrame = frame, frameSince = ms, frameReported = false;
-        } else if (frame && !frameReported && !reported && ms - frameSince >= kFrameStartStallMs) {
-            LogAllThreads((ms - frameSince) / 1000.0, true);
-            frameReported = true;
-        }
-        RenderState const render = ReadRenderState();
-        if (g_renderProbe && render.threaded && !render.healthy && !render.exiting) {
-            if (!deathSeen) {
-                deathSeen = true, deathTicks = now;
-                Log("watchdog: WARNING the engine's render thread reports its death (the healthy flag cleared)");
-                LogRenderState(render);
-            } else if (now == deathTicks) {
-                GameStopped((ms - since) / 1000.0);
-            } else {
-                deathTicks = now;
-            }
-        }
-        DWORD pid = 0;
-        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-        bool ours = pid == GetCurrentProcessId();
-        RECT c{};
-        GetClipCursor(&c);
-        static unsigned lines = 0;
-        if (ours != focused && lines++ < 200) Log("watchdog: the game %s the focus", ours ? "has" : "lost");
-        if (memcmp(&c, &clip, sizeof c) && lines++ < 200) Log("watchdog: the cursor's clip is now (%ld, %ld)-(%ld, %ld)", c.left, c.top, c.right, c.bottom);
-        focused = ours, clip = c;
     }
 }
 
 void ClientTickHook(UObject* self, float deltaSeconds) {
-    g_ticks.fetch_add(1, std::memory_order_relaxed);
-    if (!g_gameThreadId) {
-        g_gameThreadId = GetCurrentThreadId();
-        RenderProbeCheck();
+    watchdog::Tick();
+    if (!watchdog::GameThread()) {
+        watchdog::Prepare(kRenderThread);
         g_faultEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!AddVectoredExceptionHandler(1, &FirstChance)) Log("watchdog: WARNING the first-chance probe couldn't be added");
-        if (HANDLE t = CreateThread(nullptr, 0, &Watchdog, nullptr, 0, nullptr)) CloseHandle(t);
+        watchdog::Start({.stopMs = kStopMs, .wake = g_faultEvent, .woken = &LogFaults, .poll = &RenderDeathPoll});
     }
     uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     bool frameOwn = (g_hooks & MECOOP_HOOK_FRAMEEND) ? g_engineTickNesting == 1 && !g_frameClientTickDone : caller == kFrameClientTickReturnRva;
@@ -777,7 +427,7 @@ void ClientTickHook(UObject* self, float deltaSeconds) {
         return;
     }
     g_frameClientTickDone = true;
-    g_frameTicks.fetch_add(1, std::memory_order_relaxed);
+    watchdog::FrameTick();
     if (ULONGLONG const now = GetTickCount64(); now >= g_nextScan) {
         g_nextScan = now + 500;
         ScanModules();
@@ -1437,6 +1087,7 @@ void HookNatives() {
                      .conversationTest = MECOOP_HOOK_CONVERSATIONTEST, .startCheck = MECOOP_HOOK_STARTCHECK, .playerVariable = MECOOP_HOOK_PLAYERVARIABLE,
                      .findByTag = MECOOP_HOOK_FINDBYTAG, .findByTagList = MECOOP_HOOK_FINDBYTAGLIST, .conversationTransition = 0, .destroyActor = 0,
                      .startReady = 0}});
+    loader::cursor::Install();
     HookVtableSlot("MECoopLoader_AimNodeTick", MECOOP_HOOK_AIMNODE,
                    UObject::FindObject<UObject>(L"BioAnimNodeBlendByAim SFXGame.Default__BioAnimNodeBlendByAim"), 0x318,
                    reinterpret_cast<void*>(&AimNodeTickHook), reinterpret_cast<void**>(&g_aimNodeTickOrig));

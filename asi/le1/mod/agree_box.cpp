@@ -17,6 +17,7 @@
 #include "msgbox.hpp"
 #include "partyselect.hpp"
 #include "specialization.hpp"
+#include "tutorialbox.hpp"
 #include "uilock.hpp"
 
 using namespace mecoop;
@@ -39,6 +40,7 @@ BoxSource const kBoxSources[] = {
      .pointer = false, .keepsPick = true, .pressSound = &specialization::PressSound, .alwaysPick = true},
     {.kind = proto::AgreeBoxKind::CareerStart, .host = &mirror::HostStartBox, .client = &mirror::ClientStartBox, .name = "the new career's start box",
      .commit = &mirror::CommitStartBox, .pointer = false, .follow = &mirror::FollowStartBox},
+    {.kind = proto::AgreeBoxKind::ScreenTutorial, .host = &tutorialbox::HostBox, .client = &tutorialbox::ClientBox, .name = "the first-open tutorial's box"},
 };
 
 static_assert(kBoxA == msgbox::kA && kBoxB == msgbox::kB);

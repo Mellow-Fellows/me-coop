@@ -225,6 +225,22 @@ bool ReadPower(APawn* pawn, PowerNodes* out) {
     return true;
 }
 
+bool Lands(APawn* pawn) {
+    if (!pawn || pawn->bDeleteMe || !pawn->IsA(ABioPawn::StaticClass())) return false;
+    USkeletalMeshComponent* const mesh = static_cast<ABioPawn*>(pawn)->Mesh;
+    if (!mesh) return false;
+    constexpr unsigned kLanding = 2;
+    for (unsigned i = 0; i < mesh->AnimTickArray.Count(); ++i) {
+        UAnimNode* const node = mesh->AnimTickArray.GetData()[i].Node;
+        if (!node || !node->IsA(UBioAnimNodeBlendFall::StaticClass())) continue;
+        auto* const fall = static_cast<UBioAnimNodeBlendFall*>(static_cast<UObject*>(node));
+        if (!fall->m_bIsFalling || fall->Children.Count() <= kLanding) continue;
+        FAnimBlendChild const& child = fall->Children.GetData()[kLanding];
+        if (child.Weight > 0 && child.Anim && child.Anim->IsA(UAnimNodeSequence::StaticClass()) && static_cast<UAnimNodeSequence*>(child.Anim)->bPlaying) return true;
+    }
+    return false;
+}
+
 int ResetPowerNodes(APawn* pawn) {
     if (!pawn || pawn->bDeleteMe || !pawn->IsA(ABioPawn::StaticClass())) return 0;
     USkeletalMeshComponent* const mesh = static_cast<ABioPawn*>(pawn)->Mesh;

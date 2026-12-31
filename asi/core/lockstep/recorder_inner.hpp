@@ -18,6 +18,7 @@
 #include "LESDK/Headers.hpp"
 #include "core/base/engine.hpp"
 #include "core/base/objref.hpp"
+#include "core/lockstep/clock_rule.hpp"
 #include "core/lockstep/game.hpp"
 #include "core/lockstep/recorder.hpp"
 
@@ -157,8 +158,7 @@ struct World {
     bool skip = false, skipKnown = false;
     std::vector<UObject*> nested;
     bool nestedKnown = false;
-    uint32_t clockTime = 0, clockDilation = 0;
-    bool clockKnown = false, dilationKnown = false;
+    clockrule::Written clock;
     bool havePrev = false;
     float lastTimeSeconds = 0, lastGameTime = 0, gameTimeBefore = 0;
     double deltaSum = 0;
@@ -224,13 +224,14 @@ extern Frame g_closed;
 extern uint32_t g_placeItems;
 Frame const* PlaceFrame();
 Frame const* CallPlaceFrame();
+Frame const* TestFrame();
 R::Place PlaceOf(Frame const& f);
 std::vector<R::Placed>& Inputs();
 int AddInput(R::Place const& place, R::Input&& input, UObject* by);
 
 void EnsureWorld();
 bool Switched(char const* what, UObject* by = nullptr, bool atReturn = false);
-void GapPrologue(bool passStart = false);
+void GapPrologue(clockrule::Flush flush = clockrule::Flush::Items);
 bool PushGap(R::GapItem&& item, bool pending = false);
 void AddGap(R::GapItem&& item, USequenceOp* pendingEvent = nullptr);
 

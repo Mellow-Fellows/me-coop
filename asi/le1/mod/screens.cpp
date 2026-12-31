@@ -38,6 +38,7 @@
 #include "msgbox.hpp"
 #include "menusound.hpp"
 #include "text.hpp"
+#include "tutorialbox.hpp"
 #include "net.hpp"
 #include "notice.hpp"
 #include "readscreen.hpp"
@@ -418,6 +419,7 @@ constexpr OpenedNote kLootOpenedNote{L"A loot screen opened for both of you", fa
 constexpr OpenedNote kShopOpenedNote{L"A merchant opened for both of you", false};
 constexpr OpenedNote kLockerOpenedNote{L"The crew locker opened for both of you", false};
 constexpr OpenedNote kSpecOpenedNote{L"The specialization screen opened for both of you", false};
+constexpr OpenedNote kTutorialOpenedNote{L"A tutorial opened for every player", false};
 uilock::Catch const kScreenCatch{{"PCToggleHelmMC"}, {78}};
 uilock::Catch const kNoticeCatch{{"ABtn", "BBtn"}, {65, 66}};
 
@@ -1016,9 +1018,8 @@ void HostLootOpener() {
         return Log("screens: test: the loot screen our pass %u of world %u opened gets no opener item (a plant): player 2's replayed screen waits for one",
                    due.pass, due.world);
     net::HostProgressionCompare();
-    if (world != g_openerWorld) g_openerWorld = world, g_openers = 0;
     g_host = {};
-    g_host.on = true, g_host.world = world, g_host.pass = due.pass, g_host.opener = ++g_openers;
+    g_host.on = true, g_host.world = world, g_host.pass = due.pass, g_host.opener = NextOpener(world);
     Call c;
     c.command = list;
     Record(c, R::MenuCall::LootScreen, MenuPanels(), g_host.opener, false);
@@ -1062,9 +1063,8 @@ void HostShopOpener() {
         return Log("screens: test: the shop our pass %u of world %u opened gets no opener item (a plant): player 2's replayed shop waits for one", due.pass,
                    due.world);
     net::HostProgressionCompare();
-    if (world != g_openerWorld) g_openerWorld = world, g_openers = 0;
     g_host = {};
-    g_host.on = true, g_host.world = world, g_host.pass = due.pass, g_host.opener = ++g_openers;
+    g_host.on = true, g_host.world = world, g_host.pass = due.pass, g_host.opener = NextOpener(world);
     g_hostShopStarted = false, g_shopMovieCall = {};
     Call c;
     Record(c, R::MenuCall::ShopScreen, MenuPanels(), g_host.opener, false);
@@ -1095,9 +1095,8 @@ void HostLockerOpener() {
         return Log("screens: test: the crew locker our pass %u of world %u opened gets no opener item (a plant): player 2's replayed locker waits for one",
                    due.pass, due.world);
     net::HostProgressionCompare();
-    if (world != g_openerWorld) g_openerWorld = world, g_openers = 0;
     g_host = {};
-    g_host.on = true, g_host.world = world, g_host.pass = due.pass, g_host.opener = ++g_openers;
+    g_host.on = true, g_host.world = world, g_host.pass = due.pass, g_host.opener = NextOpener(world);
     Call c;
     c.arguments.push_back(tag);
     Record(c, R::MenuCall::LockerScreen, MenuPanels(), g_host.opener, false);
@@ -1127,9 +1126,8 @@ void HostSpecializationOpener() {
                    "for one",
                    due.pass, due.world);
     net::HostProgressionCompare();
-    if (world != g_openerWorld) g_openerWorld = world, g_openers = 0;
     g_host = {};
-    g_host.on = true, g_host.world = world, g_host.pass = due.pass, g_host.opener = ++g_openers;
+    g_host.on = true, g_host.world = world, g_host.pass = due.pass, g_host.opener = NextOpener(world);
     Call c;
     rec::ItemPlace const place = Record(c, R::MenuCall::SpecializationScreen, MenuPanels(), g_host.opener, false);
     g_specKey = {};
@@ -1200,9 +1198,8 @@ void HostCallEnded(Call const& c) {
     if (c.fn == Fn::ShowMenuGui) {
         uint16_t const now = FollowedPanels();
         if (!g_host.on && (now & R::kMenuWheel) && !(c.before & R::kMenuWheel)) {
-            if (world != g_openerWorld) g_openerWorld = world, g_openers = 0;
             g_host = {};
-            g_host.on = true, g_host.world = world, g_host.pass = pass, g_host.opener = ++g_openers;
+            g_host.on = true, g_host.world = world, g_host.pass = pass, g_host.opener = NextOpener(world);
             Record(c, R::MenuCall::ShowMenuGui, MenuPanels(), g_host.opener, false);
             if (g_hostLines++ < 200)
                 Log("screens: the host's wheel opened by its ShowMenuGui on its mode %u (opener %u of world %u, after pass %u): followed", c.mode, g_host.opener, world, pass);
@@ -1225,10 +1222,9 @@ void HostCallEnded(Call const& c) {
         if (c.fn == r.keyFn && c.command) brings = r.panel;
     if (brings && (after & brings) && !(c.before & brings)) {
         if (brings == R::kMenuCharacterRecord || brings == R::kMenuInventory) net::HostProgressionCompare();
-        if (world != g_openerWorld) g_openerWorld = world, g_openers = 0;
         bool const first = !g_host.on;
         if (first) g_host = {};
-        g_host.on = true, g_host.world = world, g_host.pass = pass, g_host.opener = ++g_openers, g_host.viewDue = false, g_host.viewed = false;
+        g_host.on = true, g_host.world = world, g_host.pass = pass, g_host.opener = NextOpener(world), g_host.viewDue = false, g_host.viewed = false;
         g_host.page = R::kNoOwnPage, g_host.readingViewDue = 0;
         Record(c, CallOf(c.fn), after, g_host.opener, false);
         if (g_hostLines++ < 200)
@@ -1425,6 +1421,7 @@ void CloseOurs(char const* why) {
     {
         Apply apply;
         areamap::CloseBox(why);
+        tutorialbox::CloseCopy(why);
     }
     if (!gui || !before) return;
     Apply apply;
@@ -1488,6 +1485,7 @@ void OursDiverged(char const* why) {
     Log("screens: WARNING %s (our panels %s)", why, PanelsText(FollowedPanels()).c_str());
     net::Diverged(why);
     if (lockstep::Driven() && g_specKey.valid) agree::BoxMissing(g_specKey.key, why), g_specKey = {};
+    tutorialbox::CopyMissing(why);
     CloseOurs("the games went apart");
     g_our.on = false, g_our.panels = 0, g_our.state = kismetbox::Copy::Missing;
 }
@@ -1723,7 +1721,6 @@ char const* AnswerName(proto::ScreenAnswerKind k) {
         case proto::ScreenAnswerKind::CantOpen: return "the host's opener refused";
         case proto::ScreenAnswerKind::OwnFirst: return "our own earlier click moved the screen first";
         case proto::ScreenAnswerKind::Full: return "the shared bag can't take it now";
-        case proto::ScreenAnswerKind::Tutorial: return "a tutorial's box of the host's up";
         case proto::ScreenAnswerKind::Noop: return "a click that does nothing in the game alone now";
     }
     return "?";
@@ -3149,13 +3146,22 @@ void FrameStart() {
     }
 }
 
+uint32_t NextOpener(uint32_t world) {
+    if (world != g_openerWorld) g_openerWorld = world, g_openers = 0;
+    return ++g_openers;
+}
+
 mecoop::proto::PausedUnit HostPausedUnit(uint8_t* world, uint32_t* pass, uint32_t* opener) {
+    if (tutorialbox::HostPausedUnit(world, pass, opener)) return proto::PausedUnit::Menu;
     if (!g_host.on || !MenuPanels()) return proto::PausedUnit::None;
     *world = static_cast<uint8_t>(g_host.world), *pass = g_host.pass, *opener = g_host.opener;
     return proto::PausedUnit::Menu;
 }
 
 bool HostPassStarts(R::UnitRuns* runs) {
+    uint8_t world = 0;
+    uint32_t pass = 0, opener = 0;
+    if (tutorialbox::HostPausedUnit(&world, &pass, &opener)) return runs->unit = R::HeldUnit::Menu, runs->pass = pass, runs->opener = opener, true;
     if (lockstep::Driven() || !g_host.on || !MenuPanels()) return false;
     runs->unit = R::HeldUnit::Menu, runs->pass = g_host.pass, runs->opener = g_host.opener;
     return true;
@@ -3424,15 +3430,19 @@ bool HoldsProgression() {
 }
 
 bool ApplyUnitRuns(R::UnitRuns const& runs, uint32_t gap) {
-    bool const held = g_our.on && Marked();
-    if (!held || !g_our.known || g_our.pass != runs.pass || g_our.opener != runs.opener) {
+    uint8_t world = 0;
+    uint32_t replayed = 0;
+    lockstep::ReplayedPass(&world, &replayed);
+    bool const tutorial = tutorialbox::CopyOf(world, runs.pass, runs.opener) == kismetbox::Copy::Held;
+    bool const held = tutorial || (g_our.on && Marked());
+    if (!tutorial && (!held || !g_our.known || g_our.pass != runs.pass || g_our.opener != runs.opener)) {
         Log("screens: WARNING the host's pass %u runs with its followed menu of opener %u (after pass %u) up, and ours %s (our copy of opener %u after pass %u, %s up)",
             gap, runs.opener, runs.pass, !held ? "isn't up and marked" : !g_our.known ? "has no opener noted" : "is another opener's", g_our.opener, g_our.pass,
             PanelsText(FollowedPanels()).c_str());
         net::Diverged("the host's pass runs with its followed menu up, and our copy of it isn't up");
         return false;
     }
-    g_our.runs = true;
+    if (!tutorial) g_our.runs = true;
     APlayerController* pc = LocalPlayerController();
     if (!pc || !pc->WorldInfo || !pc->WorldInfo->bPlayersOnly) return true;
     pc->WorldInfo->bPlayersOnly = false;
@@ -3444,6 +3454,7 @@ bool ApplyUnitRuns(R::UnitRuns const& runs, uint32_t gap) {
 
 bool Marked() {
     if (!lockstep::Driven()) return false;
+    if (tutorialbox::CopyUp()) return true;
     if (!g_our.on) return LootWaiting() || ShopWaiting() || LockerWaiting() || SpecializationWaiting();
     UBioSFPanel* w = Up("MenuBrowser");
     UBioSFPanel* c = Up("CharacterRecord");
@@ -3512,6 +3523,7 @@ void Prepare(R::ScreenCommand const& item, uint32_t) {
                  : item.call == R::MenuCall::ShopScreen       ? kShopOpenedNote
                  : item.call == R::MenuCall::LockerScreen     ? kLockerOpenedNote
                  : item.call == R::MenuCall::SpecializationScreen ? kSpecOpenedNote
+                 : item.call == R::MenuCall::TutorialBox          ? kTutorialOpenedNote
                                                               : kOwnClosedNote);
 }
 
@@ -3520,6 +3532,12 @@ std::string HoldFor(R::ScreenCommand const& item) {
     if (R::PersonalLootCall(item.call)) return loot::HoldFor(item);
     if (item.call == R::MenuCall::HackClose) return {};
     if (item.call == R::MenuCall::CarSeats) return {};
+    if (item.call == R::MenuCall::TutorialAnswer) return {};
+    if (item.call == R::MenuCall::TutorialBox) {
+        if (inventory::Panel() && (g_inv.startsDue || !g_inv.startedPanel.Is(inventory::Panel()))) return "our inventory copy's start is still to come (its movie's next advance)";
+        UBioSFPanel* screen = Up("CharacterRecord");
+        return screen && !CharacterStarted(screen) ? "our character screen copy's movie hasn't run its start yet" : std::string();
+    }
     for (ReadingPage const& r : kReadingPages)
         if (std::string why = r.holdFor(item); !why.empty()) return why;
     if (item.call == R::MenuCall::Wheel) {
@@ -3559,6 +3577,11 @@ void OnHostCommand(R::ScreenCommand const& item, uint8_t itemWorld, uint32_t gap
     g_running = {itemWorld, gap, index};
     if (item.call == R::MenuCall::HackClose) return hacks::OnHostItem(item, gap);
     if (item.call == R::MenuCall::CarSeats) return mako::OnHostSeats(item.command, item.interaction, gap);
+    if (item.call == R::MenuCall::TutorialBox || item.call == R::MenuCall::TutorialAnswer) {
+        if (item.opener) CloseOwnMenu(item.opener, "at our run of its opener", kTutorialOpenedNote);
+        Apply apply;
+        return tutorialbox::OnHostItem(item, itemWorld, gap, index);
+    }
     if (R::PersonalLootCall(item.call)) {
         Apply apply;
         return loot::OnHostItem(item, gap);
@@ -4066,16 +4089,18 @@ void HostMenuUp(uint32_t opener, char const* panel) {
     if (panel && _stricmp(panel, "LootScreen") == 0) note = kLootOpenedNote;
     if (panel && _stricmp(panel, "ShopScreen") == 0) note = kShopOpenedNote;
     if (panel && _stricmp(panel, "LockerScreen") == 0) note = kLockerOpenedNote;
+    if (panel && _stricmp(panel, "MessageBox") == 0) note = kTutorialOpenedNote;
     if (panel && _stricmp(panel, "SpecializationScreen") == 0) note = kSpecOpenedNote;
     CloseOwnMenu(opener, "its pause", note);
 }
 
 kismetbox::Copy CopyOf(uint8_t world, uint32_t pass, uint32_t opener) {
-    if (!g_our.known || g_our.world != world || g_our.pass != pass || g_our.opener != opener) return kismetbox::Copy::None;
+    if (!g_our.known || g_our.world != world || g_our.pass != pass || g_our.opener != opener) return tutorialbox::CopyOf(world, pass, opener);
     return g_our.state;
 }
 
 void Release(char const* why) {
+    if (!g_our.on && tutorialbox::CopyUp()) CloseOurs(why);
     if (!g_our.on && lockstep::Driven() && g_lootReplayed.panel.Is(inventory::ScriptLoot())) CloseOurs(why);
     g_lootReplayed = {};
     if (!g_our.on && lockstep::Driven() && g_shopReplayed.panel.Is(shop::Panel())) CloseOurs(why);
@@ -4422,8 +4447,6 @@ char const* UnderBox(proto::ScreenCall const& c, proto::ScreenAnswerKind* kind) 
     if (c.call == R::MenuCall::Notice || c.call == R::MenuCall::OwnPageBack || c.call == R::MenuCall::InventoryBox) return nullptr;
     if (c.call == R::MenuCall::Wheel && OwnPageOf(c.command, c.arguments) != R::kNoOwnPage) return nullptr;
     if (areamap::AsksBoxUp(c)) return nullptr;
-    if (kismetbox::TutorialBox())
-        return *kind = proto::ScreenAnswerKind::Tutorial, "our own first-open tutorial's box is up over our followed menu (player 2's game shows none)";
     return NoticeBox(nullptr) ? "a talent notice of ours came up over the screen" : "a box of ours is up over our followed menu (it takes every click in the game alone)";
 }
 

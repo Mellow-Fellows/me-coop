@@ -45,13 +45,6 @@ void* Player() {
     return vtable == g_base + kGameVtableRva || vtable == g_base + kBaseVtableRva ? player : nullptr;
 }
 
-bool Playing() {
-    void* player = Player();
-    if (!player) return false;
-    auto playing = reinterpret_cast<PlayingFn>((*reinterpret_cast<void***>(player))[kPlayingSlot]);
-    return playing(player, L"") != 0;
-}
-
 double NowMs() {
     LARGE_INTEGER now, frequency;
     QueryPerformanceCounter(&now);
@@ -85,6 +78,13 @@ struct MovieSteps {
     int32_t count, max;
 };
 
+}
+
+bool Playing() {
+    void* player = Player();
+    if (!player) return false;
+    auto playing = reinterpret_cast<PlayingFn>((*reinterpret_cast<void***>(player))[kPlayingSlot]);
+    return playing(player, L"") != 0;
 }
 
 void OnMapLoadEntry() {

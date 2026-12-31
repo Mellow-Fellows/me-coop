@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -96,6 +97,49 @@ private:
     uint64_t place_ = 0;
     std::string map_;
     std::vector<float> times_;
+};
+
+class LadderAsks {
+public:
+    enum class From { OurWorld, Behind, Nowhere };
+    enum class Ask { Refused, Stands, Again };
+
+    static constexpr std::optional<From> Of(uint32_t save, bool nowhere, uint32_t ours, bool inOurWorld) {
+        if (save != ours) return std::nullopt;
+        return nowhere ? From::Nowhere : inOurWorld ? From::OurWorld : From::Behind;
+    }
+    Ask Asked(int slot, bool sent, From from) {
+        if (sent) return Ask::Refused;
+        LadderAsks const before = *this;
+        if (from == From::Nowhere || (from == From::Behind && Answers(slot))) stuck_ |= Bit(slot);
+        carried_ = from == From::Behind && !Answers(slot) ? carried_ | Bit(slot) : carried_ & ~Bit(slot);
+        asked_ |= Bit(slot);
+        return before == *this ? Ask::Again : Ask::Stands;
+    }
+    bool operator==(LadderAsks const&) const = default;
+    void Over(int slot) { asked_ &= ~Bit(slot), carried_ &= ~Bit(slot), stuck_ &= ~Bit(slot); }
+    void Decided(int slot) { carried_ &= ~Bit(slot); }
+    void Everyone() { everyone_ = true; }
+    void NobodyWaits() { everyone_ = false; }
+    void Clear() { *this = {}; }
+    void LevelChanges(bool underWay) {
+        if (underWay) everyone_ |= asked_ != 0, asked_ = 0, stuck_ = 0;
+        carried_ = asked_ & ~stuck_;
+    }
+    bool Due() const { return (asked_ & ~carried_) != 0; }
+    bool Carried() const { return carried_ != 0; }
+    bool Waits() const { return Carried() && !Due() && !everyone_; }
+    bool Answers(int slot) const { return (asked_ & Bit(slot)) != 0; }
+    bool Any() const { return everyone_ || asked_ != 0; }
+    bool Apart(int slot, bool joining) const { return Answers(slot) || (everyone_ && !joining); }
+    bool Held(int slot, bool making) const { return everyone_ || Answers(slot) || (!making && Due()); }
+
+private:
+    static uint32_t Bit(int slot) { return 1u << slot; }
+    uint32_t asked_ = 0;
+    uint32_t carried_ = 0;
+    uint32_t stuck_ = 0;
+    bool everyone_ = false;
 };
 
 }

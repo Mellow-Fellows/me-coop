@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+struct HICON__;
+
 namespace pointerimage {
 
 struct Rect {
@@ -21,6 +23,8 @@ struct Image {
 
 void FrameStart();
 Image const* Tinted(uint32_t rgb);
+HICON__* GameArrow();
+HICON__* MakeCursor(uint32_t rgb);
 void NoteDraw(double us, size_t tiles);
 std::string Status();
 

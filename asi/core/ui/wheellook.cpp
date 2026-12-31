@@ -34,7 +34,7 @@ struct Line {
 };
 
 struct State {
-    void* movie = nullptr;
+    flash::MovieMark movie{"_root.mecoopWheelMark"};
     bool verify = true;
     struct ArrowCopy {
         bool made = false, shown = false;
@@ -44,6 +44,8 @@ struct State {
         double place[5] = {};
     } arrows[2];
     Line lines[6][kWho];
+    uint32_t ownRgb = 0;
+    bool ownFailed = false;
     unsigned lines_ = 0;
 } g;
 bool g_testTintFail = false;
@@ -70,6 +72,32 @@ bool Tint(flash::Movie const& m, std::string const& clip, uint32_t rgb) {
     if (object.IsUndefined() || !m.Set(color.c_str(), object)) return false;
     flash::Value arg(static_cast<double>(rgb));
     return m.Invoke((color + ".setRGB").c_str(), nullptr, &arg, 1);
+}
+
+bool TintOwn(flash::Movie const& m, uint32_t rgb) {
+    if (rgb) return Tint(m, "Arrow", rgb);
+    std::string const color = std::string(kWheel) + ".ArrowColor";
+    if (!m.Defined(color.c_str())) return true;
+    flash::Value plain;
+    m.CreateObject(&plain, "Object", nullptr, 0);
+    std::string const held = std::string(kWheel) + ".mecoopPlain";
+    if (plain.IsUndefined() || !m.Set(held.c_str(), plain)) return false;
+    for (char const* k : {"ra", "ga", "ba", "aa"}) m.Set((held + "." + k).c_str(), flash::Value(100.0));
+    for (char const* k : {"rb", "gb", "bb", "ab"}) m.Set((held + "." + k).c_str(), flash::Value(0.0));
+    flash::Value arg;
+    bool const done = m.Get(held.c_str(), &arg) && m.Invoke((color + ".setTransform").c_str(), nullptr, &arg, 1);
+    m.Set(held.c_str(), flash::Value()), m.Set(color.c_str(), flash::Value());
+    return done;
+}
+
+void ApplyOwn(flash::Movie const& m, uint32_t rgb) {
+    if (rgb == g.ownRgb || (rgb && g.ownFailed)) return;
+    bool const done = TintOwn(m, rgb);
+    if (done || !rgb) g.ownRgb = rgb;
+    if (done) return;
+    g.ownFailed = true;
+    if (!rgb) return Log("wheellook: WARNING our own arrow couldn't be put back in the game's look: this wheel keeps it in ours");
+    Log("wheellook: WARNING our own arrow couldn't be put in our colour (%06X): this wheel keeps it as it is", rgb);
 }
 
 bool SetNumber(flash::Movie const& m, std::string const& path, double v) {
@@ -245,6 +273,13 @@ std::string Hex(double rgb) {
     return b;
 }
 
+void RemoveClips(flash::Movie const& m) {
+    TintOwn(m, 0);
+    for (char const* name : kArrowNames) RemoveClip(m, name);
+    for (int location = 0; location < 6; ++location)
+        for (int who = 0; who < kWho; ++who) RemoveClip(m, LineName(location, who));
+}
+
 }
 
 bool OwnArrow(Arrow* out) {
@@ -264,8 +299,12 @@ bool OwnArrow(Arrow* out) {
 void Apply(Look const& look) {
     flash::Movie const m = WheelMovie();
     if (!m) return void(g = {});
-    if (m.Raw() != g.movie) g = {}, g.movie = m.Raw();
-    if (g.verify) HideAll(m), g.verify = false;
+    if (!g.movie.On(m)) {
+        g = {};
+        if (!g.movie.Put(m)) return;
+    }
+    if (g.verify) HideAll(m), TintOwn(m, 0), g.verify = false;
+    ApplyOwn(m, look.ownRgb);
     if (!look.wheel && !g.arrows[0].shown && !g.arrows[1].shown) {
         bool any = false;
         for (auto const& location : g.lines)
@@ -301,6 +340,7 @@ std::string Status() {
     } else {
         s += " copy=-";
     }
+    s += " ownrgb=" + (m.Defined("_root.ConversationWheel.ArrowColor") ? Hex(num("Arrow.transform.colorTransform.rgb")) : std::string("game"));
     s += " under=";
     bool any = false;
     for (int location = 0; location < 6; ++location)
@@ -328,11 +368,15 @@ std::string Status() {
 
 void Remove() {
     flash::Movie const m = WheelMovie();
+    if (m) RemoveClips(m), g.movie.Wipe(m);
     g = {};
-    if (!m) return;
-    for (char const* name : kArrowNames) RemoveClip(m, name);
-    for (int location = 0; location < 6; ++location)
-        for (int who = 0; who < kWho; ++who) RemoveClip(m, LineName(location, who));
+}
+
+void TestNewMovie() {
+    flash::Movie const m = WheelMovie();
+    if (!m) return Log("wheellook: test: no wheel movie to make new");
+    RemoveClips(m), g.movie.Wipe(m);
+    Log("wheellook: test: our clips out of the wheel's movie behind our state's back (a plant: a new movie at the old one's address)");
 }
 
 void TestTintFail(bool on) {

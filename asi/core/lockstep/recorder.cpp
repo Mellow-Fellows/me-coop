@@ -31,6 +31,7 @@
 #include "core/base/reflect.hpp"
 #include "game/engine_table.hpp"
 #include "core/base/classkey.hpp"
+#include "core/lockstep/clock_rule.hpp"
 #include "core/lockstep/collect.hpp"
 #include "core/base/counters.hpp"
 #include "core/lockstep/kismet.hpp"
@@ -225,7 +226,8 @@ CrtRandFn g_crtRand = nullptr;
 World g_w;
 
 struct Notes {
-    bool notFromStart = false, hooksLate = false, truncated = false, overflow = false;
+    bool notFromStart = false, hooksLate = false, overflow = false;
+    bool truncated = false;
     double passUs = 0;
     uint64_t recTicks = 0;
     uint32_t bytes = 0;
@@ -270,7 +272,6 @@ struct {
 std::vector<Frame> g_frames;
 bool Mutes(UObject* obj);
 unsigned g_overflow = 0;
-bool g_overflowLogged = false;
 Frame g_closed;
 bool g_closedValid = false, g_closedScripted = false;
 Frame g_script;
@@ -892,6 +893,10 @@ Frame const* CallPlaceFrame() {
     return !effect && NotifiedScriptRuns() ? &g_script : PlaceFrame();
 }
 
+Frame const* TestFrame() {
+    return g_frames.empty() ? PlaceFrame() : &g_frames.back();
+}
+
 R::Place PlaceOf(Frame const& f) {
     return {InternOp(f.obj, *f.info), f.slot, f.j, &f == &g_closed ? 0 : f.q};
 }
@@ -941,11 +946,11 @@ std::vector<R::TraceItem>& Trace() {
 
 bool Room() {
     if (g_ctxFull) return false;
-    if (++g_ctxItems <= kRecordItems) return true;
-    g_ctxFull = true;
+    if (clockrule::For(g_ctxItems, kRecordItems, g_ctxFull) == clockrule::Room::Free) return ++g_ctxItems, true;
     g_curNotes.truncated = true;
     ++g_tot.truncated;
     Log("rec: WARNING pass %u of world %u has over %zu items: the rest of it isn't recorded", g_w.pass, g_w.number, kRecordItems);
+    net::DivergedHere("a Kismet pass has more items than its record holds");
     return false;
 }
 
@@ -957,16 +962,17 @@ bool HereNow(Here* here) {
     return true;
 }
 
-void ReplayHere() {
+void ReplayHere(std::optional<placerule::Write> next = {}) {
     if (!Replaying() || g_inReplayDue) return;
     g_inReplayDue = true;
-    for (Here here; HereNow(&here) && g_replay->Due(here, false);) {}
+    for (Here here; HereNow(&here) && (here.next = next, g_replay->Due(here, false));) {}
     g_inReplayDue = false;
 }
 
 int AddTrace(R::TraceItem&& item) {
     if (!Room()) return -1;
-    ReplayHere();
+    auto const* const write = std::get_if<R::PlotWritten>(&item);
+    ReplayHere(write ? std::optional(placerule::Write{static_cast<int>(write->kind), write->index}) : std::nullopt);
     auto& trace = Trace();
     trace.push_back(std::move(item));
     ++g_placeItems;
@@ -1157,14 +1163,22 @@ void CheckLate() {
             kismet::PathOf(event).c_str(), g_w.pass + 1, g_w.number);
 }
 
+std::string GapKinds() {
+    std::map<std::string, size_t> kinds;
+    for (R::GapItem const& g : g_cur.gap) ++kinds[R::GapItemName(g)];
+    std::string text;
+    for (auto const& [kind, count] : kinds) text += Fmt("%s%zu %s", text.empty() ? "" : ", ", count, kind.c_str());
+    return Fmt("%zu items (%s)", g_cur.gap.size(), text.empty() ? "none" : text.c_str());
+}
+
 bool PushGap(R::GapItem&& item, bool pending) {
-    if (g_cur.gap.size() >= kRecordItems) {
-        if (!g_curNotes.truncated) {
-            g_curNotes.truncated = true, ++g_tot.truncated;
-            Log("rec: WARNING gap %u of world %u has over %zu items: the rest of it isn't recorded", g_w.pass + 1, g_w.number, kRecordItems);
-        }
-        return false;
+    clockrule::Room const room = clockrule::For(g_cur.gap.size(), kRecordItems, g_curNotes.truncated);
+    if (room == clockrule::Room::Full) {
+        ++g_tot.truncated;
+        Log("rec: WARNING gap %u of world %u is full, the rest of it isn't recorded: %s", g_w.pass + 1, g_w.number, GapKinds().c_str());
+        net::DivergedHere("what happened between two Kismet passes has more items than its record holds");
     }
+    if (room != clockrule::Room::Free) return false;
     g_cur.gap.push_back(std::move(item));
     ++g_tot.gapItems;
     if (!pending && g_sink) g_sink->Gap(g_w.number, g_w.pass + 1, g_cur.gap.back(), g_w.dict);
@@ -1194,18 +1208,15 @@ R::LevelRef StreamingRef(ULevelStreaming* l) {
 
 std::vector<ULevelStreaming*> g_levelsForTable;
 
-void Diffs(AWorldInfo* wi, bool passStart) {
+void Diffs(AWorldInfo* wi, clockrule::Flush flush) {
     if (!wi) return;
     PendingCollect const* found = g_collect.pending ? &g_collect : g_flushing;
     std::vector<PendingCollect::LevelAt> const* at = found ? &found->levels : nullptr;
     uint32_t time = Bits(wi->TimeSeconds), dilation = Bits(wi->TimeDilation);
-    R::Clock clock;
-    if (!passStart && (!g_w.clockKnown || time != g_w.clockTime)) clock.has |= R::kClockTimeSeconds;
-    if (!g_w.dilationKnown || dilation != g_w.clockDilation) clock.has |= R::kClockTimeDilation;
-    if (clock.has) {
+    if (clockrule::Due const due = g_w.clock.At(flush, time, dilation); due.Any()) {
+        R::Clock clock;
+        clock.has = static_cast<uint8_t>((due.time ? R::kClockTimeSeconds : 0) | (due.dilation ? R::kClockTimeDilation : 0));
         clock.timeSecondsBits = time, clock.timeDilationBits = dilation;
-        if (clock.has & R::kClockTimeSeconds) g_w.clockTime = time, g_w.clockKnown = true;
-        g_w.clockDilation = dilation, g_w.dilationKnown = true;
         PushGap(clock);
     }
     R::Levels levels;
@@ -1236,7 +1247,7 @@ void Diffs(AWorldInfo* wi, bool passStart) {
         g_w.trigger = trigger, g_w.triggerState = state, g_w.triggerKnown = true;
         PushGap(R::Trigger{NameOf(trigger), state});
     }
-    storygame::GapDiffs(passStart);
+    storygame::GapDiffs(flush == clockrule::Flush::Pass);
     if (wi->IsA(ABioWorldInfo::StaticClass())) {
         bool skip = static_cast<ABioWorldInfo*>(wi)->m_bCinematicSkip != 0;
         if (!g_w.skipKnown || skip != g_w.skip) {
@@ -1265,11 +1276,11 @@ void Diffs(AWorldInfo* wi, bool passStart) {
     }
 }
 
-void DiffsAndCollect(AWorldInfo* wi, bool passStart) {
+void DiffsAndCollect(AWorldInfo* wi, clockrule::Flush flush) {
     bool const pending = g_collect.pending;
-    Diffs(wi, passStart);
+    Diffs(wi, flush);
     FlushCollect();
-    if (pending) Diffs(wi, passStart);
+    if (pending) Diffs(wi, flush);
 }
 
 bool Switched(char const* what, UObject* by, bool atReturn) {
@@ -1318,9 +1329,9 @@ void MatineeDiffs() {
     }
 }
 
-void GapPrologue(bool passStart) {
+void GapPrologue(clockrule::Flush flush) {
     FinalizeGapEvent(false);
-    DiffsAndCollect(GameWorldInfo(), passStart);
+    DiffsAndCollect(GameWorldInfo(), flush);
     if (!g_flushing) MatineeDiffs();
 }
 
@@ -1329,7 +1340,8 @@ bool FlushHolds() {
 }
 
 void AddGap(R::GapItem&& item, USequenceOp* pendingEvent) {
-    GapPrologue();
+    bool const reads = std::holds_alternative<R::Event>(item) || std::holds_alternative<R::Transition>(item);
+    GapPrologue(reads ? clockrule::Flush::Reader : clockrule::Flush::Items);
     if (PushGap(std::move(item), pendingEvent != nullptr) && pendingEvent) g_pendingGap = {pendingEvent, static_cast<uint32_t>(g_cur.gap.size() - 1)};
 }
 
@@ -1378,12 +1390,13 @@ int PushFrame(UObject* obj, R::Slot slot, bool sequence) {
     }
     if (g_frames.size() >= kMaxFrames) {
         ++g_overflow;
-        g_curNotes.overflow = true;
         g_ctxFull = true;
-        if (!g_overflowLogged)
-            g_overflowLogged = true,
+        if (!g_curNotes.overflow) {
+            g_curNotes.overflow = true;
             Log("rec: WARNING more than %zu nested Kismet calls in pass %u of world %u: the pass's recording stops there", kMaxFrames, g_w.pass,
                 g_w.number);
+            if (g_ctxRecord) net::DivergedHere("more nested Kismet calls in a pass than its record holds");
+        }
         return 2;
     }
     Frame f;
@@ -1737,7 +1750,7 @@ void StartPass(USequence* root, float delta, AWorldInfo* wi) {
         if (g_role != 2) net::HostPassStarts();
         FinalizeGapEvent(false);
         CheckLate();
-        GapPrologue(true);
+        GapPrologue(clockrule::Flush::Pass);
         if (g_role != 2) net::HostScanSynced();
         if (unitRuns) {
             AddGap(R::UnitRuns{runs});
@@ -1772,7 +1785,7 @@ void StartPass(USequence* root, float delta, AWorldInfo* wi) {
     if (g_w.pass == 1) g_w.gameTimeBefore = gameTime - delta;
     g_w.deltaSum += delta;
     g_w.lastTimeSeconds = time, g_w.lastGameTime = gameTime, g_w.havePrev = true;
-    g_w.clockTime = Bits(time), g_w.clockKnown = true;
+    g_w.clock.PassHas(Bits(time));
     h.gapCount = static_cast<uint32_t>(g_cur.gap.size());
     if (h.gapCount) h.flags |= R::kHasGapCount;
     g_curNotes.notFromStart = !g_w.fromStart;
@@ -2485,7 +2498,7 @@ std::string MatineeItemText(uint32_t world, R::Matinee const& m) {
 
 std::string InputText(uint32_t world, R::Input const& in) {
     return std::visit(Overload{[&](R::Event const& e) { return EventText(world, e) + ExactText(e.exact); },
-                               [&](R::Plot const& p) { return PlotText(p) + ExactText(p.exact); },
+                               [&](R::Plot const& p) { return PlotText(p) + ExactText(p.exact) + (p.traced ? " at its own item" : ""); },
                                [&](R::TimedEnd const& t) {
                                    return Fmt("TimedEnd %s outputs %s", OpText(world, t.op).c_str(), R::HexOf(t.outputs).c_str()) +
                                           VarsText(world, t.vars);
@@ -2833,11 +2846,13 @@ void LogClasses(char const* when) {
 }
 
 void OnLevelVisibility(UObject*  , UObject* streamingLevel, bool add, bool after) {
+    if (after) matinee::AfterLevelLeft();
     if (!streamingLevel || !EngineReady()) return;
     auto* l = static_cast<ULevelStreaming*>(streamingLevel);
     auto attachedOf = [](ULevel* level) { return level ? *reinterpret_cast<uint32_t const*>(reinterpret_cast<BYTE const*>(level) + kLevelKismetAttached) : 0u; };
     if (!after) {
         g_x6 = {l, l->LoadedLevel, attachedOf(l->LoadedLevel), l->bIsVisible != 0};
+        if (!add) matinee::BeforeLevelLeaves(l->LoadedLevel);
         if (add && l->LoadedLevel && !g_x6.attached) kismet::NoteLevelKismet(l->LoadedLevel, "before its Kismet attaches");
         return;
     }
@@ -3393,6 +3408,7 @@ void OnPlotWrite(int kind, int index, uint32_t raw, bool evaluateAchievement, bo
     if (plot.writer == R::Writer::KismetPlotOp) return void(++g_x3.plotKismet);
     ++g_x3.plotStep;
     plot.exact = ExactNow();
+    plot.traced = item.traced;
     if (!item.traced) plot.exact.items = item.before;
     R::Place place;
     if (CurrentPlace(place)) AddInput(place, std::move(plot), PlaceFrame()->obj);
@@ -3468,6 +3484,9 @@ std::string CallsText(size_t from, size_t most) {
         text += Fmt("%s%s's %s", text.empty() ? "" : " < ", cls ? cls : "?", name ? name : "?");
     }
     return text;
+}
+std::string ScriptCalls(size_t most) {
+    return CallsText(0, most);
 }
 
 void LogDrawCalls(uintptr_t site, Frame const* f) {
@@ -3774,7 +3793,7 @@ bool BeginHostTransition() {
     }
     Cost cost;
     EnsureWorld();
-    GapPrologue();
+    GapPrologue(clockrule::Flush::Reader);
     g_hostCall = {g_w.number, g_w.pass, static_cast<int64_t>(g_cur.gap.size())};
     storygame::ItemsHostCallStarts();
     net::BeginHostCall();
@@ -3800,7 +3819,7 @@ ItemPlace OnTransition(mecoop::record::TransitionKind kind, UObject* conversatio
     EnsureWorld();
     ObjInfo& info = Info(conversation);
     NameObj(conversation, info);
-    GapPrologue();
+    GapPrologue(clockrule::Flush::Reader);
     if (std::any_of(g_cur.gap.begin(), g_cur.gap.end(), [](R::GapItem const& g) {
             auto const* c = std::get_if<R::Collect>(&g);
             return c && !c->purged.empty();
@@ -3897,6 +3916,7 @@ void Command(std::string const& arg) {
         LogReceived();
         return;
     }
+    if (arg == "gap") return Log("rec gap: gap %u of world %u so far: %s", g_w.pass + 1, g_w.number, GapKinds().c_str());
     if (arg == "send on" || arg == "send off") {
         g_send = arg == "send on";
         return Log("rec: the records %s (on: from the next Kismet world's start; off: at once)",
@@ -3934,7 +3954,7 @@ void Command(std::string const& arg) {
         g_mode = arg == "on" ? Mode::On : arg == "off" ? Mode::Off : Mode::Auto;
         return Log("rec: mode %s (takes effect at the next frame start and pass)", arg.c_str());
     }
-    Log("usage: rec stats | rec dump <n> | rec on | rec off | rec auto | rec send on|off | rec path <hash>... | rec path op|actor <entry> | "
+    Log("usage: rec stats | rec gap | rec dump <n> | rec on | rec off | rec auto | rec send on|off | rec path <hash>... | rec path op|actor <entry> | "
         "rec classes | rec refused");
 }
 

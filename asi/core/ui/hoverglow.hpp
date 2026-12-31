@@ -27,9 +27,16 @@ struct Look {
     char const* text = nullptr;
     bool atY = false;
     double y = 0;
+    char const* label = nullptr;
+    bool matrix = false;
+    bool off = false;
+    bool inPlace = false;
+    uint32_t light = 0;
+    char const* keep = nullptr;
 };
 
 constexpr int kChannels = 2;
+constexpr int kOwn = kChannels;
 void Show(UBioSFPanel* panel, Look const* look, uint32_t rgb, int channel);
 void Remove(UBioSFPanel* panel);
 void Remove(UBioSFPanel* panel, int channel);

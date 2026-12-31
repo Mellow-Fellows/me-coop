@@ -33,6 +33,7 @@ bool WatchingRanks();
 void FrameStart();
 void FrameEnd();
 
+uint32_t NextOpener(uint32_t world);
 mecoop::proto::PausedUnit HostPausedUnit(uint8_t* world, uint32_t* pass, uint32_t* opener);
 bool HostPassStarts(mecoop::record::UnitRuns* runs);
 UBioSFPanel* HostPanel();

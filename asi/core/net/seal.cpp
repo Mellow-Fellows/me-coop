@@ -5,6 +5,7 @@
 
 #include "core/base/log.hpp"
 #include "core/net/datagram.hpp"
+#include "core/net/live_peer.hpp"
 
 #include <winsock2.h>
 #include <windows.h>
@@ -110,18 +111,11 @@ void Wipe(Link& l) {
     sodium_memzero(&l.next, sizeof l.next);
     sodium_memzero(l.ourSecret, sizeof l.ourSecret);
 }
-bool LivePeer(Host const& h, ENetAddress const& a) {
-    for (size_t i = 0; i < h.host->peerCount; ++i) {
-        ENetPeer const& p = h.host->peers[i];
-        if (p.state != ENET_PEER_STATE_DISCONNECTED && p.address.host == a.host && p.address.port == a.port) return true;
-    }
-    return false;
-}
 Link* NewLink(Host& h, ENetAddress const& a) {
     if (h.links.size() >= kMaxLinks) {
         Link* oldest = nullptr;
         for (Link& l : h.links)
-            if (!LivePeer(h, l.address) && (!oldest || static_cast<int32_t>(l.lastMs - oldest->lastMs) < 0)) oldest = &l;
+            if (!mecoop::link::LivePeer(h.host, l.address) && (!oldest || static_cast<int32_t>(l.lastMs - oldest->lastMs) < 0)) oldest = &l;
         if (!oldest) return nullptr;
         Wipe(*oldest);
         if (oldest != &h.links.back()) *oldest = std::move(h.links.back()), Wipe(h.links.back());
@@ -372,6 +366,35 @@ bool PairSecret(ENetHost* host, ENetAddress const& address, uint8_t (&out)[32]) 
     crypto_generichash(out, sizeof out, both, sizeof both, kLabel, sizeof kLabel - 1);
     sodium_memzero(both, sizeof both);
     return true;
+}
+
+bool SignKeys(ENetHost* host, ENetAddress const& address, uint32_t connectId, uint8_t (&tx)[32], uint8_t (&rx)[32]) {
+    Host* h = HostOf(host);
+    Link* l = h ? LinkOf(*h, address) : nullptr;
+    if (!l || !l->keyed || !l->opened) return false;
+    static constexpr uint8_t kLabel[] = "ME-Coop sign of life v1";
+    uint8_t const id[4] = {static_cast<uint8_t>(connectId), static_cast<uint8_t>(connectId >> 8), static_cast<uint8_t>(connectId >> 16),
+                           static_cast<uint8_t>(connectId >> 24)};
+    auto const derive = [&](uint8_t const (&from)[crypto_kx_SESSIONKEYBYTES], uint8_t (&to)[32]) {
+        crypto_generichash_state st;
+        crypto_generichash_init(&st, kLabel, sizeof kLabel - 1, sizeof to);
+        crypto_generichash_update(&st, from, sizeof from);
+        crypto_generichash_update(&st, id, sizeof id);
+        crypto_generichash_final(&st, to, sizeof to);
+        sodium_memzero(&st, sizeof st);
+    };
+    derive(l->keys.tx, tx), derive(l->keys.rx, rx);
+    return true;
+}
+
+void SignTag(uint8_t const (&key)[32], uint8_t const* bytes, size_t size, uint8_t* tag) {
+    crypto_generichash(tag, kSignTag, bytes, size, key, sizeof key);
+}
+
+bool SignTagFits(uint8_t const (&key)[32], uint8_t const* bytes, size_t size, uint8_t const* tag) {
+    uint8_t ours[kSignTag];
+    SignTag(key, bytes, size, ours);
+    return sodium_memcmp(ours, tag, kSignTag) == 0;
 }
 
 int Open(ENetHost* host) {

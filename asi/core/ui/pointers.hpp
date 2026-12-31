@@ -7,6 +7,8 @@
 #include <string>
 
 #include "core/ui/gfx.hpp"
+#include "core/ui/place.hpp"
+#include "core/ui/pointer_glide.hpp"
 
 class UBioSFPanel;
 class UCanvas;
@@ -39,13 +41,16 @@ MoviePlace PlaceOf(UBioSFPanel* panel);
 struct Pointer {
     std::string panel;
     bool shown = false;
-    float stageX = 0, stageY = 0;
+    place::Place where;
 };
 
 struct Drawn {
     bool draw = false;
     float x = 0, y = 0;
+    float stage[2] = {};
     MoviePlace place{};
+    place::Place where;
+    Glide glide;
     std::string panel;
     bool showing = false;
     unsigned frames = 0;
@@ -53,7 +58,7 @@ struct Drawn {
     float clipX = 0, clipY = 0;
 };
 
-bool OwnOver(UBioSFPanel* panel, float* stageX, float* stageY, int* pixelX, int* pixelY);
+bool OwnOver(UBioSFPanel* panel, place::Place* where, int* pixelX, int* pixelY);
 bool Over(Drawn* d, char const* whose, UBioSFPanel* panel, Pointer const& p, char const* gone, char const* hides);
 void EndDrawn(Drawn* d, char const* whose, char const* why);
 bool UnderBox(char const* panel);

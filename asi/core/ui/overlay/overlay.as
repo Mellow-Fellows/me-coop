@@ -803,7 +803,8 @@ function noticeNames(s)
       var close = c == 5 ? s.indexOf(String.fromCharCode(6), i) : -1;
       if(close > i)
       {
-         icons.push(s.substring(i + 1, close));
+         var icon = s.substring(i + 1, close).split(" ");
+         icons.push({tex:icon[0], px:Number(icon[1])});
          out += ICON_CHAR;
          i = close;
       }
@@ -832,22 +833,28 @@ function noticeNames(s)
    return {text:out, names:names, icons:icons};
 }
 
-function iconsPut(tf, icons, size)
+var CAP_HEIGHT = 0.68;
+function iconsPut(tf, icons, size, textSize)
 {
+   tf._y = 0;
    if(icons.length == 0)
    {
       return;
    }
+   var ascent = tf.getLineMetrics(0).ascent;
    var parts = tf.htmlText.split(ICON_CHAR);
    var out = parts[0];
    var k = 1;
    while(k < parts.length)
    {
-      var tex = k - 1 < icons.length ? icons[k - 1] : "";
-      out += "<img src='img://" + tex + "' width='" + size + "' height='" + size + "' vspace='0' valign='middle'/>" + parts[k];
+      var icon = k - 1 < icons.length ? icons[k - 1] : {tex:"", px:0};
+      var up = (CAP_HEIGHT * textSize - size) / 2;
+      var vspace = Math.round(up * icon.px / size);
+      out += "<img src='img://" + icon.tex + "' width='" + size + "' height='" + size + "' vspace='" + vspace + "' valign='top'/>" + parts[k];
       k++;
    }
    tf.htmlText = out;
+   tf._y = ascent - tf.getLineMetrics(0).ascent;
    iconsPuts++;
 }
 var iconsPuts = 0;
@@ -976,8 +983,8 @@ function noticeText(t, x, y, s, size, color, align, spacing)
       t.tf.setTextFormat(parsed.names[i].begin, parsed.names[i].end, nf);
       i++;
    }
-   iconsPut(t.t1.tf, parsed.icons, Math.round(size * 1.5));
-   iconsPut(t.tf, parsed.icons, Math.round(size * 1.5));
+   iconsPut(t.t1.tf, parsed.icons, Math.round(size * 1.5), size);
+   iconsPut(t.tf, parsed.icons, Math.round(size * 1.5), size);
    noticeTextW = t.tf.textWidth;
    t._x = align == 1 ? x - noticeTextW / 2 - 2 : align == 2 ? x - noticeTextW - 2 : x;
    t._y = y;
@@ -1172,8 +1179,8 @@ function choosing(text)
       t.tf.setTextFormat(parsed.names[i].begin, parsed.names[i].end, f);
       i++;
    }
-   iconsPut(t.t1.tf, parsed.icons, 22);
-   iconsPut(t.tf, parsed.icons, 22);
+   iconsPut(t.t1.tf, parsed.icons, 22, 15);
+   iconsPut(t.tf, parsed.icons, 22, 15);
    var indent = lead == undefined ? 0 : 17;
    var width = t.tf.textWidth + indent;
    t._x = 640 - width / 2 + indent;

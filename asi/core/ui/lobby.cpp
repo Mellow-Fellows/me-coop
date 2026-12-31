@@ -322,7 +322,7 @@ void ShowHostLobby(Movie const& overlay, session::LobbyInfo const& lobby, int se
         else if (r.kind == K::OtherGame)
             hint = Tx(Id::HintPartnerTriedOtherGame, {r.theirs, r.ours}) + " " + Tx(Id::HintLobbyStaysOpen);
         else
-            hint = Tx(Id::HintPartnerBuildUnsupported, {r.theirs}) + " " + Tx(Id::HintLobbyStaysOpen);
+            hint = Tx(r.kind == K::GameFileUnread ? Id::HintPartnerGameFileUnread : Id::HintPartnerGameFileDiffers) + " " + Tx(Id::HintLobbyStaysOpen);
         cards::Hint(overlay, hint);
         Log("menu: card \"Lobby open\": the partner's row \"%s\": %s", row.c_str(), hint.c_str());
         return cards::Show(overlay);
@@ -425,12 +425,11 @@ void ShowRefused(Movie const& overlay, session::LobbyInfo const& lobby, std::str
         cards::Row(overlay, Tx(Id::RowHostRuns), Tx(Id::GameVersionN, {r.theirs}));
         cards::Row(overlay, Tx(Id::RowYouRun), Tx(Id::GameVersionN, {r.ours}), kWarnValue);
         hint = Tx(Id::HintSameGameVersion);
-    } else if (r.kind == K::UnsupportedBuild) {
-        title = Tx(Id::CardBuildUnsupported);
+    } else if (r.kind == K::GameFile) {
+        title = Tx(Id::ErrGameFileDiffers);
         cards::Card(overlay, title, "", false, true);
         cards::Row(overlay, Tx(Id::RowHost), host, kAddress);
-        cards::Row(overlay, Tx(Id::RowYourGame), Tx(Id::VersionN, {r.ours}), kWarnValue);
-        hint = Tx(Id::HintBuildUnsupported);
+        hint = Tx(Id::HintHostRefusesGameFile);
     } else if (r.kind == K::OtherGame) {
         title = Tx(Id::CardOtherGame);
         cards::Card(overlay, title, "", false, true);

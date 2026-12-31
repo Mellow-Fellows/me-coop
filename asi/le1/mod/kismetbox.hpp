@@ -22,7 +22,6 @@ bool HostPassStarts(bool playersOnly, mecoop::record::HeldUnit* unit, uint32_t* 
 void HostPassEnded(uint32_t world, uint32_t pass, bool playersOnly);
 mecoop::proto::PausedUnit HostPausedUnit(uint8_t* world, uint32_t* pass);
 unsigned HostBoxAnswers();
-UBioSFPanel* TutorialBox();
 bool StepBox(UBioSFPanel* panel);
 bool HostNotedScreen(uint32_t* pass);
 UBioSFPanel* HostNotedBox();

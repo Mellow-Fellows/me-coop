@@ -22,7 +22,7 @@ struct Effect {
                  mecoop::proto::StateCheck, mecoop::proto::ScriptDetail, mecoop::proto::ScriptFix, mecoop::proto::PlotState,
                  mecoop::proto::PlaceableState, mecoop::proto::GameOptions, mecoop::proto::CompanionReleased, mecoop::proto::Progression,
                  mecoop::proto::ControlOffer, mecoop::proto::ActorSpawned, mecoop::proto::ActorPath,
-                 mecoop::proto::CastImpact, mecoop::proto::StatusPut, mecoop::proto::Damage>
+                 mecoop::proto::CastImpact, mecoop::proto::StatusPut, mecoop::proto::Damage, mecoop::proto::Knockdown>
         message;
     uint8_t world = 0;
 };

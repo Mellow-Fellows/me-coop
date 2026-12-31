@@ -6,8 +6,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 class UObject;
+class USequence;
 class USequenceOp;
 
 namespace matinee {
@@ -24,9 +26,11 @@ void FrameEnd();
 float ControlPosition(UObject* op, float native);
 double PictureAhead(UObject* op);
 bool ForceEnd(UObject* op);
-void BeginUnit(float hostLastDelta);
+void BeginUnit(float hostLastDelta, USequence* root, std::vector<USequence*> const& hosts);
+void BeforeLevelLeaves(UObject* level);
+void AfterLevelLeft();
 void BetweenPasses();
-void BeforeDeActivated(UObject* op);
+bool BeforeDeActivated(UObject* op);
 void Reset(char const* why);
 void LogForCrash();
 bool RunsDry(UObject const* matinee);

@@ -44,6 +44,7 @@ struct PowerNodes {
     bool Stuck() const { return !powerActive && (offIdle > 0 || bare > 0); }
 };
 bool ReadPower(APawn* pawn, PowerNodes* out);
+bool Lands(APawn* pawn);
 int ResetPowerNodes(APawn* pawn);
 void WatchPowerAfter(char const* why, APawn* pawn, bool ours);
 void PowerWatchTick();

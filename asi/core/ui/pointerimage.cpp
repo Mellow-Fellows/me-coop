@@ -32,7 +32,8 @@ struct Source {
     int width = 0, height = 0, hotX = 0, hotY = 0;
     std::vector<uint32_t> argb;
     std::string from;
-} g_source;
+    HCURSOR arrow = nullptr;
+} g_source, g_drawn;
 std::map<uint32_t, Image> g_tinted;
 
 bool ReadBits(HDC dc, HBITMAP bitmap, int width, int rows, std::vector<uint32_t>* out) {
@@ -86,21 +87,52 @@ bool ReadCursor(HCURSOR cursor, Source* out) {
     return ok && out->width > 0 && out->height > 0;
 }
 
-uint8_t Shade(uint8_t tint, double luminance) {
-    double const l = std::round(luminance * (kShades - 1) / 255.0) * 255.0 / (kShades - 1);
+constexpr double kOthersScale = 0.75;
+Source Smaller(Source const& s) {
+    Source o;
+    double const step = 1 / kOthersScale;
+    auto const upTo = [](double pixels) { return static_cast<int>(std::ceil(pixels * kOthersScale)); };
+    o.hotX = upTo(s.hotX), o.hotY = upTo(s.hotY);
+    o.width = o.hotX + upTo(s.width - s.hotX), o.height = o.hotY + upTo(s.height - s.hotY);
+    o.argb.assign(static_cast<size_t>(o.width) * o.height, 0);
+    for (int y = 0; y < o.height; ++y)
+        for (int x = 0; x < o.width; ++x) {
+            double const x0 = s.hotX + (x - o.hotX) * step, y0 = s.hotY + (y - o.hotY) * step;
+            double alpha = 0, sum[3] = {};
+            for (int v = std::max(0, static_cast<int>(std::floor(y0))); v < s.height && v < y0 + step; ++v)
+                for (int u = std::max(0, static_cast<int>(std::floor(x0))); u < s.width && u < x0 + step; ++u) {
+                    double const covered = (std::min(u + 1.0, x0 + step) - std::max<double>(u, x0)) * (std::min(v + 1.0, y0 + step) - std::max<double>(v, y0));
+                    uint32_t const c = s.argb[static_cast<size_t>(v) * s.width + u];
+                    double const a = covered * (c >> 24);
+                    alpha += a;
+                    for (int i = 0; i < 3; ++i) sum[i] += a * ((c >> (16 - 8 * i)) & 0xFF);
+                }
+            if (alpha <= 0) continue;
+            uint32_t out = static_cast<uint32_t>(std::min(255.0, std::round(alpha / (step * step)))) << 24;
+            for (int i = 0; i < 3; ++i) out |= static_cast<uint32_t>(std::min(255.0, std::round(sum[i] / alpha))) << (16 - 8 * i);
+            o.argb[static_cast<size_t>(y) * o.width + x] = out;
+        }
+    return o;
+}
+
+double Luminance(uint32_t argb) { return (3.0 * ((argb >> 16) & 0xFF) + 6.0 * ((argb >> 8) & 0xFF) + (argb & 0xFF)) / 10; }
+
+uint8_t Tone(uint8_t tint, double l) {
     double const v = l < 128 ? tint * l / 128 : tint + (255.0 - tint) * (l - 128) / 127 / 2;
     return static_cast<uint8_t>(std::clamp(v, 0.0, 255.0));
 }
 
+uint8_t Shade(uint8_t tint, double luminance) { return Tone(tint, std::round(luminance * (kShades - 1) / 255.0) * 255.0 / (kShades - 1)); }
+
 Image Make(uint32_t rgb) {
     Image im;
-    im.width = g_source.width, im.height = g_source.height, im.hotX = g_source.hotX, im.hotY = g_source.hotY;
+    im.width = g_drawn.width, im.height = g_drawn.height, im.hotX = g_drawn.hotX, im.hotY = g_drawn.hotY;
     uint8_t const tr = static_cast<uint8_t>(rgb >> 16), tg = static_cast<uint8_t>(rgb >> 8), tb = static_cast<uint8_t>(rgb);
     auto colour = [&](int x, int y) -> uint32_t {
-        uint32_t const c = g_source.argb[static_cast<size_t>(y) * im.width + x];
+        uint32_t const c = g_drawn.argb[static_cast<size_t>(y) * im.width + x];
         unsigned const a = c >> 24;
         if (a < kMinAlpha) return 0;
-        double const l = (3.0 * ((c >> 16) & 0xFF) + 6.0 * ((c >> 8) & 0xFF) + (c & 0xFF)) / 10;
+        double const l = Luminance(c);
         return (a >= kFullAlpha ? 0xFFu : 0x80u) << 24 | uint32_t{Shade(tr, l)} << 16 | uint32_t{Shade(tg, l)} << 8 | Shade(tb, l);
     };
     std::map<std::tuple<int, int, uint32_t>, size_t> open;
@@ -162,8 +194,9 @@ void FrameStart() {
     char from[96];
     if (id != -1) snprintf(from, sizeof from, "the game's arrow (resource %d of its exe)", id);
     else snprintf(from, sizeof from, "the system arrow (the game's arrow resource is -1)");
-    s.from = from, s.read = true;
+    s.from = from, s.read = true, s.arrow = cursor;
     g_source = std::move(s);
+    g_drawn = Smaller(g_source);
     g_tinted.clear();
     Log("pointerimage: our pointers' image read: %s, %d x %d, hotspot %d %d", g_source.from.c_str(), g_source.width, g_source.height, g_source.hotX, g_source.hotY);
 }
@@ -175,6 +208,37 @@ Image const* Tinted(uint32_t rgb) {
     return &it->second;
 }
 
+HCURSOR GameArrow() { return g_source.arrow; }
+
+HCURSOR MakeCursor(uint32_t rgb) {
+    if (!g_source.read) return nullptr;
+    int const w = g_source.width, h = g_source.height;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w, bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1, bi.bmiHeader.biBitCount = 32, bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    ICONINFO ii{};
+    ii.xHotspot = static_cast<DWORD>(g_source.hotX), ii.yHotspot = static_cast<DWORD>(g_source.hotY);
+    ii.hbmColor = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    std::vector<uint8_t> const mask(static_cast<size_t>((w + 15) / 16 * 2) * h, 0);
+    ii.hbmMask = CreateBitmap(w, h, 1, 1, mask.data());
+    HCURSOR made = nullptr;
+    if (ii.hbmColor && ii.hbmMask) {
+        uint8_t const tr = static_cast<uint8_t>(rgb >> 16), tg = static_cast<uint8_t>(rgb >> 8), tb = static_cast<uint8_t>(rgb);
+        auto* const out = static_cast<uint32_t*>(bits);
+        for (size_t i = 0; i < g_source.argb.size(); ++i) {
+            uint32_t const c = g_source.argb[i];
+            double const l = Luminance(c);
+            out[i] = (c & 0xFF000000u) | uint32_t{Tone(tr, l)} << 16 | uint32_t{Tone(tg, l)} << 8 | Tone(tb, l);
+        }
+        made = CreateIconIndirect(&ii);
+    }
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    return made;
+}
+
 void NoteDraw(double us, size_t tiles) {
     ++g_cost.draws, g_cost.totalUs += us, g_cost.worstUs = std::max(g_cost.worstUs, us), g_cost.tiles = tiles;
 }
@@ -183,8 +247,8 @@ std::string Status() {
     if (!g_source.read) return "the pointers' image: not read yet";
     char b[384];
     Image const* any = g_tinted.empty() ? nullptr : &g_tinted.begin()->second;
-    snprintf(b, sizeof b, "the pointers' image: %s, %d x %d, hotspot %d %d, %zu rectangles a tint; drawn %u times, %.1f us each on average, %.1f the "
-             "worst (%zu tiles)", g_source.from.c_str(), g_source.width, g_source.height, g_source.hotX, g_source.hotY,
+    snprintf(b, sizeof b, "the pointers' image: %s, one's own %d x %d, %d x %d, hotspot %d %d, %zu rectangles a tint; drawn %u times, %.1f us each on average, %.1f the "
+             "worst (%zu tiles)", g_source.from.c_str(), g_source.width, g_source.height, g_drawn.width, g_drawn.height, g_drawn.hotX, g_drawn.hotY,
              any ? any->rects.size() : static_cast<size_t>(0), g_cost.draws, g_cost.draws ? g_cost.totalUs / g_cost.draws : 0.0, g_cost.worstUs, g_cost.tiles);
     return b;
 }

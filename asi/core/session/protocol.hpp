@@ -14,7 +14,7 @@
 
 namespace mecoop::proto {
 
-constexpr uint16_t kCoreVersion = 266;
+constexpr uint16_t kCoreVersion = 267;
 static_assert(kCoreVersion > 264, "every release from the split on is newer than every release before it");
 
 constexpr uint16_t kDefaultPort = 27960;

@@ -294,9 +294,10 @@ void Command(std::string const& arg) {
     }
     if (arg == "look") return Log("agree: %s", wheellook::Status().c_str());
     if (arg == "test tintfail on" || arg == "test tintfail off") return wheellook::TestTintFail(arg == "test tintfail on");
+    if (arg == "test newmovie") return wheellook::TestNewMovie();
     if (BoxCommand(arg)) return;
     if (!arg.empty() && arg != "status")
-        return Log("usage: agree [status] | agree look | agree test hidewheel on|off | agree test tintfail on|off | agree test hold <ms>|off, and, where the game has boxes answered together: agree boxlook | agree test holdcommit <ms>|off");
+        return Log("usage: agree [status] | agree look | agree test hidewheel on|off | agree test tintfail on|off | agree test newmovie | agree test hold <ms>|off, and, where the game has boxes answered together: agree boxlook | agree test holdcommit <ms>|off");
     Role const side = Side();
     LogTalk(side);
     LogBox(side);

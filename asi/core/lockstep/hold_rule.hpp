@@ -3,6 +3,8 @@
 // See LICENSE.md.
 #pragma once
 
+#include <cstdint>
+
 namespace holdrule {
 
 struct Now {
@@ -12,5 +14,7 @@ struct Now {
     bool floor = false;
 };
 constexpr bool Ends(Now const& n) { return n.shown && (n.named || (n.check && n.floor)); }
+
+constexpr bool Counts(uint32_t hostsLastPass) { return hostsLastPass >= 2; }
 
 }

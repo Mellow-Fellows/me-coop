@@ -8,6 +8,7 @@
 namespace lockstep {
 
 mecoop::record::Hit const* TakeHit(rec::Replay& replay, UObject* op, rec::Slot slot, uint32_t j, AActor* target);
+mecoop::record::Knockdown const* TakeKnockdown(rec::Replay& replay, UObject* op, rec::Slot slot, uint32_t j, AActor* pawn);
 mecoop::record::PlaceableSet const* TakePlaceableSet(rec::Replay& replay, UObject* op, rec::Slot slot, uint32_t j, AActor* placeable, bool anyPlace);
 
 }

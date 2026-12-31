@@ -16,6 +16,7 @@
 #include "core/ui/hoverglow.hpp"
 #include "inventory.hpp"
 #include "core/ui/padicon.hpp"
+#include "core/ui/pointers.hpp"
 #include "shop.hpp"
 
 using namespace mecoop;
@@ -26,7 +27,7 @@ namespace partnerhover {
 namespace {
 
 unsigned g_lines = 0;
-uint8_t g_mismatch[hoverglow::kChannels] = {proto::kNoHover, proto::kNoHover};
+uint8_t g_mismatch[hoverglow::kOwn + 1] = {proto::kNoHover, proto::kNoHover, proto::kNoHover};
 
 int Int(flash::Movie const& m, char const* path, int fallback) {
     return m.Defined(path) ? static_cast<int>(m.Number(path, fallback)) : fallback;
@@ -176,7 +177,7 @@ namespace {
 std::string TabPath(Screen screen, int i) {
     return std::string(screen == Screen::Codex ? "_root.BarGroup.tabMC.categoryMC." : "_root.tabMC.categoryMC.") + (i ? "secondaryTab" : "primaryTab");
 }
-char const* const kTabParts[] = {"categoryText1MC"};
+char const* const kTabParts[] = {"categoryText1MC", "categoryText2MC"};
 
 void OwnTab(flash::Movie const& m, Screen screen, uint8_t* kind, R::ScreenRow* row) {
     for (int i = 0; i < 2; ++i) {
@@ -248,6 +249,23 @@ void OwnElement(flash::Movie const& m, Screen screen, uint8_t* kind, R::ScreenRo
     }
 }
 
+constexpr uint32_t kRowLight = 0xFF9142, kLockedLight = 0x808080;
+
+void AsOwn(flash::Movie const& m, hoverglow::Look* l) {
+    if (l->symbol) {
+        l->inPlace = true;
+        if (l->sub) l->keep = "ItemName.toggleShow";
+        else l->light = l->frame && !std::strcmp(l->frame, "SelectedLocked") ? kLockedLight : kRowLight;
+        return;
+    }
+    for (char const* label : {"textMC.textBox", "switchChar.switchChar", "categoryText1MC.flash.textBox", "categoryText2MC.flash.textBox", "textBox", "TextBox", "Text"})
+        if (l->hides && m.Defined((l->element + "." + label + ".text").c_str())) {
+            l->label = label;
+            if (!std::strchr(label, '.')) l->light = kRowLight;
+            return;
+        }
+}
+
 }
 
 void Own(UBioSFPanel* panel, uint8_t* kind, R::ScreenRow* row) {
@@ -260,7 +278,7 @@ void Own(UBioSFPanel* panel, uint8_t* kind, R::ScreenRow* row) {
 }
 
 void Partner(int channel, UBioSFPanel* panel, uint8_t kind, R::ScreenRow const& row, uint32_t rgb) {
-    if (channel < 0 || channel >= hoverglow::kChannels) return;
+    if (channel < 0 || channel > hoverglow::kOwn) return;
     hoverglow::Turn(channel, panel);
     flash::Movie const m = flash::Movie::Of(panel);
     if (!m) return;
@@ -320,7 +338,8 @@ void Partner(int channel, UBioSFPanel* panel, uint8_t kind, R::ScreenRow const& 
     } else if (kind == proto::kHoverTab && (screen == Screen::Journal || screen == Screen::Codex) && index >= 0 && index < 2) {
         std::string const tab = TabPath(screen, index);
         l.holder = tab.substr(0, tab.rfind('.')), l.element = tab, l.frame = "primaryMouseOn";
-        l.hide = kTabParts, l.hides = 1, shown = true;
+        l.hide = kTabParts, l.hides = std::size(kTabParts), shown = true;
+        l.matrix = true;
     } else if (kind == proto::kHoverButton && screen != Screen::Box && screen != Screen::Specialization && screen != Screen::None) {
         Element const e = ManagerElement(m, index);
         if (e.id >= 0 && PathKey(e.path) == row.id) {
@@ -334,6 +353,7 @@ void Partner(int channel, UBioSFPanel* panel, uint8_t kind, R::ScreenRow const& 
         Log("partnerhover: the partner's hover of kind %u isn't of our %s: none shown", kind, panel && panel->nmTag.GetName() ? panel->nmTag.GetName() : "panel");
     }
     if (shown || kind == proto::kNoHover) g_mismatch[channel] = proto::kNoHover;
+    if (shown && channel == hoverglow::kOwn) AsOwn(m, &l);
     hoverglow::Show(panel, shown ? &l : nullptr, rgb, channel);
 }
 
@@ -385,6 +405,7 @@ bool CreationLook(flash::Movie const& m, float x, float y, hoverglow::Look* l) {
     for (char const* button : {"_root.back", "_root.accept"}) {
         if (!Hit(m, button, x, y)) continue;
         l->holder = "_root", l->element = button, l->frame = "hover";
+        l->light = kRowLight;
         l->hide = kCreationButtonParts, l->hides = sizeof kCreationButtonParts / sizeof kCreationButtonParts[0];
         return true;
     }
@@ -394,6 +415,7 @@ bool CreationLook(flash::Movie const& m, float x, float y, hoverglow::Look* l) {
 bool OptionsLook(flash::Movie const& m, float x, float y, hoverglow::Look* l) {
     if (Hit(m, "_root.acceptBTN", x, y)) {
         l->holder = "_root", l->element = "_root.acceptBTN", l->play = "grow";
+        l->hide = kButtonParts, l->hides = sizeof kButtonParts / sizeof kButtonParts[0];
         return true;
     }
     if (!Visible(m, "_root.gameplayOptions") || !m.Defined("_root.gameplayOptions.selector")) return false;
@@ -412,13 +434,28 @@ bool OptionsLook(flash::Movie const& m, float x, float y, hoverglow::Look* l) {
 }
 
 void Creation(int channel, UBioSFPanel* panel, float stageX, float stageY, uint32_t rgb) {
-    if (channel < 0 || channel >= hoverglow::kChannels) return;
+    if (channel < 0 || channel > hoverglow::kOwn) return;
     hoverglow::Turn(channel, panel);
     flash::Movie const m = flash::Movie::Of(panel);
     if (!m) return;
     hoverglow::Look l;
     bool const shown = TagIs(panel, "NewCharacter") ? CreationLook(m, stageX, stageY, &l) : TagIs(panel, "Options") && OptionsLook(m, stageX, stageY, &l);
+    if (shown && channel == hoverglow::kOwn) AsOwn(m, &l);
     hoverglow::Show(panel, shown ? &l : nullptr, rgb, channel);
+}
+
+void OwnFrame(uint32_t rgb) {
+    UBioSFPanel* const panel = rgb ? flash::FocusPanel() : nullptr;
+    if (TagIs(panel, "NewCharacter") || TagIs(panel, "Options")) {
+        place::Place at;
+        int px, py;
+        bool const over = pointers::OwnOver(panel, &at, &px, &py);
+        return Creation(hoverglow::kOwn, over ? panel : nullptr, at.stage[0], at.stage[1], rgb);
+    }
+    uint8_t kind;
+    R::ScreenRow row;
+    Own(panel, &kind, &row);
+    Partner(hoverglow::kOwn, panel, kind, row, rgb);
 }
 
 void Uninstall() {

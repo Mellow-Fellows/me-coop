@@ -18,10 +18,11 @@
 #include "core/net/datagram.hpp"
 #include "core/session/agree_wire.hpp"
 #include "core/session/protocol.hpp"
+#include "core/ui/place_wire.hpp"
 
 namespace mecoop::proto {
 
-constexpr uint16_t kVersion = 270;
+constexpr uint16_t kVersion = 276;
 constexpr bool kFoldsNames = false;
 constexpr uint8_t kGame = 1;
 static_assert(kGame == kGameBeforeTheSplit, "an intro without its game byte reads as this game's");
@@ -295,7 +296,7 @@ struct SpectateState {
     Position at{};
 };
 
-constexpr uint8_t kPhysicsInterpolating = 7, kPhysicsRigidBody = 10, kPhysicsSoftBody = 11;
+constexpr uint8_t kPhysicsFalling = 2, kPhysicsInterpolating = 7, kPhysicsRigidBody = 10, kPhysicsSoftBody = 11;
 constexpr uint8_t kPhysicsUnknown = 0xFF;
 constexpr uint8_t kCollideWorld = 1, kCollideActors = 2, kBlockActors = 4, kIgnoreEncroachers = 8;
 
@@ -321,6 +322,7 @@ struct MapReady {
     std::string map;
     uint8_t hostWorld = 0;
     bool hostWorldKnown = false;
+    uint8_t secondsLeft = 0;
 };
 
 struct SyncDone {
@@ -442,12 +444,12 @@ struct Damage {
     uint32_t instigatorId = 0;
     float damage = 0;
     float health = 0, shield = 0;
-    float force = 0;
     float hitLocation[3] = {};
     float momentum[3] = {};
     int32_t hitItem = 0;
     bool hitMesh = false;
     bool killed = false;
+    bool knockedDown = false;
     ObjectRef causer, damageObject, physMaterial;
     std::string damageType, bone;
     Position at{};
@@ -619,6 +621,13 @@ struct GpNode {
     std::vector<GpField> fields;
 };
 constexpr size_t kMaxGpNodes = 24, kMaxGpFields = 64, kMaxGpValues = 64;
+
+struct Knockdown {
+    uint32_t id = 0;
+    float momentum[3] = {};
+    float place[3] = {};
+    Position at{};
+};
 struct StatusPut {
     ObjectRef target;
     bool behavior = false;
@@ -776,13 +785,15 @@ enum class MenuKind : uint8_t {
 MECOOP_WIRE_ENUM(MenuKind, NewCareer, CareerStart)
 struct MenuStart {
     MenuKind kind = MenuKind::NewCareer;
+    bool subtitles = false, autosave = false;
 };
 
 struct MenuInput {
     std::string panel;
     uint8_t event[32] = {};
     bool mouse = false;
-    float stage[2] = {};
+    place::Place where;
+    uint8_t passes = 0;
     uint8_t from = 0;
     uint32_t frame = 0;
 };
@@ -791,14 +802,14 @@ struct MenuPartnerInput {
     std::string panel;
     uint8_t event[32] = {};
     bool mouse = false;
-    float stage[2] = {};
+    place::Place where;
     uint32_t seen = 0;
 };
 
 struct PanelPointer {
     std::string panel;
     bool shown = false;
-    float stageX = 0, stageY = 0;
+    place::Place where;
 };
 
 enum class PointScreen : uint8_t { None, Wheel, GalaxyMap, PartySelect, Menu, Box, Minigame };
@@ -862,7 +873,7 @@ struct HackHover {
     uint32_t id = 0;
     int8_t highlighted = -1;
     bool shown = false;
-    float stageX = 0, stageY = 0;
+    place::Place where;
     bool pad = false;
 };
 
@@ -948,7 +959,6 @@ enum class ScreenAnswerKind : uint8_t {
     CantOpen,
     OwnFirst,
     Full,
-    Tutorial,
     Noop,
 };
 MECOOP_WIRE_ENUM(ScreenAnswerKind, Accepted, Noop)
@@ -958,8 +968,8 @@ struct ScreenAnswer {
     std::string memberTag;
 };
 
-enum class AgreeBoxKind : uint8_t { PartyConfirm, MapConfirm, StoryBox, AreaMapReturn, Specialization, CareerStart };
-MECOOP_WIRE_ENUM(AgreeBoxKind, PartyConfirm, CareerStart)
+enum class AgreeBoxKind : uint8_t { PartyConfirm, MapConfirm, StoryBox, AreaMapReturn, Specialization, CareerStart, ScreenTutorial };
+MECOOP_WIRE_ENUM(AgreeBoxKind, PartyConfirm, ScreenTutorial)
 
 struct HeartbeatGame {
     float gameTime = 0;
@@ -982,7 +992,7 @@ struct MenuTalents {
 struct MenuPointer {
     uint8_t slot = 0;
     std::string panel;
-    float stage[2] = {};
+    place::Place where;
 };
 
 enum class ResyncAsk : uint8_t {
@@ -1113,8 +1123,10 @@ struct PawnAnim {
     uint8_t flags = 0;
     int8_t child = -1;
     uint8_t recover = 0;
+    uint16_t knocks = 0;
 };
 constexpr uint8_t kAnimMatinee = 1, kAnimGestures = 2;
+constexpr uint8_t kAnimStranded = 4, kAnimPastDoor = 8;
 
 constexpr uint8_t kStoryModeVehicle = 1;
 constexpr uint8_t kStoryModeConversation = 2;
@@ -1278,7 +1290,9 @@ struct SnapshotBody {
     std::vector<ActorState> actors;
 };
 struct Snapshot : SnapshotBody {};
-struct ClientSnapshot : SnapshotBody {};
+struct ClientSnapshot : SnapshotBody {
+    uint16_t knocks = 0;
+};
 
 template <class IO> void Fields(IO& io, ActorState& m) {
     io.U32(m.id, "id");
@@ -1308,6 +1322,10 @@ template <class IO> void Fields(IO& io, SnapshotBody& m) {
     io.F32(m.healRemaining, "healRemaining");
     io.F32(m.healTotal, "healTotal");
     io.Array(m.actors, kActorsPerSnapshotPacket, "actors");
+}
+template <class IO> void Fields(IO& io, ClientSnapshot& m) {
+    Fields(io, static_cast<SnapshotBody&>(m));
+    io.U16(m.knocks, "knocks");
 }
 template <class IO> void Fields(IO& io, Environment& m) {
     io.Str(m.language, kMaxEnvironmentText, "language");
@@ -1564,6 +1582,7 @@ template <class IO> void Fields(IO& io, MapReady& m) {
     io.Str(m.map, kMaxString, "map");
     io.Bool(m.hostWorldKnown, "hostWorldKnown");
     io.U8(m.hostWorld, "hostWorld");
+    io.U8(m.secondsLeft, "secondsLeft");
 }
 template <class IO> void Fields(IO& io, SyncDone& m) {
     Fields(io, m.at);
@@ -1681,12 +1700,12 @@ template <class IO> void Fields(IO& io, Damage& m) {
     io.F32(m.damage, "damage");
     io.F32(m.health, "health");
     io.F32(m.shield, "shield");
-    io.F32(m.force, "force");
     for (float& f : m.hitLocation) io.F32(f, "hitLocation");
     for (float& f : m.momentum) io.F32(f, "momentum");
     io.I32(m.hitItem, "hitItem");
     io.Bool(m.hitMesh, "hitMesh");
     io.Bool(m.killed, "killed");
+    io.Bool(m.knockedDown, "knockedDown");
     Fields(io, m.causer);
     Fields(io, m.damageObject);
     Fields(io, m.physMaterial);
@@ -1815,6 +1834,12 @@ template <class IO> void Fields(IO& io, GpNode& m) {
     io.Str(m.cls, kMaxString, "cls");
     io.Array(m.fields, kMaxGpFields, "fields");
 }
+template <class IO> void Fields(IO& io, Knockdown& m) {
+    Fields(io, m.at);
+    io.U32(m.id, "id");
+    for (float& f : m.momentum) io.F32(f, "momentum");
+    for (float& f : m.place) io.F32(f, "place");
+}
 template <class IO> void Fields(IO& io, StatusPut& m) {
     Fields(io, m.at);
     Fields(io, m.target);
@@ -1901,12 +1926,13 @@ template <class IO> void Fields(IO& io, ResyncRequest& m) {
     io.Enum(m.why, "why");
 }
 template <class IO> void Fields(IO& io, ResyncGivenUp& m) { io.U32(m.sequence, "sequence"); }
-template <class IO> void Fields(IO& io, MenuStart& m) { io.Enum(m.kind, "kind"); }
+template <class IO> void Fields(IO& io, MenuStart& m) { io.Enum(m.kind, "kind"), io.Bool(m.subtitles, "subtitles"), io.Bool(m.autosave, "autosave"); }
 template <class IO> void Fields(IO& io, MenuInput& m) {
     io.Str(m.panel, kMaxMenuPanel, "panel");
     io.Bytes(m.event, "event");
     io.Bool(m.mouse, "mouse");
-    for (float& f : m.stage) io.F32(f, "stage");
+    Fields(io, m.where);
+    io.U8(m.passes, "passes");
     io.U8(m.from, "from");
     io.U32(m.frame, "frame");
 }
@@ -1914,7 +1940,7 @@ template <class IO> void Fields(IO& io, MenuPartnerInput& m) {
     io.Str(m.panel, kMaxMenuPanel, "panel");
     io.Bytes(m.event, "event");
     io.Bool(m.mouse, "mouse");
-    for (float& f : m.stage) io.F32(f, "stage");
+    Fields(io, m.where);
     io.U32(m.seen, "seen");
 }
 template <class IO> void Fields(IO& io, MenuTalents& m) {
@@ -1923,7 +1949,7 @@ template <class IO> void Fields(IO& io, MenuTalents& m) {
 template <class IO> void Fields(IO& io, MenuPointer& m) {
     io.U8(m.slot, "slot");
     io.Str(m.panel, kMaxMenuPanel, "panel");
-    for (float& f : m.stage) io.F32(f, "stage");
+    Fields(io, m.where);
 }
 template <class IO> void Fields(IO& io, MenuCareer& m) {
     io.U8(m.command, "command");
@@ -1940,10 +1966,7 @@ template <class IO> void Fields(IO& io, HeartbeatGame& m) {
 template <class IO> void Fields(IO& io, PanelPointer& m) {
     io.Str(m.panel, kMaxMenuPanel, "panel");
     io.Bool(m.shown, "shown");
-    if (m.shown) {
-        io.F32(m.stageX, "stageX");
-        io.F32(m.stageY, "stageY");
-    }
+    if (m.shown) Fields(io, m.where);
 }
 template <class IO> void Fields(IO& io, Pointing& m) {
     io.Enum(m.screen, "screen");
@@ -2020,10 +2043,7 @@ template <class IO> void Fields(IO& io, HackHover& m) {
     io.Varint32(m.id, "id");
     io.I8(m.highlighted, "highlighted");
     io.Bool(m.shown, "shown");
-    if (m.shown) {
-        io.F32(m.stageX, "stageX");
-        io.F32(m.stageY, "stageY");
-    }
+    if (m.shown) Fields(io, m.where);
     io.Bool(m.pad, "pad");
 }
 template <class IO> void Fields(IO& io, ClientPointer& m) {
@@ -2206,6 +2226,7 @@ template <class IO> void Fields(IO& io, PawnAnim& m) {
     io.U8(m.flags, "flags");
     io.I8(m.child, "child");
     io.U8(m.recover, "recover");
+    io.U16(m.knocks, "knocks");
 }
 template <class IO> void Fields(IO& io, AreaMapCheck& m) {
     io.Bool(m.world, "world");
@@ -2689,7 +2710,8 @@ enum class MsgClass : uint8_t { Session, Interaction, WorldState, PassStream };
     X(MenuPartnerInput, 123, Session,  ClientToHost, Ordered, 248)    \
     X(MenuTalents,      124, Session,     HostToClient, Ordered, 248) \
     X(MenuPointer,      125, Session,     HostToClient, Ordered, 252) \
-    X(HostOptions,      126, Session,     HostToClient, Ordered, 255)
+    X(HostOptions,      126, Session,     HostToClient, Ordered, 255) \
+    X(Knockdown,        127, PassStream,  HostToClient, Ordered, 275)
 
 constexpr MsgClass CoreClassOf(uint8_t id) {
     return id == KindOf<Copies>::id ? MsgClass::PassStream : MsgClass::Session;

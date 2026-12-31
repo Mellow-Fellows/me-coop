@@ -14,8 +14,9 @@ void FrameStart();
 void OnLoadingMovie(UObject* manager, uintptr_t callerRva, bool after, bool started);
 void Uninstall();
 
-bool WaitLine(std::wstring const& text);
+bool WaitLine(std::wstring const& text, bool quiet = false);
 bool MapLoadScreenUp();
 void EndWaitLine();
+void LetGo(char const* why);
 
 }

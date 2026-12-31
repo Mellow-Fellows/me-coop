@@ -32,6 +32,7 @@ struct Plot {
     uint32_t callerRva = 0;
     uint32_t callerFunctionRva = 0;
     Exact exact{};
+    bool traced = false;
 };
 struct LevelState {
     LevelRef level = 0;
@@ -399,6 +400,7 @@ template <class IO> void Fields(IO& io, Plot& m) {
     io.Bool(m.evaluateAchievement, "evaluateAchievement");
     io.Enum(m.writer, "writer");
     Fields(io, m.exact);
+    io.Bool(m.traced, "traced");
 }
 template <class IO> void Fields(IO& io, OutputBits& m) {
     io.Varint(m.lo, "outputsLo");

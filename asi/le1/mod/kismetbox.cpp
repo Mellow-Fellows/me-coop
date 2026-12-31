@@ -460,7 +460,7 @@ void OnProcessEvent(UObject* self, UFunction* function, void* parms) {
         return;
     }
     if (g_applying) return;
-    if (!lockstep::Driven()) return;
+    if (!lockstep::Driven() || screens::Applying()) return;
     if (g_mark.panel.Kept() && self == g_mark.object.Held()) {
         Log("kismetbox: WARNING our own answer %u to our copy of the host's box from pass %u (%s, %s, context %d): a divergence", answer.command,
             g_mark.pass, R::UiCloseName(answer.kind), kismet::PathOf(self).c_str(), context);
@@ -485,19 +485,6 @@ bool StepBox(UBioSFPanel* panel) {
     char const* function = nullptr;
     R::UiCloseKind kind{};
     return h && msgbox::DelegateOf(h, &object, &function) && KindOf(object, function, &kind);
-}
-
-UBioSFPanel* TutorialBox() {
-    std::vector<UBioSFPanel*> const panels = flash::Panels("MessageBox");
-    for (auto it = panels.rbegin(); it != panels.rend(); ++it) {
-        UBioSFPanel* p = *it;
-        UBioSFHandler_MessageBox* h = p && !p->bToBeRemoved ? msgbox::HandlerOf(p) : nullptr;
-        UObject* object = nullptr;
-        char const* function = nullptr;
-        R::UiCloseKind kind{};
-        if (h && msgbox::DelegateOf(h, &object, &function) && KindOf(object, function, &kind) && kind == R::UiCloseKind::Tutorial) return p;
-    }
-    return nullptr;
 }
 
 UBioSFPanel* HostNotedBox() {

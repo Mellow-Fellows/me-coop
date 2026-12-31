@@ -10,4 +10,6 @@ void Uninstall();
 void FrameStart();
 void OnMapLoadEntry();
 
+bool Playing();
+
 }

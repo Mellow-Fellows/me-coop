@@ -112,6 +112,7 @@ bool HostsOutcomeOnly(USequenceOp* op) {
 void BeforeStepUpdate(USequenceOp* op) {
     if (op->IsA(UBioSeqAct_DUITimer::StaticClass())) TimerClock(static_cast<UBioSeqAct_DUITimer*>(op));
 }
+void AfterStepUpdate(USequenceOp*) {}
 
 char const* RefuseOwnEnd(USequenceOp* op) {
     if (!op->IsA(UBioSeqAct_Delay::StaticClass()) && !(op->IsA(USeqAct_Interp::StaticClass()) && matinee::AbortIsOurs(op))) return nullptr;
@@ -337,6 +338,7 @@ bool FoldsNames() { return mecoop::proto::kFoldsNames; }
 bool LooksByItsGroup(UInterpTrackMove*) { return false; }
 AActor* GesturesOf(UInterpTrackInst* inst) { return static_cast<UBioEvtSysTrackGestureInst*>(inst)->m_pPawn; }
 bool NamesSpawnsOf(USequenceOp*) { return false; }
+bool MakesNothing(USequenceOp*) { return false; }
 LevelWait WaitsForOurLevels(USequenceOp*) { return LevelWait::None; }
 
 void HookStepsOwn(USequenceOp* op) {

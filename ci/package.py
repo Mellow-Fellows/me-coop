@@ -58,10 +58,13 @@ def supported_builds(src):
     """asi/le1/mod/net.cpp's kSupportedBuilds: (exe SHA-256, version) per game build the mod runs on."""
     text = open(os.path.join(src, 'asi/le1/mod/net.cpp')).read()
     block = re.search(r'kSupportedBuilds\[\] = \{(.*?)\n\};', text, re.S)
-    builds = re.findall(r'\{"([0-9a-f]{64})", "(\d+(?:\.\d+){3})\b', block.group(1)) if block else []
+    builds = re.findall(r'\{"([0-9a-f]{64})", game_build::Version\((\d+(?:, \d+){3})\), "', block.group(1)) if block else []
+    entries = re.findall(r'\{"[0-9a-f]{64}"', block.group(1)) if block else []
+    if len(builds) != len(entries):
+        die(f'kSupportedBuilds: {len(entries)} entries, {len(builds)} read as {{"<exe sha256>", game_build::Version(<a, b, c, d>), "…"}}')
     if len(builds) != 1:
         die(f'kSupportedBuilds lists {len(builds)} game builds, ci/pins.env one stock bink2w64.dll: map each build to its own')
-    return builds
+    return [(exe, version.replace(', ', '.')) for exe, version in builds]
 
 
 def changelog(src, version):

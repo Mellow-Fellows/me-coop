@@ -24,12 +24,12 @@ void SetTextures(Textures const& textures) {
 
 bool Ready() {
     for (size_t i = 0; i < g_textures.size(); ++i)
-        if (!g_textures[i]) return mecoop::Log("padicon: ERROR the game's texture of pad button %zu isn't set (padicon::SetTextures)", i), false;
+        if (!g_textures[i].texture || g_textures[i].px <= 0) return mecoop::Log("padicon: ERROR the game's texture of pad button %zu isn't set (padicon::SetTextures)", i), false;
     return true;
 }
 
 char const* Texture(Button b) {
-    return b < Button::Count ? g_textures[static_cast<size_t>(b)] : "";
+    return b < Button::Count ? g_textures[static_cast<size_t>(b)].texture : "";
 }
 
 std::string Html(Button b, double size) {
@@ -41,7 +41,7 @@ std::string Html(Button b, double size) {
 std::wstring Marker(Button b) {
     std::wstring out(1, L'\x05');
     for (char const* c = Texture(b); *c; ++c) out += static_cast<wchar_t>(*c);
-    out += L'\x06';
+    out += L' ' + std::to_wstring(b < Button::Count ? g_textures[static_cast<size_t>(b)].px : 0) + L'\x06';
     return out;
 }
 

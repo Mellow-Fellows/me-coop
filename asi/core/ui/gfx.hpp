@@ -131,6 +131,24 @@ private:
     void* raw_ = nullptr;
 };
 
+double LoadToken();
+
+class MovieMark {
+public:
+    constexpr explicit MovieMark(char const* variable) : variable_(variable) {}
+    bool On(Movie const& movie) const;
+    [[nodiscard]] bool Put(Movie const& movie);
+    void Wipe(Movie const& movie) const;
+    bool Anyones(Movie const& movie) const { return movie.Defined(variable_); }
+    void Forget() { raw_ = nullptr; }
+    void* Raw() const { return raw_; }
+
+private:
+    char const* variable_;
+    void* raw_ = nullptr;
+    mutable bool told_ = false;
+};
+
 bool ViewMouse(int* x, int* y);
 
 }

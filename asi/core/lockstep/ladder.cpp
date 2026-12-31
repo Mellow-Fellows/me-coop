@@ -10,6 +10,7 @@
 
 #include "core/base/counters.hpp"
 #include "core/base/log.hpp"
+#include "core/lockstep/check.hpp"
 #include "core/lockstep/game.hpp"
 #include "core/lockstep/lockstep.hpp"
 #include "core/lockstep/recorder.hpp"
@@ -29,6 +30,7 @@ struct State {
     Asks asks;
     Repeats repeats;
     std::string hostDiverged;
+    double stillMs = 0;
 };
 State g;
 
@@ -147,6 +149,19 @@ void FirstCheck(bool equal) {
     if (!std::exchange(g.carried, false) || !equal) return;
     Log("net join: the divergence (%s) ends: a new area since, and everything compared is equal at its first check", g.divergedWhy.c_str());
     g.diverged = false, g.divergedWhy.clear();
+}
+
+void StandsStill(double now, bool inHostWorld, bool saveComing, bool cantGoOn, bool unmarkedToo) {
+    constexpr double kStillMs = 5000;
+    bool const checked = inHostWorld && net::OurVerdict().status != proto::SyncStatus::Checking;
+    bool const owed = Marked() || (unmarkedToo && g.resyncAsked && !inHostWorld);
+    if (checked || saveComing || !owed || !(lockstep::StalledForGood() || lockstep::HostWorldOver() || cantGoOn)) return void(g.stillMs = 0);
+    if (!g.stillMs) g.stillMs = now;
+    if (now - g.stillMs < kStillMs) return;
+    g.stillMs = now;
+    static unsigned lines = 0;
+    if (lines++ < 20) Log("net join: our game stands still where no check of ours decides (in the host's world %d): the host's save asked for again", inHostWorld ? 1 : 0);
+    net::AskLadderResync();
 }
 
 bool RepeatKnown() { return g.repeats.Known(); }

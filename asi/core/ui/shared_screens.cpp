@@ -76,6 +76,7 @@ bool SetStream() {
         .CannotFollow = [](char const* why) {
             if (g_cannotFollow) g_cannotFollow(why);
         },
+        .Points = [](Event const& e) { g_side.pointer({e.opening, 0, e.panel, e.where}, 0); },
         .Local = [](void* movie) { return !ScreenOf(movie); },
         .WindowActive = flash::WindowActive,
         .BeforeNext = [] {
@@ -129,13 +130,6 @@ bool SetStream() {
             return s && s->rests ? s->rests() : std::string();
         },
         .pressFromElsewhere = true,
-        .skipStillMoves = true,
-        .ToShared = [](std::string const& panel, void* movie, float stage[2]) {
-            if (Screen const* const s = ScreenOf(panel); s && s->toShared) s->toShared(movie, stage);
-        },
-        .FromShared = [](std::string const& panel, void* movie, float stage[2]) {
-            if (Screen const* const s = ScreenOf(panel); s && s->fromShared) s->fromShared(movie, stage);
-        },
     });
     return true;
 }
@@ -171,17 +165,25 @@ void Begin(menustream::Role role, uint32_t opening, void (*cannotFollow)(char co
     menustream::Begin(role, opening);
 }
 
-UBioSFPanel* PointedAt(menustream::Pointer* p) {
-    Screen const* const s = ScreenOf(p->panel);
+UBioSFPanel* PointedAt(menustream::Pointer const& p) {
+    Screen const* const s = ScreenOf(p.panel);
     UBioSFPanel* const panel = s ? SharedPanel(*s) : nullptr;
+    return flash::Movie::Of(panel) ? panel : nullptr;
+}
+
+bool Shared(UBioSFPanel* panel) {
     void* const movie = flash::Movie::Of(panel).Raw();
-    if (!movie) return nullptr;
-    if (s->fromShared) {
-        float stage[2] = {p->stageX, p->stageY};
-        s->fromShared(movie, stage);
-        p->stageX = stage[0], p->stageY = stage[1];
-    }
-    return panel;
+    return movie && ScreenOf(movie);
+}
+
+bool TakesMouse(UBioSFPanel* panel) {
+    void* const movie = flash::Movie::Of(panel).Raw();
+    Screen const* const s = movie ? ScreenOf(movie) : nullptr;
+    if (!s) return false;
+    for (Screen const& any : Screens())
+        if (any.keepsOff && any.keepsOff(movie)) return false;
+    int const move[16] = {kMouseMove};
+    return !s->drops || !s->drops(move);
 }
 
 void OwnPointerGone() {
@@ -223,11 +225,11 @@ void FromPlayer(int slot, Event const& e) {
     }
     if (e.pad) PointerGone(slot, e.opening);
     if (s->hostAlone && (e.own || TypeOf(e) != kMouseMove)) return;
-    if (menustream::FromPlayer(slot, e)) g_side.pointer({e.opening, slot, e.panel, {e.stage[0], e.stage[1]}}, slot);
+    if (menustream::FromPlayer(slot, e)) g_side.pointer({e.opening, slot, e.panel, e.where}, slot);
 }
 
 void PointerFrom(int from, PointerWord const& p) {
-    if (from == 0) menustream::OtherPointer(p.slot, p.opening, p.panel.c_str(), p.stage);
+    if (from == 0) menustream::OtherPointer(p.slot, p.opening, p.panel.c_str(), p.where);
     else if (p.panel.empty()) PointerGone(from, p.opening);
 }
 

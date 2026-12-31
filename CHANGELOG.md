@@ -2,6 +2,41 @@
 
 What changed in each ME-Coop release, for players, newest first. Each release's notes on GitHub are its section here.
 
+## 1.0.3 (2026-12-30)
+
+If someone's PC takes long to load, the others now wait for them. This update also brings gamepad improvements, especially when you use one while controlling a
+squadmate, and consistent colors for each player in menus and interactions. **Everyone you play with needs to update to 1.0.3.** Players on an older version can't
+join a 1.0.3 game, or the other way round.
+
+**New**
+
+- Each player now has their own color for cursors and menu highlights, and sees it on their own screen too.
+- The other players' cursors are now a bit smaller, so you don't lose track of your own.
+- When you create a career together, everyone now sees the same options, including subtitles and autosave.
+- The tutorial messages for the inventory, squad screen and decryption now show for everyone, not just the host.
+- Slow to load? The others now wait up to two minutes for you, with a countdown for the last 60 seconds.
+- If you do get dropped while loading, your game now tells you right away.
+- On a gamepad, you can now switch weapons as a squadmate: hold LB for the weapon wheel, tap LB for your last weapon. LT now draws your weapon if it's put away.
+- On a keyboard, X (last weapon) and drawing your weapon with the right mouse button now work as a squadmate too.
+- The minefield on Asteroid X57 now beeps when you get close to a mine yourself, not when Shepard does.
+
+**Fixes while playing**
+
+- When someone gets knocked over, everyone now sees it happen.
+- You now see the other players switch weapons as they do it, with the proper animation.
+- The mines on Asteroid X57 now stay active when another player walks in before Shepard.
+- Fixed a rare case where talking to someone while people nearby were still chatting could put your games out of sync.
+- "Talk" now only shows up if you can really talk to someone (cosmetic fix).
+- A squadmate's AI can use its powers again if their player leaves while they're knocked down.
+
+**Loading screens and menus**
+
+- Loading screens now stay up until the level is ready, and show who you're really waiting for. You'll also see fewer of them after your games went out of sync.
+- Shared menus no longer lag behind when the host runs at a much higher frame rate.
+- Cursors now point at the right place if your screens have different aspect ratios.
+- Fixed a rare case where the other players' arrows were missing from the conversation wheel after loading a save.
+- The gamepad buttons in our messages now sit level with the text.
+
 ## 1.0.2 (2026-12-27)
 
 Every player can now start conversations, disarm the bombs on Eden Prime and set off mines, plus fixes for a crash and a freeze. **Everyone you play with needs to

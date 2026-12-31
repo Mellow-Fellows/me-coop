@@ -63,6 +63,8 @@ bool TestRefusesStart(UObject* conversation);
 bool TestDropsEnd(uint32_t gap);
 bool HostBound();
 bool HostWorldOver();
+bool HeldInHostsEndedWorld();
+bool HostRanOnPastOurPause();
 bool Stalled();
 bool StalledForGood();
 bool ReplayedGameTime(float* gameTime);
